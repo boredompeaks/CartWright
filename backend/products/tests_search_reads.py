@@ -7,11 +7,13 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.management import call_command
-from django.db import connection
+from django.db import DataError, connection
 from django.db.backends.sqlite3.base import DatabaseWrapper
 from django.db.models import Exists, OuterRef, Q
 from django.test import SimpleTestCase, tag
+from django.test.utils import CaptureQueriesContext
 
+from common.errors import error_envelope_exception_handler
 from common.testing import ApiTestCase
 from products.management.commands.catalogue_bench import _product_scans
 from products.models import Product, ProductVariant
@@ -31,11 +33,7 @@ def _or_predicate(queryset, search):
     )
     if IS_PG:
         sku |= Q(sku__trigram_similar=search)
-        match |= (
-            Q(name__trigram_similar=search)
-            | Q(description__trigram_word_similar=search)
-            | Q(category__trigram_similar=search)
-        )
+        match |= Q(name__trigram_similar=search) | Q(category__trigram_similar=search)
     variants = ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
     return queryset.filter(match | Exists(variants.filter(sku)))
 
@@ -170,6 +168,18 @@ class CatalogueSearchMatchTests(ApiTestCase):
             "\\",
             "plain.",
             "nothing here",
+            "a",
+            "of",
+            "ro",
+            "%%",
+            "a_",
+            ".",
+            "--- !",
+            "1",
+            "10",
+            "é",
+            "pure 1000 oil",
+            "lot axb",
         ):
             with self.subTest(term=term):
                 reference = _or_predicate(_catalogue_queryset(), term)
@@ -177,6 +187,95 @@ class CatalogueSearchMatchTests(ApiTestCase):
                     self._found(term),
                     list(reference.order_by("pk").values_list("pk", flat=True)),
                 )
+
+    @PG_ONLY
+    def test_one_and_two_letter_words_skip_the_fuzzy_operators(self):
+        for term, fuzzy in (
+            ("a", False),
+            ("of", False),
+            (".", False),
+            ("--- !", False),
+            ("oil", True),
+            ("a.", True),
+            ("m²", True),
+            ("é", True),
+        ):
+            with self.subTest(term=term):
+                with CaptureQueriesContext(connection) as ran:
+                    list(_apply_search(_catalogue_queryset(), term))
+                sql = " ".join(query["sql"] for query in ran)
+                self.assertEqual('"name" % ' in sql, fuzzy, sql)
+                self.assertEqual(len(ran), 2 if fuzzy else 1, sql)
+
+    @PG_ONLY
+    def test_one_mistyped_word_of_a_long_name_still_matches(self):
+        pk = self.make_product(
+            name="Midnight Vanilla Eau de Parfum",
+            category="Woody",
+            description="Plain.",
+        ).pk
+        self.assertEqual(self._found("vanila"), [pk])
+
+    def _fallback_products(self):
+        return [
+            self.make_product(
+                name=name, category="Woody", description="Plain.", price=price
+            ).pk
+            for name, price in (
+                ("Midnight Vanilla Eau de Parfum", "20.00"),
+                ("Musk", "30.00"),
+                ("Must Have Evening Cologne", "40.00"),
+            )
+        ]
+
+    def _search(self, term, **params):
+        response = self.client.get(
+            "/api/v1/store/products/", {"search": term, "facets": "1", **params}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.data
+
+    @PG_ONLY
+    def test_a_word_with_matches_does_not_pull_in_similar_words(self):
+        _vanilla, musk, _must = self._fallback_products()
+        self.assertEqual(self._found("musk"), [musk])
+
+    @PG_ONLY
+    def test_filters_do_not_turn_a_correct_word_into_the_fallback(self):
+        self._fallback_products()
+        self.assertEqual(self._search("musk", min_price="35")["count"], 0)
+
+    @PG_ONLY
+    def test_a_match_the_shopper_cannot_see_does_not_stop_the_fallback(self):
+        vanilla, *_ = self._fallback_products()
+        self.make_product(name="Vanila", category="Woody", is_active=False)
+        self.assertEqual(self._found("vanila"), [vanilla])
+
+    @PG_ONLY
+    def test_page_count_and_facets_agree_in_the_fallback(self):
+        vanilla, *_ = self._fallback_products()
+        data = self._search("vanila")
+        self.assertEqual([row["id"] for row in data["results"]], [vanilla])
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["facets"]["categories"], [{"value": "Woody", "count": 1}])
+
+    @PG_ONLY
+    def test_the_fallback_query_runs_only_without_a_match(self):
+        self._fallback_products()
+        for term, fallback in (("musk", False), ("vanila", True)):
+            with self.subTest(term=term), CaptureQueriesContext(connection) as ran:
+                list(_apply_search(_catalogue_queryset(), term))
+            # The existence check and the page; the word match replaces the
+            # union only in the fallback.
+            self.assertEqual(len(ran), 2)
+            self.assertEqual("%>" in ran[-1]["sql"], fallback, ran[-1]["sql"])
+
+    @PG_ONLY
+    def test_short_terms_with_characters_trigrams_drop_still_match(self):
+        for name, term in (("M", "m²"), ("X", "x³"), ("1", "1¼"), ("5", "5½")):
+            pk = self.make_product(name=name, category="Woody").pk
+            with self.subTest(term=term):
+                self.assertEqual(self._found(term), [pk])
 
     def test_facets_query_count(self):
         queryset = _apply_search(_catalogue_queryset(), "pure")
@@ -221,6 +320,44 @@ class CatalogueSearchLengthTests(ApiTestCase):
 
 
 @tag("products")
+class CatalogueTextParamTests(ApiTestCase):
+    def test_a_null_byte_is_refused_before_any_query(self):
+        for name in ("search", "category"):
+            with self.subTest(name=name), self.assertNumQueries(0):
+                response = self.client.get(
+                    "/api/v1/store/products/", {name: "ro\x00se"}
+                )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(
+                response.json()["details"],
+                {name: ["must not contain null characters"]},
+            )
+
+    def test_any_other_data_error_stays_a_server_error(self):
+        error = DataError("value too long for type character varying(3)")
+        self.assertIsNone(error_envelope_exception_handler(error, {}))
+
+    @PG_ONLY
+    def test_a_null_byte_the_driver_refuses_is_a_400_elsewhere(self):
+        for path, body in (
+            ("account/login/", {"username": "a\x00b", "password": "x"}),
+            ("account/forgot-username/", {"email": "a\x00b@example.com"}),
+            ("account/password-reset/", {"email": "a\x00b@example.com"}),
+        ):
+            with self.subTest(path=path):
+                response = self.client.post(f"/api/v1/{path}", body, format="json")
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(
+                    response.json(),
+                    {
+                        "error": "Text fields cannot contain null characters.",
+                        "code": "validation_error",
+                        "details": {},
+                    },
+                )
+
+
+@tag("products")
 @PG_ONLY
 class CatalogueSearchPlanTests(ApiTestCase):
     def setUp(self):
@@ -254,7 +391,24 @@ class CatalogueSearchPlanTests(ApiTestCase):
             cursor.execute("ANALYZE products_products")
             cursor.execute("ANALYZE products_productvariant")
 
+    def test_a_common_word_in_long_descriptions_is_served_by_the_indexes(self):
+        long_text = "Top notes open bright then settle into a warm base on skin. " * 10
+        Product.objects.update(description=long_text)
+        Product.objects.filter(name__endswith="7").update(
+            description=long_text + "sandalwood"
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT gin_clean_pending_list('products_description_trgm_idx')"
+            )
+            cursor.execute("ANALYZE products_products")
+        plan = _apply_search(Product.objects.all(), "sandalwood").explain()
+        # The aliased scans are the search's own; the outer join may scan.
+        self.assertNotIn('Seq Scan on products_products "U', plan, plan)
+
     def test_selective_term_is_served_by_the_trigram_indexes(self):
+        # A term with a match: without one the search is the name fallback.
+        Product.objects.filter(name="Item 5").update(description="zzqxv")
         plan = _apply_search(Product.objects.all(), "zzqxv").explain()
         for column in ("name", "description", "category", "variant_sku"):
             self.assertIn(f"products_{column}_trgm_idx", plan, plan)
