@@ -2,9 +2,11 @@ from decimal import Decimal
 from importlib import import_module
 from io import StringIO
 
+from django.contrib.auth.models import User
 from django.core.management.base import CommandError
 from django.db import IntegrityError, connection, migrations, models
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
 from common.models import AuditEvent
 from common.permissions import user_has_capability
@@ -18,7 +20,12 @@ from common.roles import (
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem, OrderStatusEvent
 from products.models import StockReservation
-from shipping.models import ShippingMethod, ShippingProvider, ShippingRate
+from shipping.models import (
+    Shipment,
+    ShippingMethod,
+    ShippingProvider,
+    ShippingRate,
+)
 from shipping.pricing import (
     ShippingUnavailable,
     quote_shipping,
@@ -1108,6 +1115,62 @@ class ShippingAdminCapabilityTests(ApiTestCase):
         self.assertEqual(order.shipping_amount, Decimal("49.00"))
         self.assertEqual(order.total_amount, Decimal("1048.99"))
         self.assertEqual(ShippingRate.objects.count(), 0)
+
+
+class ShippingAdminListQueryTests(ApiTestCase):
+    def setUp(self):
+        self.root = User.objects.create_superuser(
+            "shipping-list-root", "shipping-list-root@example.com", "x"
+        )
+        self.client.force_login(self.root)
+
+    def _count(self, url):
+        with CaptureQueriesContext(connection) as queries:
+            res = self.client.get(url)
+        self.assertEqual(res.status_code, 200)
+        return len(queries)
+
+    def _methods(self, first, last):
+        for index in range(first, last):
+            shipping_method = method(f"query-m{index}", f"Query {index}")
+            rate(shipping_method, "10.00")
+
+    def test_shipping_method_list_queries_do_not_grow_with_rows(self):
+        self._methods(0, 2)
+        two = self._count("/admin/shipping/shippingmethod/")
+        self._methods(2, 12)
+        twelve = self._count("/admin/shipping/shippingmethod/")
+        self.assertEqual(two, twelve)
+
+    def _shipments(self, first, last):
+        provider, _ = ShippingProvider.objects.get_or_create(
+            code="query-provider", defaults={"name": "Query Provider"}
+        )
+        for index in range(first, last):
+            buyer = self.make_user(f"query-buyer-{index}")
+            order = Order.objects.create(
+                user=buyer,
+                order_number=f"ORD-Q-{index:04d}",
+                full_name="Query Buyer",
+                phone="9876500011",
+                address="1 Query Lane",
+                city="Mumbai",
+                state="Maharashtra",
+                pincode="400001",
+                total_amount=Decimal("100.00"),
+            )
+            Shipment.objects.create(
+                order=order,
+                tracking_number=f"QTRK-{index}",
+                provider=provider,
+            )
+
+    def test_shipment_list_queries_do_not_grow_with_rows(self):
+        self._shipments(0, 2)
+        two = self._count("/admin/shipping/shipment/")
+        self._shipments(2, 12)
+        twelve = self._count("/admin/shipping/shipment/")
+        self.assertEqual(two, twelve)
 
 
 class ShippingProviderModelTests(ApiTestCase):
