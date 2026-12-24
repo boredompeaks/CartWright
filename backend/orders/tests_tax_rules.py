@@ -17,6 +17,8 @@ from orders.tests_refund_tax import TaxedOrderMixin, add_item, taxes
 from orders.tests_refunds import RefundTestBase
 from orders.tests_tax import TAX_ON, TaxTestCase, _rule
 from tax.models import TaxPolicy
+from tax.policy import InvalidTaxInput
+from tax.regimes import get_regime, standard_rule
 
 
 @TAX_ON
@@ -152,6 +154,52 @@ class TaxSettingsCheckTests(TaxTestCase):
     @override_settings(TAX_POLICY_ENABLED=False, TAX_DEFAULT_COUNTRY="")
     def test_tax_off_needs_nothing(self):
         self.assertEqual(self.errors(), [])
+
+    @override_settings(
+        TAX_POLICY_ENABLED=True,
+        TAX_REGIME="IN_GST",
+        TAX_DEFAULT_COUNTRY="IN",
+        TAX_SELLER_JURISDICTION="IN-KA",
+    )
+    def test_tax_on_with_a_mistyped_regime_is_an_error(self):
+        self.assertIn("tax.E002", [e.id for e in checks.run_checks()])
+
+
+@tag("orders")
+class TaxEngineGuardTests(TaxTestCase):
+    def test_an_exclusive_regime_policy_makes_every_rule_exclusive(self):
+        policy = get_regime("IN-GST").build_policy(
+            code="c",
+            version="1",
+            place_of_supply="IN",
+            inclusive=False,
+            rules=[standard_rule("igst", Decimal("18"), "IN")],
+        )
+
+        self.assertFalse(policy.rules[0].inclusive)
+
+    def test_a_negative_rate_is_refused(self):
+        with self.assertRaises(InvalidTaxInput):
+            standard_rule("igst", Decimal("-100"), "IN")
+
+    def test_padded_places_still_overlap(self):
+        self.make_policy(place=" IN-KA ")
+        clash = TaxPolicy(
+            regime="IN-GST",
+            code="next",
+            version="1",
+            currency="INR",
+            place_of_supply="IN-KA",
+            effective_from=date(2026, 1, 1),
+        )
+
+        with self.assertRaises(ValidationError):
+            clash.full_clean()
+
+    def test_both_halves_of_the_merged_union_territory_are_dh(self):
+        gst = get_regime("IN-GST")
+        for name in ("Dadra and Nagar Haveli", "Daman & Diu", "DD", "DN"):
+            self.assertEqual(gst.normalise_region(name), "DH", name)
 
 
 @tag("orders")

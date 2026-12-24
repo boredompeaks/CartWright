@@ -3,6 +3,7 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models.functions import Trim
 
 from .policy import TAX_KIND_MAX_LENGTH
 from .regimes import get_regime, is_registered
@@ -115,10 +116,14 @@ class TaxPolicy(models.Model):
     def _refuse_overlap(self):
         if self.effective_from is None:
             return
-        others = TaxPolicy.objects.filter(
-            currency__iexact=self.currency,
-            place_of_supply__iexact=self.place_of_supply.strip(),
-        ).exclude(pk=self.pk)
+        others = (
+            TaxPolicy.objects.alias(place=Trim("place_of_supply"))
+            .filter(
+                currency__iexact=self.currency,
+                place__iexact=self.place_of_supply.strip(),
+            )
+            .exclude(pk=self.pk)
+        )
         others = others.filter(
             models.Q(effective_to__isnull=True)
             | models.Q(effective_to__gte=self.effective_from)

@@ -2,6 +2,8 @@
 never a change to :mod:`tax.policy`.
 """
 
+from dataclasses import replace
+
 from .policy import (
     MERCHANDISE,
     SHIPPING,
@@ -68,14 +70,15 @@ class TaxRegime:
         reverse_charge_enabled=False,
     ):
         """Compose a :class:`TaxPolicy` with this regime's defaults."""
+        inclusive = self.inclusive if inclusive is None else inclusive
         return TaxPolicy(
             code=code,
             version=str(version),
             seller_jurisdiction=seller_jurisdiction,
             place_of_supply=place_of_supply,
             currency=currency or self.default_currency,
-            inclusive=self.inclusive if inclusive is None else inclusive,
-            rules=tuple(rules),
+            inclusive=inclusive,
+            rules=tuple(replace(rule, inclusive=inclusive) for rule in rules),
             rounding=rounding or self.rounding,
             discount_basis=discount_basis or self.discount_basis,
             shipping_taxability=shipping_taxability or self.shipping_taxability,
@@ -176,7 +179,10 @@ _INDIA_STATE_CODES = {
     "ANDAMAN AND NICOBAR ISLANDS": "AN",
     "CHANDIGARH": "CH",
     "DADRA AND NAGAR HAVELI AND DAMAN AND DIU": "DH",
-    "DAMAN AND DIU": "DD",
+    "DAMAN AND DIU": "DH",
+    "DADRA AND NAGAR HAVELI": "DH",
+    "DD": "DH",
+    "DN": "DH",
     "DELHI": "DL",
     "JAMMU AND KASHMIR": "JK",
     "LADAKH": "LA",

@@ -89,6 +89,8 @@ class TaxRule:
 
     def __post_init__(self):
         # One spelling per component, for selection, rounding and the snapshot.
+        if self.rate < 0:
+            raise InvalidTaxInput("a tax rate cannot be negative")
         kind = self.tax_kind.casefold()
         if len(kind) > TAX_KIND_MAX_LENGTH:
             raise InvalidTaxInput(f"tax component name too long: {self.tax_kind!r}")
