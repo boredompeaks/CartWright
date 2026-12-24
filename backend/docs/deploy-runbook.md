@@ -150,7 +150,9 @@ lock blocks every later query on that table. A timed-out statement is retried
 with backoff (atomic migrations roll back and rerun; outside a transaction only
 the failed statement repeats; a timeout inside a transaction of a non-atomic
 migration stops the run for you to check and rerun). `CONCURRENTLY` statements
-wait as long as they need. After 300 s stuck on a lock, not counting work done
+wait as long as they need, including `DETACH PARTITION CONCURRENTLY` (no table is
+partitioned today; cutting it off leaves a pending detach to `FINALIZE` by hand).
+After 300 s stuck on a lock, not counting work done
 for the first time (a rerun of rolled-back work does count), it exits non-zero, the release stops before the restart
 and the old version keeps serving; migrations already applied stay applied. End
 the blocking transaction (`pg_stat_activity`) and rerun. An `INVALID` index

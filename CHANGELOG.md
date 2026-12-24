@@ -7,6 +7,10 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- feat(ops): Prometheus metrics on an unpublished `:9808` listener (web and Celery worker), load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
+
 ### Changed
 
 - feat(ops): web and Celery concurrency size themselves from PostgreSQL's connection limits, cores and memory; `GUNICORN_*` and `CELERY_WORKER_CONCURRENCY` are optional overrides.
