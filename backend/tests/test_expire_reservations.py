@@ -3,6 +3,8 @@ from io import StringIO
 from unittest.mock import patch
 
 from django.core.management import call_command
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 import products.management.commands.expire_reservations as sweep_module
@@ -141,6 +143,58 @@ class ExpireReservationsCommandTests(SweepHarness):
         self.assertEqual(shared.stock, 9)
         self.assertEqual(other.stock, 6)
 
+    def test_hold_naming_another_products_variant_is_not_attributed_to_it(self):
+        product = self.make_product(name="Holder", stock=5)
+        foreign = self.make_product(name="Foreign", stock=7)
+        self.make_hold("alice", product)
+        self.make_hold("bob", foreign)
+        StockReservation.objects.filter(product=product).update(
+            variant=foreign.variants.get()
+        )
+
+        call_command("expire_reservations", verbosity=0)
+
+        row = StockMovement.objects.get(product=product)
+        self.assertIsNone(row.variant_id)
+        self.assertEqual(row.stock_after, 5)
+
+    def test_hold_naming_a_variant_outside_the_batch_is_never_locked(self):
+        product = self.make_product(name="Holder", stock=5)
+        foreign = self.make_product(name="Foreign", stock=7)
+        self.make_hold("alice", product)
+        StockReservation.objects.update(variant=foreign.variants.get())
+
+        with CaptureQueriesContext(connection) as captured:
+            call_command("expire_reservations", verbosity=0)
+
+        self.assertIsNone(StockMovement.objects.get().variant_id)
+        variant_locks = [
+            query["sql"]
+            for query in captured.captured_queries
+            if 'FROM "products_productvariant"' in query["sql"]
+        ]
+        self.assertEqual(len(variant_locks), 1)
+        self.assertIn(
+            f'"product_id" IN ({product.pk})', variant_locks[0].split("WHERE")[1]
+        )
+
+    def test_sweep_locks_all_products_before_any_variant(self):
+        first = self.make_product(name="First", stock=5)
+        second = self.make_product(name="Second", stock=5)
+        self.make_hold("alice", second)
+        self.make_hold("bob", first)
+
+        with CaptureQueriesContext(connection) as captured:
+            call_command("expire_reservations", verbosity=0)
+
+        reads = [
+            query["sql"].split('FROM "')[1].split('"')[0]
+            for query in captured.captured_queries
+            if query["sql"].startswith("SELECT")
+            and 'FROM "products_stockreservation"' not in query["sql"]
+        ]
+        self.assertEqual(reads, ["products_products", "products_productvariant"])
+
     def test_hold_rearmed_mid_sweep_is_skipped_not_released(self):
         """Race: a checkout retry re-arms a lapsed hold between the sweep's snapshot and its flip; the conditional UPDATE re-filters on status AND expiry at flip time."""
         raced = self.make_product(name="Raced", stock=3)
@@ -152,18 +206,15 @@ class ExpireReservationsCommandTests(SweepHarness):
         rearmed = False
 
         class RacingManager:
-            # Minimal shim over the real manager: the first product the sweep locks wins the race, re-arming the hold like a checkout retry would.
-            def select_for_update(self):
-                return self
-
-            def get(self, **kwargs):
+            # A checkout retry re-arms the hold just before the sweep locks.
+            def select_for_update(self, **kwargs):
                 nonlocal rearmed
                 if not rearmed:
                     rearmed = True
                     StockReservation.objects.filter(order=raced_order).update(
                         expires_at=timezone.now() + timedelta(minutes=10)
                     )
-                return real_manager.select_for_update().get(**kwargs)
+                return real_manager.select_for_update(**kwargs)
 
         with patch.object(sweep_module, "Product") as shimmed:
             shimmed.objects = RacingManager()

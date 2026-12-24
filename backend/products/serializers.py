@@ -13,6 +13,7 @@ from .models import (
     ProductVariant,
     StockMovement,
     lock_catalogue_aggregates,
+    lock_variants_for_delete,
 )
 
 
@@ -424,34 +425,31 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                 ready.append((old, -old_contrib, 0))
         return ready, pending_new
 
-    def _replace_variants(self, product, variants, *, opening=False):
-        """Replace the variant set. The legacy price/stock columns are NOT
-        refreshed (post-flip they are frozen; the replaced rows are the
-        authority), so no write-through cache remains.
+    @staticmethod
+    def _is_referenced(variant):
+        return (
+            variant.cart_items.exists()
+            or variant.order_items.exists()
+            or variant.stock_movements.exists()
+            or variant.stock_reservations.exists()
+        )
 
-        An update whose aggregate stock moves lands one product-level
-        StockMovement (``variant`` NULL: the replacement churns variant
-        identities, and a movement must never point at a row about to be
-        deleted) with ``stock_after`` the new aggregate. A constant-total
-        redistribution instead lands one variant-keyed movement per
-        variant whose active contribution changed (#187-F4), so per-variant
-        sellable stock never moves silently; the capability gate in
-        ``validate`` already ran. Creation is the opening balance and
-        stays ledger-exempt.
+    def _replace_variants(self, product, variants, *, opening=False):
+        """Replace the variant set.
+
+        An aggregate stock move lands one product-level StockMovement; a
+        constant-total redistribution lands one per variant whose active
+        contribution moved. Creation is the opening balance: ledger-exempt.
         """
-        # Lock the product row first (adjust_stock's product->variant
-        # order), then the existing variant rows (id order): the reconcile
-        # below writes absolute stocks for rows the payload names, and
-        # an unlocked read-modify-write could resurrect units a sale
-        # committed between the view's prefetch and this save. Omitted
-        # stocks resolve against these locked rows ("unchanged"). The
-        # product lock also serializes the variant-less legacy balance
-        # below, which no variant lock covers (#241 gate).
+        # Product before variants. Omitted stocks resolve against these locked
+        # rows; only rows about to be deleted are later raised to FOR UPDATE.
         locked_product = None
         if not opening:
-            locked_product = Product.objects.select_for_update().get(pk=product.pk)
+            locked_product = Product.objects.select_for_update(no_key=True).get(
+                pk=product.pk
+            )
         existing = (
-            list(product.variants.select_for_update().order_by("id"))
+            list(product.variants.select_for_update(no_key=True).order_by("id"))
             if not opening
             else list(product.variants.all())
         )
@@ -528,16 +526,13 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                         delta=move_delta,
                         stock_after=stock_after,
                     )
-        for old in existing:
-            if old.id in claimed_ids:
-                continue
-            referenced = (
-                old.cart_items.exists()
-                or old.order_items.exists()
-                or old.stock_movements.exists()
-                or old.stock_reservations.exists()
-            )
-            if referenced:
+        unclaimed = [old for old in existing if old.id not in claimed_ids]
+        # Lock what looks deletable, then look again: a reference committed
+        # since the first look is seen, and none can commit after the lock.
+        doomed = {old.id for old in unclaimed if not self._is_referenced(old)}
+        lock_variants_for_delete(doomed)
+        for old in unclaimed:
+            if old.id not in doomed or self._is_referenced(old):
                 old.is_active = False
                 old.save(update_fields=["is_active"])
             else:

@@ -309,6 +309,11 @@ class Product(models.Model):
                         setattr(self, name, getattr(persisted, name))
             self._save_with_generated_slug(*args, **kwargs)
 
+    def delete(self, *args, **kwargs):
+        with transaction.atomic():
+            lock_products_for_delete([self.pk])
+            return super().delete(*args, **kwargs)
+
     def _save_with_generated_slug(self, *args, **kwargs):
         if self.slug:
             super().save(*args, **kwargs)
@@ -587,6 +592,30 @@ class Product(models.Model):
         return self.name
 
 
+def lock_variants_for_delete(variant_ids):
+    """Lock doomed variants FOR UPDATE, ascending, after their product.
+
+    A child row committed between the delete's collection and its DELETE would
+    fail the foreign key; FOR UPDATE makes that commit wait.
+    """
+    for chunk in _aggregate_chunks(sorted(variant_ids)):
+        list(
+            ProductVariant.objects.select_for_update()
+            .filter(pk__in=chunk)
+            .order_by("id")
+        )
+
+
+def lock_products_for_delete(product_ids):
+    """Lock doomed products, then their variants, before a cascading delete."""
+    ids = sorted(product_ids)
+    for chunk in _aggregate_chunks(ids):
+        list(Product.objects.select_for_update().filter(pk__in=chunk).order_by("id"))
+    lock_variants_for_delete(
+        ProductVariant.objects.filter(product_id__in=ids).values_list("pk", flat=True)
+    )
+
+
 class ProductVariantQuerySet(models.QuerySet):
     """Bulk writes keep Product's variant aggregates exact or are refused.
 
@@ -599,7 +628,9 @@ class ProductVariantQuerySet(models.QuerySet):
         ids = sorted(set(product_ids))
         for chunk in _aggregate_chunks(ids):
             list(
-                Product.objects.select_for_update().filter(pk__in=chunk).order_by("id")
+                Product.objects.select_for_update(no_key=True)
+                .filter(pk__in=chunk)
+                .order_by("id")
             )
         return ids
 
@@ -642,6 +673,7 @@ class ProductVariantQuerySet(models.QuerySet):
             lock_catalogue_aggregates()
             product_ids = set(self.values_list("product_id", flat=True))
             ids = self._lock_products(product_ids)
+            lock_variants_for_delete(self.values_list("pk", flat=True))
             result = super().delete()
             Product.refresh_aggregate_rows(ids)
         return result
@@ -768,15 +800,13 @@ class ProductVariant(models.Model):
                 # No parent to lock: let Django raise the FK error as before.
                 self._save_with_generated_sku(*args, **kwargs)
                 return
-            # Creation flips the product to variant authority, so it takes
-            # the product row lock first (adjust_stock's order, as retire
-            # and delete already do) inside one transaction: a concurrent
-            # Product.save() freeze guard either runs before this lock
-            # (no variant existed at its write) or after this commit (and
-            # sees the variant) — never in between (#187 F5). The same lock
-            # serializes the catalogue aggregate refresh (#354).
+            # Creation flips the product to variant authority: the product
+            # lock serializes Product.save()'s freeze guard and the
+            # aggregate refresh against it.
             with transaction.atomic():
-                Product.objects.select_for_update().filter(pk=self.product_id).first()
+                Product.objects.select_for_update(no_key=True).filter(
+                    pk=self.product_id
+                ).first()
                 self._save_with_generated_sku(*args, **kwargs)
                 self._refresh_product_aggregates()
             return
@@ -861,18 +891,12 @@ class ProductVariant(models.Model):
         raise AssertionError("sku candidate walk exhausted")  # pragma: no cover
 
     def delete(self, *args, **kwargs):
-        # Deleting the last stocked variant is a sellout too: under the
-        # parent product lock (the retirement order above), re-arm opt-ins
-        # when the aggregate reaches zero (#241 gate). Queryset deletes
-        # bypass this; the admin bulk-delete path re-arms explicitly.
+        # Queryset deletes bypass this re-arm; the admin bulk delete repeats it.
         if self.pk is None:
             return super().delete(*args, **kwargs)
         with transaction.atomic():
-            # The instance can be stale: another writer may have re-parented
-            # the row since it was loaded. The row's product, read under the
-            # aggregate-writer lock, is the authority for the lock and the
-            # refresh - never self.product_id, which may name the old parent
-            # (#355 F6).
+            # self.product_id may be stale after a re-parent; the row read
+            # under the aggregate-writer lock is the authority.
             lock_catalogue_aggregates()
             product_id = (
                 ProductVariant.objects.filter(pk=self.pk)
@@ -881,7 +905,12 @@ class ProductVariant(models.Model):
             )
             if product_id is None:
                 return super().delete(*args, **kwargs)
-            product = Product.objects.select_for_update().filter(pk=product_id).first()
+            product = (
+                Product.objects.select_for_update(no_key=True)
+                .filter(pk=product_id)
+                .first()
+            )
+            lock_variants_for_delete([self.pk])
             aggregate_before = (
                 ProductVariant.objects.filter(
                     product_id=product_id, is_active=True
@@ -961,18 +990,12 @@ def _remember_raw_variant_source(sender, instance, raw, using, **kwargs):
     product_ids.discard(None)
     if not product_ids:
         return
-    # task: PR355-r5
-    # Product rows BEFORE the variant row write, or loaddata inverts the
-    # product -> variant order every other writer holds
-    # (ProductVariant.save locks the product before its UPDATE) and deadlocks
-    # against a concurrent variant save: the raw thread holds the variant row
-    # and waits for the product, the other holds the product and waits for the
-    # variant (PostgreSQL "deadlock detected"). The post_save lock below is
-    # then reentrant; the refresh stays under it.
+    # Products before the variant row write, or loaddata inverts the lock order
+    # and deadlocks against a concurrent ProductVariant.save().
     with transaction.atomic(using=using):
         list(
             Product.objects.using(using)
-            .select_for_update()
+            .select_for_update(no_key=True)
             .filter(pk__in=product_ids)
             .order_by("id")
         )
@@ -989,7 +1012,7 @@ def _refresh_raw_variant_aggregates(sender, instance, raw, using, **kwargs):
     with transaction.atomic(using=using):
         list(
             Product.objects.using(using)
-            .select_for_update()
+            .select_for_update(no_key=True)
             .filter(pk__in=product_ids)
             .order_by("id")
         )
