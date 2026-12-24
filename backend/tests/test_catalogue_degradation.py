@@ -707,10 +707,21 @@ class SearchBreakerIsolationTests(ApiTestCase):
         self.assertEqual(catalogue.breaker.state(), "open")
         self.assertEqual(catalogue.search_breaker.state(), "open")
 
-    def test_an_open_main_breaker_sheds_search(self):
+    def test_an_open_main_breaker_sheds_search_and_is_named(self):
         self._fail(_canceled(), {})
-        self._assert_search_is_shed()
+        with self.assertLogs(catalogue.logger, "WARNING") as logs:
+            self._assert_search_is_shed()
+        self.assertIn("breaker=catalogue breaker_state=open", logs.output[0])
         self.assertEqual(catalogue.search_breaker.state(), "closed")
+
+    def test_staff_health_shows_an_open_search_breaker(self):
+        with self.assertLogs(catalogue.logger, "WARNING") as logs:
+            self._fail(_canceled(), {"search": "rose"}, times=6)
+        self.assertIn("breaker=catalogue-search breaker_state=open", logs.output[-1])
+        self.client.force_authenticate(self.make_staff())
+        checks = self.client.get("/api/v1/admin/health/").json()["checks"]
+        self.assertEqual(checks["catalogue_search_breaker_state"], "open")
+        self.assertEqual(checks["catalogue_breaker_state"], "closed")
 
     def test_search_never_takes_the_main_probe(self):
         self._fail(_canceled(), {})

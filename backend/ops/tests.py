@@ -62,6 +62,7 @@ STAFF_HEALTH_CHECKS = {
     "notification_expired_undelivered",
     "notification_oldest_pending_intent_age_seconds",
     "catalogue_breaker_state",
+    "catalogue_search_breaker_state",
     "catalogue_latency_ms",
     "catalogue_served",
     "catalogue_shed",

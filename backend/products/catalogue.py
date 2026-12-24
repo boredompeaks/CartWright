@@ -125,7 +125,12 @@ def catalogue_snapshot():
     with _counter_lock:
         counters = dict(_counters)
         latency_ms = round(_latency_ewma_ms, 1)
-    return {"breaker_state": breaker.state(), "latency_ms": latency_ms, **counters}
+    return {
+        "breaker_state": breaker.state(),
+        "search_breaker_state": search_breaker.state(),
+        "latency_ms": latency_ms,
+        **counters,
+    }
 
 
 def reset_catalogue_state():
@@ -220,8 +225,9 @@ def catalogue_get(request, build):
             return _served(entry["payload"])
     searching = bool(request.query_params.get("search"))
     gate = search_breaker if searching else breaker
-    database_down = searching and breaker.state() in (OPEN, HALF_OPEN)
-    if database_down or not gate.allow():
+    if searching and breaker.state() in (OPEN, HALF_OPEN):
+        return _degraded_or_shed(request, entry, staff, breaker)
+    if not gate.allow():
         return _degraded_or_shed(request, entry, staff, gate)
     started = time.monotonic()
     try:

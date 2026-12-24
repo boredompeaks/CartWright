@@ -1,6 +1,7 @@
 from decimal import Decimal, InvalidOperation
 from functools import reduce
 from operator import or_
+from string import punctuation, whitespace
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
@@ -108,8 +109,10 @@ def _check_text_params(params):
 
 
 def _fuzzy_can_add_matches(search):
-    """A one- or two-character word cannot pass a trigram threshold without
-    also being a substring, so fuzzy operators would only add cost."""
+    """pg_trgm finds no trigram in ASCII punctuation or space, and a one- or
+    two-character word cannot pass a threshold without also being a substring."""
+    if not search.strip(punctuation + whitespace):
+        return False
     return len(search) > 2 or not search.isalnum()
 
 

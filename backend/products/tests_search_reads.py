@@ -175,6 +175,8 @@ class CatalogueSearchMatchTests(ApiTestCase):
             "ro",
             "%%",
             "a_",
+            ".",
+            "--- !",
             "1",
             "10",
             "é",
@@ -190,7 +192,14 @@ class CatalogueSearchMatchTests(ApiTestCase):
 
     @PG_ONLY
     def test_one_and_two_letter_words_skip_the_fuzzy_operators(self):
-        for term, fuzzy in (("a", False), ("of", False), ("oil", True), ("a.", True)):
+        for term, fuzzy in (
+            ("a", False),
+            ("of", False),
+            (".", False),
+            ("--- !", False),
+            ("oil", True),
+            ("a.", True),
+        ):
             with self.subTest(term=term):
                 sql = str(_apply_search(_catalogue_queryset(), term).query)
                 self.assertEqual("<%" in sql or "%>" in sql, fuzzy, sql)
