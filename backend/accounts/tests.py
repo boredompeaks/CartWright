@@ -2,18 +2,22 @@ import os
 import time
 import unittest
 from datetime import date, timedelta
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from unittest import mock
 
 from django.conf import settings
+from django.contrib import admin
 from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
 from django.core import mail, signing
 from django.core.cache import cache
 from django.core.management import call_command
 from django.core.signing import TimestampSigner
+from django.db import connection
 from django.test import SimpleTestCase, override_settings, tag
+from django.test.utils import CaptureQueriesContext
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 from rest_framework.settings import api_settings
@@ -40,6 +44,7 @@ from common import notifications
 from common.models import AuditEvent
 from common.testing import ApiTestCase, extract_link_params
 from config.settings import _env_iso_date
+from orders.models import Order
 
 # Anchor the deployment-contract fixture to the module, not the runner's cwd:
 # the canonical Django runner starts in backend/, while pytest starts at the
@@ -2087,3 +2092,74 @@ class AddressApiTests(ApiTestCase):
             res = self.create(self.payload(is_default=True))
         self.assertEqual(res.status_code, 201, res.data)
         lock.assert_called_once()
+
+
+class AccountAdminListQueryTests(ApiTestCase):
+    def setUp(self):
+        self.root = User.objects.create_superuser(
+            "account-list-root", "account-list-root@example.com", "x"
+        )
+        self.client.force_login(self.root)
+
+    def _count(self, url):
+        with CaptureQueriesContext(connection) as queries:
+            res = self.client.get(url)
+        self.assertEqual(res.status_code, 200)
+        return len(queries)
+
+    def _customers(self, first, last):
+        for index in range(first, last):
+            buyer = self.make_user(f"query-customer-{index}")
+            for order_index in range(2):
+                Order.objects.create(
+                    user=buyer,
+                    order_number=f"ORD-UQ-{index}-{order_index}",
+                    full_name="Query Customer",
+                    phone="9876500011",
+                    address="1 Query Lane",
+                    city="Mumbai",
+                    state="Maharashtra",
+                    pincode="400001",
+                    total_amount=Decimal("100.00"),
+                    status="confirmed",
+                )
+
+    def _order(self, user, number, status, amount):
+        return Order.objects.create(
+            user=user,
+            order_number=f"ORD-MIX-{number}",
+            full_name="Mixed Status",
+            phone="9876500012",
+            address="2 Mix Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal(amount),
+            status=status,
+        )
+
+    def test_user_list_shows_order_count_and_spent_total(self):
+        buyer = self.make_user("mixed-status-buyer")
+        empty = self.make_user("empty-orders-buyer")
+        self._order(buyer, "1", "confirmed", "100.00")
+        self._order(buyer, "2", "shipped", "250.75")
+        self._order(buyer, "3", "pending", "999.00")
+        self._order(buyer, "4", "cancelled", "888.00")
+
+        res = self.client.get("/admin/auth/user/")
+        self.assertEqual(res.status_code, 200)
+        listed = {user.username: user for user in res.context["cl"].result_list}
+        model_admin = admin.site._registry[User]
+
+        self.assertEqual(model_admin.order_count(listed[buyer.username]), 4)
+        self.assertEqual(model_admin.spent_total(listed[buyer.username]), "₹350.75")
+        self.assertEqual(model_admin.order_count(listed[empty.username]), 0)
+        self.assertEqual(model_admin.spent_total(listed[empty.username]), "₹0")
+        self.assertContains(res, "₹350.75")
+
+    def test_user_list_queries_do_not_grow_with_rows(self):
+        self._customers(0, 2)
+        two = self._count("/admin/auth/user/")
+        self._customers(2, 12)
+        twelve = self._count("/admin/auth/user/")
+        self.assertEqual(two, twelve)

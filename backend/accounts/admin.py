@@ -6,7 +6,8 @@ from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 from django.contrib.auth.forms import UserChangeForm
 from django.contrib.auth.models import Group, User
 from django.core.exceptions import PermissionDenied
-from django.db.models import Sum
+from django.db.models import Count, IntegerField, OuterRef, Subquery, Sum
+from django.db.models.functions import Coalesce
 from django.urls import reverse
 
 from common.admin import CONFIRM_FIELD, CONFIRMATION_YES, RoleAwareModelAdmin
@@ -222,9 +223,32 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         unfiltered queryset.
         """
         queryset = super().get_queryset(request)
-        if request.user.is_superuser:
-            return queryset
-        return queryset.exclude(is_superuser=True)
+        if not request.user.is_superuser:
+            queryset = queryset.exclude(is_superuser=True)
+        order_count = (
+            Order.objects.filter(user=OuterRef("pk"))
+            .order_by()
+            .values("user")
+            .annotate(total=Count("pk"))
+            .values("total")[:1]
+        )
+        spent_total = (
+            Order.objects.filter(
+                user=OuterRef("pk"),
+                status__in=("confirmed", "shipped", "delivered"),
+            )
+            .order_by()
+            .values("user")
+            .annotate(total=Sum("total_amount"))
+            .values("total")[:1]
+        )
+        return queryset.annotate(
+            _order_count=Coalesce(
+                Subquery(order_count, output_field=IntegerField()),
+                0,
+            ),
+            _spent_total=Subquery(spent_total),
+        )
 
     def user_change_password(self, request, id, form_url=""):
         """Guard the inherited per-user password-change view explicitly.
@@ -379,13 +403,18 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
 
     @admin.display(description="Orders")
     def order_count(self, obj):
+        if hasattr(obj, "_order_count"):
+            return obj._order_count
         return obj.orders.count()
 
     @admin.display(description="Spent")
     def spent_total(self, obj):
-        total = obj.orders.filter(
-            status__in=("confirmed", "shipped", "delivered")
-        ).aggregate(s=Sum("total_amount"))["s"]
+        if hasattr(obj, "_spent_total"):
+            total = obj._spent_total
+        else:
+            total = obj.orders.filter(
+                status__in=("confirmed", "shipped", "delivered")
+            ).aggregate(s=Sum("total_amount"))["s"]
         return f"₹{total}" if total is not None else "₹0"
 
 
