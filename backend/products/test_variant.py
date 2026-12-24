@@ -54,6 +54,8 @@ class ProductVariantSchemaTests(ApiTestCase):
                 "price",
                 "stock",
                 "is_active",
+                "tax_code",
+                "hsn_code",
                 "position",
                 "size_value",
                 "size_unit",

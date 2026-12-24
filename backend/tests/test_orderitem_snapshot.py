@@ -116,6 +116,7 @@ class OrderItemSnapshotTests(ApiTestCase):
                 "price",
                 "quantity",
                 "subtotal",
+                "tax_amount",
             ),
         )
         from django.contrib.admin.sites import site

@@ -179,6 +179,9 @@ class Product(models.Model):
     # authority, safety stock only narrows what may be promised.
     safety_stock = models.PositiveBigIntegerField(default=0)
     category = models.CharField(max_length=50)
+    # Tax classification keys (rates live in tax.TaxRate); variant wins.
+    tax_code = models.CharField(max_length=40, blank=True, default="", db_default="")
+    hsn_code = models.CharField(max_length=12, blank=True, default="", db_default="")
     # Delist flips state only: never touch ``stock`` or write a StockMovement.
     # Default on-sale (a False default would empty the live catalogue).
     is_active = models.BooleanField(default=True)
@@ -873,6 +876,9 @@ class ProductVariant(models.Model):
     )
     stock = models.PositiveBigIntegerField(default=0)
     is_active = models.BooleanField(default=True)
+    # Per-variant tax classification; blank falls back to the product's.
+    tax_code = models.CharField(max_length=40, blank=True, default="", db_default="")
+    hsn_code = models.CharField(max_length=12, blank=True, default="", db_default="")
     position = models.PositiveSmallIntegerField(default=0, blank=True)
     # Structured mirror of the display name; optional because a variant may
     # be labelled with only a free-form name.

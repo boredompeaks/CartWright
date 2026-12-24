@@ -69,6 +69,7 @@ class OrderReadQueryBudgetTests(ApiTestCase):
             "quantity": quantity,
             "subtotal": subtotal,
             "currency": "INR",
+            "tax_amount": "0.00",
         }
 
     def _body(self, pk):
@@ -90,6 +91,8 @@ class OrderReadQueryBudgetTests(ApiTestCase):
             "coupon": f"SAVE{pk}",
             "discount_amount": "1.00",
             "total_amount": "31.00",
+            "tax_amount": "0.00",
+            "tax_inclusive": True,
             "shipping_method": f"method-{pk}",
             "shipping_amount": "2.00",
             "shipping_method_code": f"method-{pk}",
