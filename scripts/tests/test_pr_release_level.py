@@ -12,6 +12,7 @@ Run from the repo root with
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -224,6 +225,68 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)  # floor is patch; major clears it
         errors = evaluate("Release-Level: none", ["backend/orders/views.py"], [])
         self.assertEqual(len(errors), 1)
+
+
+RENOVATE_CONFIG = Path(__file__).resolve().parents[2] / "renovate.json"
+
+
+class RenovateFooterTests(unittest.TestCase):
+    def load_config(self):
+        return json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))
+
+    def test_default_footer_satisfies_backend_frontend_and_compose_paths(self):
+        footer = self.load_config()["prFooter"]
+        for path in (
+            "backend/requirements.lock",
+            "frontend/package-lock.json",
+            "backend/Dockerfile.test",
+            "docker-compose.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(evaluate(footer, [path]), [])
+
+    def test_github_actions_footer_satisfies_workflow_path(self):
+        rules = self.load_config()["packageRules"]
+        rule = next(r for r in rules if "github-actions" in r.get("matchManagers", []))
+        self.assertEqual(
+            evaluate(rule["prFooter"], [".github/workflows/backend-tests.yml"]), []
+        )
+
+    def test_major_rule_is_last_and_its_footer_has_no_release_level(self):
+        rules = self.load_config()["packageRules"]
+        major_rule = rules[-1]
+        self.assertEqual(major_rule.get("matchUpdateTypes"), ["major"])
+        errors = evaluate(major_rule["prFooter"], ["backend/orders/views.py"])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("missing `Release-Level:`", errors[0])
+
+    def test_every_other_pr_footer_parses_to_one_valid_level(self):
+        def collect_footers(value):
+            if isinstance(value, dict):
+                footers = [value["prFooter"]] if "prFooter" in value else []
+                for child in value.values():
+                    footers.extend(collect_footers(child))
+                return footers
+            if isinstance(value, list):
+                footers = []
+                for child in value:
+                    footers.extend(collect_footers(child))
+                return footers
+            return []
+
+        config = self.load_config()
+        major_footer = config["packageRules"][-1]["prFooter"]
+        footers = [
+            footer
+            for footer in collect_footers(config)
+            if footer != major_footer
+        ]
+        self.assertGreaterEqual(len(footers), 2)
+        for footer in footers:
+            with self.subTest(footer=footer):
+                level, error = parse_level(footer)
+                self.assertIsNone(error)
+                self.assertIn(level, ("none", "patch", "minor", "major"))
 
 
 class CommandTests(unittest.TestCase):
