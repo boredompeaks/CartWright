@@ -1004,6 +1004,35 @@ class OpsServicesTests(ApiTestCase):
         self.assertEqual(len(stats["recent_orders"]), 5)
         self.assertIn("support_email", stats)
 
+    def test_revenue_excludes_tax_while_gmv_stays_gross(self):
+        from decimal import Decimal
+
+        from orders.models import Order
+
+        buyer = self.make_user("taxbuyer")
+        Order.objects.create(
+            user=buyer,
+            full_name="a",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            status="confirmed",
+            total_amount=Decimal("118.00"),
+            tax_amount=Decimal("18.00"),
+        )
+        with override_settings(TAX_POLICY_ENABLED=True):
+            stats = get_stats()
+            series = get_sales_series()
+        # Revenue is what the merchant keeps; tax is pass-through. GMV stays
+        # the customer's gross payable.
+        self.assertEqual(stats["revenue"], "100.00")
+        self.assertEqual(stats["gmv"], "118.00")
+        entry = {row["date"]: row for row in series}[timezone.localdate()]
+        self.assertEqual(entry["revenue"], Decimal("100.00"))
+        self.assertEqual(entry["gmv"], Decimal("118.00"))
+
     def test_get_stats_on_empty_store(self):
         stats = get_stats()
         self.assertEqual(stats["orders_total"], 0)

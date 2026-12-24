@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import JsonResponse
@@ -199,11 +200,14 @@ def dashboard(request):
     # summary gives screen readers the real totals.
     sales_max_revenue = max(day["revenue"] for day in sales_series)
     sales_total_revenue = sum((day["revenue"] for day in sales_series), Decimal("0.00"))
+    sales_total_gmv = sum((day["gmv"] for day in sales_series), Decimal("0.00"))
     sales_total_orders = sum(day["orders"] for day in sales_series)
     sales_summary = (
         f"Sales over time for the last {len(sales_series)} days: "
         f"{sales_total_orders} paid orders, total revenue ₹{sales_total_revenue}"
     )
+    if settings.TAX_POLICY_ENABLED:
+        sales_summary += f", gross payable (GMV) ₹{sales_total_gmv}"
 
     # One batched pk -> username fetch (no N+1); a user that vanishes between
     # get_stats() and here degrades to a dash, never a 500.

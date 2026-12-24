@@ -256,8 +256,9 @@ def _refund_request_miss():
 def refund_request_amount(order, item_ids):
     """The money a filed request asks for, in 2 dp: empty ``items`` means the
     order's remaining refundable balance, otherwise the frozen ``subtotal`` sum
-    of the named lines. Raises :class:`RefundRefused` when a named line is no
-    longer on the order."""
+    of the named lines, plus their frozen tax when it is not already inside the
+    price. Raises :class:`RefundRefused` when a named line is no longer on the
+    order."""
     ids = list(dict.fromkeys(item_ids or []))
     if not ids:
         return quantize_money(order.refundable_remaining)
@@ -267,7 +268,11 @@ def refund_request_amount(order, item_ids):
             "This request names order items that are no longer on the order",
             code="invalid",
         )
-    return quantize_money(sum((line.subtotal for line in lines), Decimal("0.00")))
+    total = sum((line.subtotal for line in lines), Decimal("0.00"))
+    if order.tax_amount:
+        rows = order.tax_lines.filter(order_item_id__in=ids, inclusive=False)
+        total += sum(row.tax_amount for row in rows)
+    return quantize_money(total)
 
 
 @extend_schema(
