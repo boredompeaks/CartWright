@@ -89,6 +89,8 @@ class ReadAvailableTests(TransactionTestCase):
         before = budget_module.read_available(self.url())
         with psycopg.connect(self.url()):
             self.assertEqual(budget_module.read_available(self.url()), before)
+        upper = self.url().replace("postgresql://", "POSTGRESQL://")
+        self.assertEqual(budget_module.read_available(upper), before)
         # Another database on the same server is someone else.
         with psycopg.connect(self.url("postgres")):
             self.assertEqual(budget_module.read_available(self.url()), before - 1)

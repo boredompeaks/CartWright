@@ -30,30 +30,33 @@ def invalid_indexes(connection):
         return [name for (name,) in cursor.fetchall()]
 
 
-def run(connection, migrate, write):
+def run(connection, migrate, write, replay_safe):
     """Call ``migrate`` with a short lock_timeout, retrying lock timeouts.
 
-    Outside a transaction only the failed statement is repeated, so a non-atomic
-    migration does not replay what it already committed. Inside one, the
-    migration rolled back whole and ``migrate`` resumes from it.
+    Outside a transaction only the failed statement is repeated. Inside one, the
+    block rolled back and ``migrate`` resumes from that migration, but only if
+    ``replay_safe()`` says it is atomic: a non-atomic one may have committed
+    steps that must not run twice unattended.
     """
-    waited = 0.0
+    stuck_since = None
     delay = FIRST_DELAY_SECONDS
 
     def back_off(exc):
-        nonlocal waited, delay
+        nonlocal stuck_since, delay
         if not _is_lock_timeout(exc):
             raise exc
-        if waited >= GIVE_UP_AFTER_SECONDS:
+        # Wall time, so work repeated by each rerun counts too.
+        stuck_since = stuck_since or time.monotonic()
+        stuck = time.monotonic() - stuck_since
+        if stuck >= GIVE_UP_AFTER_SECONDS:
             raise CommandError(
-                f"migrate gave up: a table lock stayed busy through {waited:.0f}s "
+                f"migrate gave up: a table lock stayed busy through {stuck:.0f}s "
                 "of retries. Migrations already applied stay applied; the running "
                 "version keeps serving. End the long transaction (see "
                 "pg_stat_activity) and rerun the release."
             ) from exc
         write(f"migrate: lock busy, retrying in {delay:g}s")
         time.sleep(delay)
-        waited += delay
         delay = min(delay * 2, MAX_DELAY_SECONDS)
 
     def guard(execute, sql, params, many, context):
@@ -65,10 +68,15 @@ def run(connection, migrate, write):
         raw = context["cursor"].cursor
         if concurrently:
             raw.execute("SET lock_timeout = 0")
+        nonlocal stuck_since, delay
         try:
             while True:
                 try:
-                    return execute(sql, params, many, context)
+                    result = execute(sql, params, many, context)
+                    # A migration got recorded: the next wait starts afresh.
+                    if str(sql).startswith('INSERT INTO "django_migrations"'):
+                        stuck_since, delay = None, FIRST_DELAY_SECONDS
+                    return result
                 except OperationalError as exc:
                     if connection.in_atomic_block:
                         raise
@@ -85,6 +93,13 @@ def run(connection, migrate, write):
                 try:
                     return migrate()
                 except OperationalError as exc:
+                    if _is_lock_timeout(exc) and not replay_safe():
+                        raise CommandError(
+                            "migrate stopped: a table lock was busy inside a "
+                            "non-atomic migration, which may have committed steps. "
+                            "The running version keeps serving. End the long "
+                            "transaction (see pg_stat_activity) and rerun."
+                        ) from exc
                     back_off(exc)
     finally:
         # A dead connection must not replace the error that killed it.

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import psycopg
 from django.core.management import call_command, get_commands, load_command_class
+from django.core.management.base import CommandError
 from django.db import connection
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.recorder import MigrationRecorder
@@ -22,11 +23,18 @@ from common import lock_safe_migrate
 MIGRATION = """
 from django.db import migrations
 
+STATEMENTS = {statements!r}
+OPERATIONS = [migrations.RunSQL(sql) for sql in STATEMENTS]
+if {inner_atomic}:
+    OPERATIONS[-1] = migrations.RunPython(
+        lambda apps, editor: editor.execute(STATEMENTS[-1]), atomic=True
+    )
+
 
 class Migration(migrations.Migration):
     atomic = {atomic}
     dependencies = [("common", "{leaf}")]
-    operations = [migrations.RunSQL(sql) for sql in {statements!r}]
+    operations = OPERATIONS
 """
 ADD_COLUMN = "ALTER TABLE lock_probe ADD COLUMN extra int"
 ADD_INDEX = "CREATE INDEX CONCURRENTLY lock_probe_side_idx ON lock_side (id)"
@@ -52,7 +60,7 @@ class MigrateLockRetryTests(TransactionTestCase):
         self.addCleanup(conn.close)
         return conn
 
-    def migration(self, *statements, atomic=True):
+    def migration(self, *statements, atomic=True, inner_atomic=False):
         """Serve common's migrations plus one more from a throwaway package."""
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
@@ -60,7 +68,12 @@ class MigrateLockRetryTests(TransactionTestCase):
         shutil.copytree(Path(lock_safe_migrate.__file__).parent / "migrations", package)
         leaf = MigrationLoader(None).graph.leaf_nodes("common")[0][1]
         (package / f"{NAME}.py").write_text(
-            MIGRATION.format(atomic=atomic, leaf=leaf, statements=statements)
+            MIGRATION.format(
+                atomic=atomic,
+                leaf=leaf,
+                statements=statements,
+                inner_atomic=inner_atomic,
+            )
         )
         sys.path.insert(0, str(root))
         self.addCleanup(sys.path.remove, str(root))
@@ -141,6 +154,27 @@ class MigrateLockRetryTests(TransactionTestCase):
         self.hold("SELECT * FROM lock_probe", seconds=1.5)
         self.assertIn("lock busy, retrying", self.migrate())
         self.assertTrue(self.column_exists())
+
+    def test_non_atomic_with_an_atomic_step_is_not_replayed(self):
+        self.migration(
+            "ALTER TABLE lock_side ADD COLUMN extra int",
+            ADD_COLUMN,
+            atomic=False,
+            inner_atomic=True,
+        )
+        self.hold("SELECT * FROM lock_probe", seconds=1.5)
+        with self.assertRaisesMessage(CommandError, "non-atomic migration"):
+            self.migrate()
+        self.assertFalse(self.column_exists())
+
+    def test_time_spent_redoing_work_counts_towards_giving_up(self):
+        self.migration("SELECT pg_sleep(1.2)", ADD_COLUMN)
+        self.hold("SELECT * FROM lock_probe", seconds=15)
+        err = io.StringIO()
+        with patch.object(lock_safe_migrate, "GIVE_UP_AFTER_SECONDS", 1):
+            with self.assertRaisesMessage(CommandError, "migrate gave up"):
+                call_command("migrate", "common", stdout=io.StringIO(), stderr=err)
+        self.assertEqual(err.getvalue().count("retrying"), 1)
 
     def test_concurrent_index_build_waits_out_an_old_writer(self):
         self.migration(ADD_INDEX, atomic=False)

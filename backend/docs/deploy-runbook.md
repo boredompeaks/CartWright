@@ -132,8 +132,9 @@ the storefront stays responsive while the gateway is slow.
 200 ms on PostgreSQL, whatever `PGOPTIONS` says: a migration queued for a table
 lock blocks every later query on that table. A timed-out statement is retried
 with backoff (atomic migrations roll back and rerun; outside a transaction only
-the failed statement repeats). `CONCURRENTLY` builds wait as long as they need.
-After 300 s of retries it exits non-zero, the release stops before the restart
+the failed statement repeats; a timeout inside a transaction of a non-atomic
+migration stops the run for you to check and rerun). `CONCURRENTLY` builds wait as long as they need.
+After 300 s stuck on a lock it exits non-zero, the release stops before the restart
 and the old version keeps serving; migrations already applied stay applied. End
 the blocking transaction (`pg_stat_activity`) and rerun. An `INVALID` index
 left by a failed concurrent build is named in the output.

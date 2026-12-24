@@ -133,12 +133,15 @@ def plan(available, cores, memory_mb, env):
 
 def read_available(url):
     """Free connection slots for the app, or None if the database will not say."""
-    if not url or not url.startswith(("postgres://", "postgresql://")):
+    scheme, _, rest = (url or "").partition("://")
+    if scheme.lower() not in ("postgres", "postgresql"):
         return None
     try:
         import psycopg  # noqa: PLC0415 - optional: the web script survives without it
 
-        with psycopg.connect(url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as conn:
+        with psycopg.connect(  # libpq wants the scheme in lower case
+            f"{scheme.lower()}://{rest}", connect_timeout=CONNECT_TIMEOUT_SECONDS
+        ) as conn:
             row = conn.execute(_QUERY).fetchone()
         assert row is not None  # a SELECT with no FROM returns one row
         return max(0, min(value for value in row if value is not None))
