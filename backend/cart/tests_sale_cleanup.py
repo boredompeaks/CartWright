@@ -13,13 +13,14 @@ import razorpay
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.management import call_command
-from django.db import connection
+from django.db import connection, transaction
 from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
 from cart.tests_write_races import _settle, _spawn, paused_at_sql
+from orders.inventory import commit_order_sale
 from orders.models import Coupon, Order
 from products.models import Product
 from shipping.fake import FakeShippingAdapter
@@ -225,6 +226,66 @@ class SaleCleanupTests(TransactionTestCase):
 
         self.assertEqual(self._webhook(order)(), (200, "captured"))
         self.assertEqual(self._lines(cart), [(self.a.id, 3), (self.b.id, 4)])
+
+    def test_capture_of_more_units_than_the_cart_still_holds(self):
+        _, client, cart = self._shopper((self.rose, self.a, 2))
+        _, capture = self._sale("prepaid", client)
+        self._quantities(cart, 1)
+
+        self.assertEqual(capture(), (200, "captured"))
+
+        self.assertEqual(self._lines(cart), [])
+
+    def test_the_bought_variant_is_taken_before_an_unnamed_line(self):
+        _, client, cart = self._shopper((self.rose, self.a, 2))
+        _, capture = self._sale("prepaid", client)
+        cart.items.all().delete()
+        for variant in (None, self.a):
+            CartItem.objects.create(
+                cart=cart, product=self.rose, variant=variant, quantity=5
+            )
+
+        self.assertEqual(capture(), (200, "captured"))
+
+        self.assertEqual(self._lines(cart), [(None, 5), (self.a.id, 3)])
+
+    def test_a_sale_waiting_on_a_line_holds_no_later_one(self):
+        _, client, cart = self._shopper((self.rose, self.a, 2), (self.oud, self.b, 1))
+        _, capture = self._sale("prepaid", client)
+        cart.items.all().delete()
+        # Stored highest id first, so table order cannot pass for id order.
+        high, low = (
+            CartItem.objects.create(
+                pk=pk, cart=cart, product=product, variant=variant, quantity=2
+            )
+            for pk, product, variant in (
+                (9002, self.rose, self.a),
+                (9001, self.oud, self.b),
+            )
+        )
+        outcome, pids = {}, []
+
+        with transaction.atomic():
+            CartItem.objects.select_for_update().get(pk=low.pk)
+            sale = _spawn("sale", capture, outcome, pids)
+            _settle(sale, pids)
+            CartItem.objects.select_for_update(nowait=True).get(pk=high.pk)
+        sale.join(timeout=30)
+
+        self.assertEqual(outcome, {"sale": (200, "captured")})
+
+    def test_committing_a_captured_sale_again_leaves_the_cart(self):
+        _, client, cart = self._shopper((self.rose, self.a, 2))
+        order, _ = self._checkout(client)
+        self._quantities(cart, 5)
+        with transaction.atomic():
+            commit_order_sale(order)
+            order.payment_status = "captured"
+            order.save(update_fields=["payment_status"])
+
+        commit_order_sale(order)
+
+        self.assertEqual(self._lines(cart), [(self.a.id, 3)])
 
     def test_verify_then_webhook_subtracts_once(self):
         _, client, cart = self._shopper((self.rose, self.a, 2))

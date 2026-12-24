@@ -482,16 +482,9 @@ def _record_cod_collection_side_effects(order, shipment):
     _decrement_cod_sale_stock(order, shipment)
     if order.coupon_id is not None:
         coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
-        # wt38 (#236): admission now holds a COD slot durably until this
-        # collection, so a legitimately admitted order counts here even
-        # though the coupon window may have passed during shipping -- the
-        # discount was granted at checkout and the cash was taken at the
-        # door. The counter still never passes the limit: an order already
-        # over-admitted before the durable hold (or by direct row writes)
-        # collects its money, is recorded capped on its own row
-        # (wt38-delta1: effective usage keeps counting it, so a later
-        # limit increase cannot re-issue its slot), and is flagged at
-        # ERROR for ops. Collection and money never block on the coupon.
+        # Money never blocks on the coupon: an admitted order counts even after
+        # the window closed, and one past the limit is marked capped instead of
+        # counted, so raising the limit cannot re-issue its slot.
         committed = coupon_committed_uses(coupon)
         if coupon.usage_limit is None or committed < coupon.usage_limit:
             coupon.used_count += 1
