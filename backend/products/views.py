@@ -117,8 +117,8 @@ def _fuzzy_can_add_matches(search):
 
 
 def _apply_search(queryset, search):
-    """Substring match on name, description, category or active-variant SKU,
-    widened to typo tolerance by the trigram operators on PostgreSQL."""
+    """Substring match on name, description, category or active-variant SKU;
+    PostgreSQL adds typo tolerance on all but description."""
     product_match = [
         Q(name__substring=search),
         Q(description__substring=search),
@@ -128,7 +128,6 @@ def _apply_search(queryset, search):
     if _is_postgres() and _fuzzy_can_add_matches(search):
         product_match += [
             Q(name__trigram_similar=search),
-            Q(description__trigram_word_similar=search),
             Q(category__trigram_similar=search),
         ]
         sku_match.append(Q(sku__trigram_similar=search))
@@ -146,13 +145,12 @@ def _apply_search(queryset, search):
 
 
 def _order_by_relevance(queryset, search):
-    # Relevance weights: name 3, category 1, description 1 (SKU excluded:
-    # its variant join would fan rows out, so SKU-only hits rank last).
+    # Weights: name 3, category 1. Description is too long to score per row;
+    # a SKU join would fan rows out.
     return queryset.annotate(
         _relevance=(
             3 * TrigramSimilarity(F("name"), search)
             + TrigramSimilarity(F("category"), search)
-            + TrigramSimilarity(F("description"), search)
         )
     ).order_by("-_relevance", "id")
 

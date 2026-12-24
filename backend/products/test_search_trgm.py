@@ -141,6 +141,28 @@ class CatalogueSearchTrgmTests(ApiTestCase):
             seen += ids
         self.assertEqual(seen, list(range(base + 1, base + 9)))
 
+    @PG_ONLY
+    def test_description_words_match_exactly_but_not_mistyped(self):
+        _res, ids = self._ids({"search": "saffron"})
+        self.assertEqual(ids, [self.p_oud.id])
+        _res, ids = self._ids({"search": "safron"})
+        self.assertEqual(ids, [])
+
+    @PG_ONLY
+    def test_description_does_not_order_equal_name_and_category(self):
+        twins = [
+            self.make_product(
+                name="Twin Cedar",
+                category="Woody",
+                price="150.00",
+                stock=3,
+                description=description,
+            ).id
+            for description in ("Plain.", "Twin Cedar")
+        ]
+        _res, ids = self._ids({"search": "Twin Cedar"})
+        self.assertEqual(ids, twins)
+
     # -- SQLite fallback ----------------------------------------------------
 
     @SQLITE_ONLY

@@ -31,11 +31,7 @@ def _or_predicate(queryset, search):
     )
     if IS_PG:
         sku |= Q(sku__trigram_similar=search)
-        match |= (
-            Q(name__trigram_similar=search)
-            | Q(description__trigram_word_similar=search)
-            | Q(category__trigram_similar=search)
-        )
+        match |= Q(name__trigram_similar=search) | Q(category__trigram_similar=search)
     variants = ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
     return queryset.filter(match | Exists(variants.filter(sku)))
 
@@ -202,7 +198,7 @@ class CatalogueSearchMatchTests(ApiTestCase):
         ):
             with self.subTest(term=term):
                 sql = str(_apply_search(_catalogue_queryset(), term).query)
-                self.assertEqual("<%" in sql or "%>" in sql, fuzzy, sql)
+                self.assertEqual('"name" % ' in sql, fuzzy, sql)
 
     def test_facets_query_count(self):
         queryset = _apply_search(_catalogue_queryset(), "pure")
