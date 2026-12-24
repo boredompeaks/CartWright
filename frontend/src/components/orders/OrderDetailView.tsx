@@ -5,14 +5,13 @@ import { useQuery } from "@tanstack/react-query";
 import { ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { fetchOrder, type OrderRecord } from "@/lib/orders-api";
-import { formatINR } from "@/lib/money";
 import { loadShipping } from "@/lib/shipping-store";
 import OrderStatusBadge, {
   formatOrderDate,
   fulfilmentLabels,
   paymentLabels,
 } from "./OrderStatusBadge";
-import { ExclusiveTaxRows, InclusiveTaxNote } from "./OrderTax";
+import { ExclusiveTaxRows, InclusiveTaxNote, orderMoney } from "./OrderTax";
 import ShipmentTracking from "./ShipmentTracking";
 import PaymentLauncher from "../checkout/PaymentLauncher";
 
@@ -101,6 +100,8 @@ export default function OrderDetailView({
       </div>
     );
   }
+
+  const money = orderMoney(order);
 
   return (
     <div>
@@ -193,11 +194,11 @@ export default function OrderDetailView({
                       </span>
                     )}
                     <span className="block text-xs text-ink-secondary tabular-nums lining-nums">
-                      {formatINR(item.price)} each
+                      {money(item.price)} each
                     </span>
                   </span>
                   <span className="text-money tabular-nums lining-nums">
-                    {formatINR(item.subtotal)}
+                    {money(item.subtotal)}
                   </span>
                 </li>
               ))}
@@ -209,7 +210,7 @@ export default function OrderDetailView({
                 <dd className="tabular-nums lining-nums">
                   {/* Display-only sum of the server's own per-line subtotals —
                       no pricing rule runs client-side (P5 / A-13). */}
-                  {formatINR(
+                  {money(
                     order.items.reduce((s, i) => s + Number(i.subtotal), 0),
                   )}
                 </dd>
@@ -220,7 +221,7 @@ export default function OrderDetailView({
                     Coupon {order.coupon ? `(${order.coupon})` : ""}
                   </dt>
                   <dd className="tabular-nums lining-nums">
-                    −{formatINR(order.discount_amount)}
+                    −{money(order.discount_amount)}
                   </dd>
                 </div>
               )}
@@ -228,7 +229,7 @@ export default function OrderDetailView({
               <div className="flex justify-between">
                 <dt className="text-ink-secondary">Shipping</dt>
                 <dd className="tabular-nums lining-nums">
-                  {formatINR(order.shipping_amount)}
+                  {money(order.shipping_amount)}
                 </dd>
               </div>
               {order.shipping_method_code && (
@@ -244,7 +245,7 @@ export default function OrderDetailView({
               <div className="mt-3 flex items-baseline justify-between border-t border-ink pt-3">
                 <dt className="text-eyebrow uppercase text-ink">Total</dt>
                 <dd className="font-display text-h3 tabular-nums lining-nums">
-                  {formatINR(order.total_amount)}
+                  {money(order.total_amount)}
                 </dd>
               </div>
             </dl>

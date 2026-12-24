@@ -20,6 +20,7 @@ import {
   exclusiveTax,
   ExclusiveTaxRows,
   InclusiveTaxNote,
+  orderMoney,
 } from "../orders/OrderTax";
 import AddressForm from "./AddressForm";
 import CouponForm from "../cart/CouponForm";
@@ -565,7 +566,7 @@ export default function CheckoutView() {
                     Confirmed Total
                   </p>
                   <p className="mt-1 font-display text-h3 tabular-nums">
-                    {formatINR(order.total_amount)}
+                    {orderMoney(order)(order.total_amount)}
                   </p>
                 </div>
               </div>
@@ -574,7 +575,7 @@ export default function CheckoutView() {
                   <div className="flex justify-between gap-4">
                     <dt className="text-ink-secondary">Subtotal</dt>
                     <dd className="tabular-nums lining-nums">
-                      {formatINR(
+                      {orderMoney(order)(
                         order.items.reduce((s, i) => s + Number(i.subtotal), 0),
                       )}
                     </dd>
@@ -583,7 +584,7 @@ export default function CheckoutView() {
                     <div className="flex justify-between gap-4">
                       <dt className="text-ink-secondary">Coupon</dt>
                       <dd className="tabular-nums lining-nums">
-                        −{formatINR(order.discount_amount)}
+                        −{orderMoney(order)(order.discount_amount)}
                       </dd>
                     </div>
                   )}
@@ -594,7 +595,7 @@ export default function CheckoutView() {
                 Shipping{" "}
                 <span className="text-money tabular-nums">
                   {Number(order.shipping_amount) > 0
-                    ? formatINR(order.shipping_amount)
+                    ? orderMoney(order)(order.shipping_amount)
                     : "Complimentary"}
                 </span>
               </p>

@@ -132,6 +132,17 @@ describe.each(Object.entries(views))("tax on the %s", (_name, show) => {
     expect(container.textContent).toContain("VAT (18%) €152.54");
   });
 
+  it("keeps a taxed summary in one currency", async () => {
+    mocks.order = { ...EXCLUSIVE, currency: "EUR" };
+    await show();
+    // The pay step's card and the detail page's totals list.
+    const summary =
+      container.querySelector("dl")?.closest("div.border")?.textContent ??
+      container.querySelector("dl")!.textContent;
+    expect(summary).toContain("€1,180.00");
+    expect(summary).not.toContain("₹");
+  });
+
   it("says nothing about tax on an untaxed order", async () => {
     mocks.order = BASE;
     await show();
