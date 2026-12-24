@@ -6,19 +6,26 @@ session-keyed cart; ``merge_session_cart_into_user_cart`` is the only bridge
 between the two, run once at sign-in.
 """
 
+import logging
 from collections import Counter
+from functools import partial
 
 from django.conf import settings
 from django.contrib.sessions.backends.base import CreateError
 from django.core.signing import BadSignature, Signer
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Q
 from django.utils.crypto import get_random_string
 from rest_framework.exceptions import NotFound
 
 from common.authentication import GUEST_ID_COOKIE
+from orders.models import Order
+from orders.state import PAYMENT_METHOD_COD
+from products.models import Product
 
-from .models import Cart, CartItem
+from .models import Cart, CartItem, SaleCleanup
+
+logger = logging.getLogger(__name__)
 
 # The guest identity a read may issue before any session row exists. Signed so
 # a client cannot choose the key its session will later use; random so two
@@ -125,13 +132,13 @@ def lock_cart(cart):
     return locked
 
 
-def _lock_lines(cart_ids, **filters):
-    """Lock these carts' lines, id-ascending: the one order every writer of
+def _lock_lines(*conditions, **filters):
+    """Lock the matching lines, id-ascending: the one order every writer of
     several lines takes them in.
     """
     return list(
         CartItem.objects.select_for_update()
-        .filter(cart_id__in=cart_ids, **filters)
+        .filter(*conditions, **filters)
         .order_by("pk")
     )
 
@@ -161,20 +168,66 @@ def _units_taken(lines, sold):
 
 
 def consume_sold_lines(order, *, session_key=None):
-    """Take ``order``'s units out of its linked cart, and out of the paying
-    session's cart when that is another one.
+    """Take ``order``'s units out of its cart once this transaction commits.
 
-    Not idempotent: call once, in the transaction that records the sale. It
-    takes no cart row lock, because the caller already holds the order.
+    Call once, in the transaction that records the sale. No cart line is locked
+    there, so nothing that holds one can fail or stall the capture.
     """
-    sold: Counter[tuple[int, int | None]] = Counter()
-    for item in order.items.all().order_by("pk"):
-        sold[(item.product_id, item.variant_id)] += item.quantity
     owners = Q(order=order)
     if session_key:
         owners |= Q(session_id=session_key)
+    job = SaleCleanup.objects.create(
+        order=order,
+        cart_ids=list(Cart.objects.filter(owners).values_list("pk", flat=True)),
+    )
+    transaction.on_commit(partial(run_sale_cleanup, job.pk), robust=True)
+
+
+def run_sale_cleanup(job_id):
+    """Apply one pending cleanup; deleting its row makes it happen once."""
+    with transaction.atomic():
+        job = (
+            SaleCleanup.objects.select_for_update(skip_locked=True)
+            .filter(pk=job_id)
+            .first()
+        )
+        if job is None:
+            return
+        _consume_sold_lines(job)
+        job.delete()
+
+
+def drain_sale_cleanups():
+    """Retry every cleanup its own request could not finish."""
+    for job_id in list(SaleCleanup.objects.values_list("pk", flat=True)):
+        try:
+            run_sale_cleanup(job_id)
+        except DatabaseError:
+            logger.warning("Sale cleanup %s still pending", job_id, exc_info=True)
+
+
+def _consume_sold_lines(job):
+    """Take the order's units out of its carts.
+
+    Lines created after the capture are never touched.
+    """
+    order = job.order
+    sold: Counter[tuple[int, int | None]] = Counter()
+    for item in order.items.all().order_by("pk"):
+        sold[(item.product_id, item.variant_id)] += item.quantity
+    linked = Cart.objects.filter(Q(order=order) | Q(pk__in=job.cart_ids))
+    owned = Cart.objects.none()
+    if order.user_id and order.payment_method != PAYMENT_METHOD_COD:
+        # A later checkout relinks the account cart; what it held when this
+        # order was placed is still what was paid for.
+        owned = Cart.objects.filter(user=order.user_id)
+    # The cart lock every line writer takes: a merge moving these lines ends
+    # first, and the line query below sees where they went.
+    list((linked | owned).select_for_update().order_by("pk"))
     lines = _lock_lines(
-        Cart.objects.filter(owners).values("pk"),
+        Q(cart_id__in=linked.values("pk"))
+        | Q(cart_id__in=owned.values("pk"), created_at__lte=order.created_at),
+        created_at__lte=job.created_at,
         product_id__in=[product_id for product_id, _ in sold if product_id],
     )
     for cart_id in {line.cart_id for line in lines}:
@@ -188,6 +241,24 @@ def consume_sold_lines(order, *, session_key=None):
                 continue
             line.quantity -= taken[line.pk]
             line.save(update_fields=["quantity"])
+
+
+def _lock_merge_rows(source, target):
+    """Lock what the merge's writes reference, before any line.
+
+    Order and product come first in the lock order: a product or variant delete,
+    or a SKU edit, holds the product row and then needs these lines or the key
+    this merge references.
+    """
+    if source.order_id:
+        Order.objects.select_for_update(no_key=True).filter(pk=source.order_id).first()
+    lines = CartItem.objects.filter(cart_id__in=[source.pk, target.pk])
+    list(
+        Product.objects.select_for_update(no_key=True)
+        .filter(pk__in=lines.values("product_id"))
+        .order_by("pk")
+    )
+    _lock_lines(cart_id__in=[source.pk, target.pk])
 
 
 def _merge_items(source, target):
@@ -233,6 +304,7 @@ def _merge_items(source, target):
                 product=item.product,
                 variant=item.variant,
                 quantity=quantity,
+                created_at=item.created_at,
             )
             changed = True
             continue
@@ -300,8 +372,7 @@ def merge_session_cart_into_user_cart(request, user):
                 # before this lock leaves the next pass to adopt instead.
                 target = Cart.objects.select_for_update().filter(user=user).first()
 
-        # Sale cleanup writes lines without the cart lock: hold them before reading.
-        _lock_lines([source.pk, target.pk])
+        _lock_merge_rows(source, target)
         items_changed = _merge_items(source, target)
         if target.coupon_id is None and source.coupon_id is not None:
             # An explicit account coupon is never overwritten by a pre-login one.
@@ -309,5 +380,14 @@ def merge_session_cart_into_user_cart(request, user):
             target.save(update_fields=["coupon", "updated_at"])
         elif items_changed:
             target.save(update_fields=["updated_at"])
+        order_id = source.order_id
+        # A guest order is only found through this link; an account order is
+        # also found by its owner, so the guest one may replace it.
+        adopt_link = order_id is not None and (
+            target.order_id is None or target.order.user_id is not None
+        )
         source.delete()
+        if adopt_link:
+            target.order_id = order_id
+            target.save(update_fields=["order", "updated_at"])
         return target

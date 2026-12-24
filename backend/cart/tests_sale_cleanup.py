@@ -4,8 +4,10 @@ import hashlib
 import hmac
 import itertools
 import json
+import threading
 import unittest
 import uuid
+from contextlib import contextmanager
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -18,11 +20,12 @@ from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from cart.models import Cart, CartItem
+from cart.models import Cart, CartItem, SaleCleanup
+from cart.services import drain_sale_cleanups
 from cart.tests_write_races import _settle, _spawn, paused_at_sql
 from orders.inventory import commit_order_sale
 from orders.models import Coupon, Order
-from products.models import Product
+from products.models import Product, ProductVariant
 from shipping.fake import FakeShippingAdapter
 from shipping.lifecycle import sync_shipment_tracking
 from shipping.models import Shipment
@@ -433,3 +436,123 @@ class SaleCleanupTests(TransactionTestCase):
         self.a.refresh_from_db()
         self.b.refresh_from_db()
         self.assertEqual((self.a.stock, self.b.stock), (994, 996))
+
+    @contextmanager
+    def _holding_lines(self, cart):
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with transaction.atomic():
+                list(CartItem.objects.select_for_update().filter(cart=cart))
+                held.set()
+                release.wait(timeout=30)
+
+        holder = _spawn("holder", hold, {})
+        self.assertTrue(held.wait(timeout=20))
+        try:
+            yield
+        finally:
+            release.set()
+            holder.join(timeout=30)
+
+    def _stock(self, variant):
+        variant.refresh_from_db()
+        return variant.stock
+
+    def test_a_held_line_delays_the_cleanup_and_never_the_capture(self):
+        for method in METHODS:
+            with self.subTest(method):
+                _, client, cart = self._shopper((self.rose, self.a, 2))
+                _, sale = self._sale(method, client)
+                self._quantities(cart, 5)
+                before = self._stock(self.a)
+
+                with self._holding_lines(cart):
+                    self.assertEqual(sale(), self._done(method))
+
+                self.assertEqual(self._stock(self.a), before - 2)
+                self.assertEqual(self._lines(cart), [(self.a.id, 5)])
+                with paused_at_sql(LINE_WRITE, after=True) as (reached, release):
+                    first = _spawn("first", drain_sale_cleanups, {})
+                    self.assertTrue(reached.wait(timeout=20))
+                    pids = []
+                    second = _spawn("second", drain_sale_cleanups, {}, pids)
+                    _settle(second, pids)
+                    release.set()
+                    first.join(timeout=30)
+                    second.join(timeout=30)
+                drain_sale_cleanups()
+                self.assertEqual(self._lines(cart), [(self.a.id, 3)])
+                self.assertFalse(SaleCleanup.objects.exists())
+
+    def test_a_retried_cleanup_keeps_a_line_added_after_the_capture(self):
+        _, client, cart = self._shopper((self.rose, self.a, 2))
+        _, capture = self._sale("prepaid", client)
+        with self._holding_lines(cart):
+            capture()
+        cart.items.all().delete()
+        CartItem.objects.create(cart=cart, product=self.rose, variant=self.a)
+
+        drain_sale_cleanups()
+
+        self.assertEqual(self._lines(cart), [(self.a.id, 1)])
+
+    def test_paying_an_earlier_order_takes_only_what_it_held(self):
+        _, client, cart = self._shopper((self.rose, self.a, 2), (self.oud, self.b, 1))
+        _, capture = self._sale("prepaid", client)
+        self._quantities(cart, 3)
+        self._checkout(client)
+        cart.items.filter(product=self.oud).delete()
+        CartItem.objects.create(cart=cart, product=self.oud, variant=self.b)
+
+        self.assertEqual(capture(), (200, "captured"))
+
+        self.assertEqual(self._lines(cart), [(self.a.id, 1), (self.b.id, 1)])
+
+    def test_guest_capture_after_a_merge_into_an_account_cart(self):
+        user, _, cart = self._shopper((self.oud, self.b, 1))
+        guest = APIClient()
+        guest.post(CART_URL, {"product_id": self.rose.id, "quantity": 2}, format="json")
+        order, _ = self._checkout(guest, guest_email="g@example.com")
+        login = self._request(
+            guest,
+            "post",
+            "/api/v1/account/login/",
+            {"username": user.username, "password": PASSWORD},
+        )
+
+        # The capture holds its order while the merge wants to link it.
+        sold, signed_in = self._interleave(
+            r'FROM "orders_order" .*FOR UPDATE',
+            self._webhook(order),
+            login,
+            after=True,
+        )
+
+        self.assertEqual((sold, signed_in), ((200, "captured"), 200))
+        self.assertEqual(self._lines(cart), [(self.b.id, 1)])
+
+    def test_cod_collection_during_a_sibling_variant_delete(self):
+        sibling = self.rose.variants.create(
+            name="Big", sku="SALE-BIG", price=Decimal("10.00"), stock=10
+        )
+        _, client, cart = self._shopper((self.rose, self.a, 2))
+        order, _ = self._checkout(client, "cod")
+        CartItem.objects.create(cart=cart, product=self.rose, variant=sibling)
+        collect = self._delivery(order)
+        before = self._stock(self.a)
+
+        def delete():
+            # A fresh instance: Django clears the pk of the one it deletes.
+            ProductVariant.objects.get(pk=sibling.pk).delete()
+
+        deleted, sold = self._interleave(
+            r'FROM "products_productvariant" .*FOR UPDATE',
+            delete,
+            collect,
+            after=True,
+        )
+
+        self.assertEqual((deleted, sold), (None, (200, "cod_collected")))
+        self.assertEqual(self._stock(self.a), before - 2)
+        self.assertEqual(self._lines(cart), [])

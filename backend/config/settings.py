@@ -765,6 +765,10 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
         "task": "orders.tasks.heal_stranded_captures",
         "schedule": _interval_schedule(CELERY_BEAT_STRAND_HEAL_SECONDS),
     },
+    "drain_sale_cleanups": {
+        "task": "cart.tasks.drain_sale_cleanups",
+        "schedule": _interval_schedule(60),
+    },
     # Read-only detector only (#86/#115 residual): no compensation writer is
     # scheduled or implied; divergences alert via ops.alerts as before.
     "reconcile_payments": {

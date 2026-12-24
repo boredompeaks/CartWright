@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from products.models import Product, ProductVariant
 
@@ -63,6 +64,21 @@ class Cart(models.Model):
         ]
 
 
+class SaleCleanup(models.Model):
+    """A sale whose units are still to be taken out of the cart."""
+
+    order = models.OneToOneField(
+        "orders.Order", on_delete=models.CASCADE, related_name="+"
+    )
+    # The carts tied to the sale when it was recorded; a later checkout may
+    # relink them before the cleanup runs.
+    cart_ids = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Sale cleanup for order {self.order_id}"
+
+
 class CartItem(models.Model):
     cart = models.ForeignKey(Cart, on_delete=models.CASCADE, related_name="items")
 
@@ -80,7 +96,9 @@ class CartItem(models.Model):
 
     quantity = models.PositiveIntegerField(default=1)
 
-    created_at = models.DateTimeField(auto_now_add=True)
+    # When the customer added it: a sign-in merge carries it over, and sale
+    # cleanup never takes a line added after the capture.
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
 
     def __str__(self):
         return f"{self.product.name} x {self.quantity}"

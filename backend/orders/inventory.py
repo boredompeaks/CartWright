@@ -5,7 +5,7 @@ disagree about what committing a sale means.
 It re-locks the order and products (ascending pk, for deadlock avoidance), is
 idempotent on the order's captured-payment state, raises StockUnavailable or
 CouponUsageExceeded having written nothing, and takes only the purchased units
-out of the cart."""
+out of the cart, after commit."""
 
 import logging
 from datetime import timedelta
@@ -417,8 +417,6 @@ def commit_order_sale(order, *, actor=None, session_key=None):
             )
             return
 
-        # Cart lines before products: the sign-in merge holds lines while its
-        # deferred FK checks wait on them.
         consume_sold_lines(locked_order, session_key=session_key)
 
         # Re-read here, not taken from the caller, so the line set and the

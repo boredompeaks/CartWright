@@ -8,7 +8,7 @@ product rows: the ABBA cycle UAT commerce-capacity hit
 (deadlock-payment-investigation-20261217.md, D1).
 
 The canonical order is documented in ``docs/conventions.md`` ("Lock order"):
-User -> Cart -> Order -> cart items -> Product -> ProductVariant -> Coupon ->
+User -> Cart -> Order -> Product -> ProductVariant -> cart items -> Coupon ->
 Shipping. This pin drives the real checkout and payment verify views in two
 threads on one PostgreSQL database with the same buyer, and holds the capture
 transaction open briefly after its order lock so the checkout reaches the
