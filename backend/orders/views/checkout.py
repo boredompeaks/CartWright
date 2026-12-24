@@ -23,8 +23,8 @@ from rest_framework.decorators import api_view, permission_classes, throttle_sco
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
-from cart.models import Cart
-from cart.services import resolve_cart
+from cart.models import Cart, CartItem
+from cart.services import claim_cart_lines, has_cart_claims, resolve_cart
 from common.models import AuditEvent
 from common.money import quantize_money
 from config.openapi import ERROR_ENVELOPE_REF
@@ -394,6 +394,36 @@ def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
         if _same_purchase(candidate, cart_items, coupon, payload):
             return candidate
     return None
+
+
+def _placed_from_this_cart(order, cart):
+    """Whether ``order`` is a COD order that already took its lines out of
+    ``cart``: what the cart holds now was added since, and is a new purchase."""
+    return (
+        order.payment_method == PAYMENT_METHOD_COD
+        and cart.order_id == order.pk
+        and has_cart_claims(order)
+    )
+
+
+def _replay_placed_cod(request, user, owner, idempotency_key, cart):
+    """The keyed retry of a COD placement, which left the cart empty."""
+    if idempotency_key is None:
+        return None
+    with transaction.atomic():
+        lock_user(user)
+        order = (
+            Order.objects.filter(
+                **owner,
+                idempotency_key=idempotency_key,
+                payment_method=PAYMENT_METHOD_COD,
+            )
+            .prefetch_related("items")
+            .first()
+        )
+        if order is None or _guest_replay_refused(user, request, order, cart):
+            return None
+        return _checkout_response(order, status.HTTP_200_OK)
 
 
 # A checkout still losing the number race after this many attempts fails loudly
@@ -1850,7 +1880,8 @@ def _place_order(request, idempotency_key, _stale_retried=False):
 
     cart, cart_items, rejection = _resolve_checkout_cart(request)
     if rejection is not None:
-        return rejection
+        replay = _replay_placed_cod(request, user, owner, idempotency_key, cart)
+        return replay or rejection
 
     rejection = _validate_checkout_payload(body)
     if rejection is not None:
@@ -2054,7 +2085,7 @@ def _create_order_atomically(
 
             duplicate = _find_duplicate_pending_order(owner, cart_items, coupon, body)
 
-            if duplicate is not None:
+            if duplicate is not None and not _placed_from_this_cart(duplicate, cart):
                 rejection = _collapse_onto_duplicate(
                     duplicate, idempotency_key, user, owner, request, cart
                 )
@@ -2088,6 +2119,13 @@ def _create_order_atomically(
             # COMMIT; pricing first would hold shipping while waiting for
             # the product the capture holds.
             lock_product_rows(cart_items)
+
+            # A COD order takes its lines now (lines follow products in the
+            # lock order); a refused placement rolls this back.
+            if payment_method == PAYMENT_METHOD_COD:
+                CartItem.objects.filter(
+                    pk__in=[line.pk for line in cart_items]
+                ).delete()
 
             if coupon is not None:
                 # Coupon before shipping (docs/conventions.md, "Lock order"):
@@ -2144,6 +2182,9 @@ def _create_order_atomically(
             # path (even a later webhook with no session) can find and empty it.
             cart.order = order
             cart.save(update_fields=["order"])
+            claim_cart_lines(
+                order, cart_items, taken=payment_method == PAYMENT_METHOD_COD
+            )
 
             # task: T-20261206-002 — remember the placing session so a
             # same-browser retry can prove ownership without the token.

@@ -3,7 +3,8 @@
 This is the single place that decides which cart a request owns: an
 authenticated request owns the one account cart, an anonymous one owns the
 session-keyed cart; ``merge_session_cart_into_user_cart`` is the only bridge
-between the two, run once at sign-in.
+between the two. It runs at sign-in and, when a lock kept it from finishing
+there, on the account's next cart request.
 """
 
 import logging
@@ -13,17 +14,23 @@ from functools import partial
 from django.conf import settings
 from django.contrib.sessions.backends.base import CreateError
 from django.core.signing import BadSignature, Signer
-from django.db import DatabaseError, IntegrityError, transaction
-from django.db.models import Q
+from django.db import (
+    DatabaseError,
+    IntegrityError,
+    OperationalError,
+    connection,
+    transaction,
+)
+from django.db.models import F, Q
+from django.db.models.functions import Greatest, Least
 from django.utils.crypto import get_random_string
 from rest_framework.exceptions import NotFound
 
 from common.authentication import GUEST_ID_COOKIE
 from orders.models import Order
-from orders.state import PAYMENT_METHOD_COD
 from products.models import Product
 
-from .models import Cart, CartItem, SaleCleanup
+from .models import Cart, CartClaim, CartItem, PendingMerge, SaleCleanup
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +172,60 @@ def _units_taken(lines, sold):
     return taken
 
 
+def claim_cart_lines(order, lines, *, taken=False):
+    """Record the units of ``lines`` that ``order`` is being placed with.
+
+    ``taken`` marks them as already out of the cart. The caller holds the cart
+    lock, so the quantities cannot move.
+    """
+    CartClaim.objects.bulk_create(
+        CartClaim(order=order, line_id=line.pk, stop=0 if taken else line.quantity)
+        for line in lines
+    )
+
+
+def has_cart_claims(order):
+    return CartClaim.objects.filter(order=order).exists()
+
+
+def cap_claims(line_id, quantity):
+    """The line shrank to ``quantity``: claimed units above it are gone."""
+    CartClaim.objects.filter(line_id=line_id).update(
+        start=Least(F("start"), quantity), stop=Least(F("stop"), quantity)
+    )
+
+
+def release_claims(line_id):
+    """The line now buys something else; no order's units are left in it."""
+    cap_claims(line_id, 0)
+
+
+def _move_claims(source_line_id, line_id, base, quantity):
+    """Restack one merged line's claims above the ``base`` units of ``line_id``."""
+    CartClaim.objects.filter(line_id=source_line_id).update(
+        line_id=line_id,
+        start=Least(F("start") + base, quantity),
+        stop=Least(F("stop") + base, quantity),
+    )
+
+
+def _close_gap(line_id, start, stop):
+    """Units ``[start, stop)`` left the line; the claims above slide down."""
+    CartClaim.objects.filter(line_id=line_id).update(
+        start=F("start") - Greatest(Least(F("start"), stop) - start, 0),
+        stop=F("stop") - Greatest(Least(F("stop"), stop) - start, 0),
+    )
+
+
+def _bound_lock_wait(milliseconds):
+    """Cap each lock wait for the rest of this transaction."""
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT set_config('lock_timeout', %s, true)", [f"{milliseconds}ms"]
+            )
+
+
 def consume_sold_lines(order, *, session_key=None):
     """Take ``order``'s units out of its cart once this transaction commits.
 
@@ -178,12 +239,30 @@ def consume_sold_lines(order, *, session_key=None):
         order=order,
         cart_ids=list(Cart.objects.filter(owners).values_list("pk", flat=True)),
     )
-    transaction.on_commit(partial(run_sale_cleanup, job.pk), robust=True)
+    # The request only tries briefly; a busy line is left to the beat drain.
+    transaction.on_commit(
+        partial(run_sale_cleanup, job.pk, lock_wait_ms=settings.CART_LOCK_WAIT_MS),
+        robust=True,
+    )
 
 
-def run_sale_cleanup(job_id):
+class _CartMoved(DatabaseError):
+    """A merge moved a claimed line to a cart this cleanup had not locked."""
+
+
+def run_sale_cleanup(job_id, *, lock_wait_ms=None):
     """Apply one pending cleanup; deleting its row makes it happen once."""
+    try:
+        _apply_sale_cleanup(job_id, lock_wait_ms)
+    except _CartMoved:
+        # Rolled back whole; a fresh read locks the cart the lines went to.
+        _apply_sale_cleanup(job_id, lock_wait_ms)
+
+
+def _apply_sale_cleanup(job_id, lock_wait_ms):
     with transaction.atomic():
+        if lock_wait_ms is not None:
+            _bound_lock_wait(lock_wait_ms)
         job = (
             SaleCleanup.objects.select_for_update(skip_locked=True)
             .filter(pk=job_id)
@@ -191,7 +270,11 @@ def run_sale_cleanup(job_id):
         )
         if job is None:
             return
-        _consume_sold_lines(job)
+        claims = CartClaim.objects.filter(order=job.order_id)
+        if claims.exists():
+            _consume_claims(claims)
+        else:
+            _consume_unrecorded(job)
         job.delete()
 
 
@@ -204,28 +287,60 @@ def drain_sale_cleanups():
             logger.warning("Sale cleanup %s still pending", job_id, exc_info=True)
 
 
-def _consume_sold_lines(job):
-    """Take the order's units out of its carts.
+def _consume_claims(claims):
+    """Take the units still claimed out of the lines that hold them now."""
+    line_ids = claims.filter(stop__gt=F("start")).values("line_id")
+    claimed = CartItem.objects.filter(pk__in=line_ids)
+    # The cart lock every line writer takes: a merge moving these lines ends
+    # first, and the reads below see where they went.
+    locked = {
+        cart.pk
+        for cart in Cart.objects.select_for_update()
+        .filter(pk__in=claimed.values("cart_id"))
+        .order_by("pk")
+    }
+    lines = {line.pk: line for line in _lock_lines(pk__in=line_ids)}
+    if any(line.cart_id not in locked for line in lines.values()):
+        raise _CartMoved
+    for claim_id in list(claims.order_by("pk").values_list("pk", flat=True)):
+        # Read one at a time: closing a gap moves the line's other claims.
+        claim = claims.get(pk=claim_id)
+        line = lines.get(claim.line_id)
+        if line is None:
+            continue
+        start = min(claim.start, line.quantity)
+        stop = min(claim.stop, line.quantity)
+        if stop == start:
+            continue
+        line.quantity -= stop - start
+        if line.quantity:
+            line.save(update_fields=["quantity"])
+        else:
+            del lines[claim.line_id]
+            line.delete()
+        _close_gap(claim.line_id, start, stop)
+    claims.delete()
 
-    Lines created after the capture are never touched.
+
+def _consume_unrecorded(job):
+    """Clean up an order placed before cart claims were recorded.
+
+    Takes only lines that already existed when it was placed, and nothing from
+    an account cart for a guest order: a merge may have mixed in other units.
     """
     order = job.order
     sold: Counter[tuple[int, int | None]] = Counter()
     for item in order.items.all().order_by("pk"):
         sold[(item.product_id, item.variant_id)] += item.quantity
-    linked = Cart.objects.filter(Q(order=order) | Q(pk__in=job.cart_ids))
-    owned = Cart.objects.none()
-    if order.user_id and order.payment_method != PAYMENT_METHOD_COD:
-        # A later checkout relinks the account cart; what it held when this
-        # order was placed is still what was paid for.
-        owned = Cart.objects.filter(user=order.user_id)
-    # The cart lock every line writer takes: a merge moving these lines ends
-    # first, and the line query below sees where they went.
-    list((linked | owned).select_for_update().order_by("pk"))
+    carts = Cart.objects.filter(Q(order=order) | Q(pk__in=job.cart_ids))
+    if order.user_id is None:
+        carts = carts.filter(user__isnull=True)
+    else:
+        carts = carts | Cart.objects.filter(user=order.user_id)
+    list(carts.select_for_update().order_by("pk"))
     lines = _lock_lines(
-        Q(cart_id__in=linked.values("pk"))
-        | Q(cart_id__in=owned.values("pk"), created_at__lte=order.created_at),
-        created_at__lte=job.created_at,
+        cart_id__in=carts.values("pk"),
+        created_at__lte=order.created_at,
         product_id__in=[product_id for product_id, _ in sold if product_id],
     )
     for cart_id in {line.cart_id for line in lines}:
@@ -239,6 +354,7 @@ def _consume_sold_lines(job):
                 continue
             line.quantity -= taken[line.pk]
             line.save(update_fields=["quantity"])
+            cap_claims(line.pk, line.quantity)
 
 
 def _lock_merge_rows(source, target):
@@ -270,6 +386,13 @@ def _merge_items(source, target):
     Returns whether any target line was created, changed or deleted.
     """
     changed = False
+    claimed = set(
+        CartClaim.objects.filter(
+            line_id__in=CartItem.objects.filter(
+                cart_id__in=[source.pk, target.pk]
+            ).values("pk")
+        ).values_list("line_id", flat=True)
+    )
     for item in source.items.select_related("product", "variant"):
         existing = CartItem.objects.filter(
             cart=target, product=item.product, variant=item.variant
@@ -282,7 +405,8 @@ def _merge_items(source, target):
             siblings = CartItem.objects.filter(cart=target, product=item.product)
             if siblings.count() == 1:
                 existing = siblings.first()
-        wanted = item.quantity + (existing.quantity if existing else 0)
+        base = existing.quantity if existing else 0
+        wanted = item.quantity + base
         if existing is not None and existing.variant_id is not None:
             cap = existing.variant.stock
         elif item.variant_id is not None:
@@ -296,15 +420,22 @@ def _merge_items(source, target):
                 changed = True
             continue
         if existing is None:
-            CartItem.objects.create(
+            moved = CartItem.objects.create(
                 cart=target,
                 product=item.product,
                 variant=item.variant,
                 quantity=quantity,
                 created_at=item.created_at,
             )
+            if item.pk in claimed:
+                _move_claims(item.pk, moved.pk, 0, quantity)
             changed = True
             continue
+        if existing.pk in claimed:
+            cap_claims(existing.pk, quantity)
+        if item.pk in claimed:
+            _move_claims(item.pk, existing.pk, base, quantity)
+            claimed.add(existing.pk)
         fields = []
         if existing.variant_id is None and item.variant_id is not None:
             existing.variant = item.variant
@@ -330,65 +461,109 @@ def _is_active_cart_conflict(exc):
 def merge_session_cart_into_user_cart(request, user):
     """Move this browser's guest cart into ``user``'s account cart.
 
-    Called immediately after login/registration: the guest cart is adopted in
-    place (session key cleared) when the account has none, otherwise its lines
-    merge and the target coupon wins. Runs in one transaction with both carts
-    locked, so a second tab cannot merge the same rows twice.
+    Called immediately after login/registration and never fails it: when a lock
+    is not free within ``CART_LOCK_WAIT_MS`` the guest cart stays as it is,
+    recorded as this account's, and the browser drops the session naming it so
+    no one else signing in there can receive it.
     """
-    with transaction.atomic():
-        source = None
-        session_key = request.session.session_key
-        if session_key:
-            # user__isnull=True: a cart already stamped with an account is not
-            # this request's guest basket, whatever its session key says.
+    complete_pending_merges(user)
+    session_key = request.session.session_key
+    if session_key:
+        # user__isnull=True: a cart already stamped with an account is not
+        # this request's guest basket, whatever its session key says.
+        cart_id = (
+            Cart.objects.filter(session_id=session_key, user__isnull=True)
+            .values_list("pk", flat=True)
+            .first()
+        )
+        if cart_id is not None and not _try_merge(cart_id, user):
+            PendingMerge.objects.get_or_create(cart_id=cart_id, defaults={"user": user})
+            request.session.cycle_key()
+    return Cart.objects.filter(user=user).first()
+
+
+def complete_pending_merges(user):
+    """Finish the merges a sign-in of ``user`` had to leave."""
+    for cart_id in list(
+        PendingMerge.objects.filter(user=user)
+        .order_by("pk")
+        .values_list("cart_id", flat=True)
+    ):
+        _try_merge(cart_id, user)
+
+
+def _try_merge(cart_id, user):
+    """Merge one guest cart, exactly once; False when it has to wait."""
+    try:
+        with transaction.atomic():
+            _bound_lock_wait(settings.CART_LOCK_WAIT_MS)
             source = (
                 Cart.objects.select_for_update()
-                .filter(session_id=session_key, user__isnull=True)
+                .filter(pk=cart_id, user__isnull=True)
                 .first()
             )
+            if source is not None:
+                _merge_carts(source, user)
+            PendingMerge.objects.filter(cart_id=cart_id).delete()
+    except (OperationalError, IntegrityError) as exc:
+        # A lock not free in time, or a row deleted under the merge. Any other
+        # integrity error is a defect and must surface.
+        if isinstance(exc, IntegrityError) and not _is_missing_reference(exc):
+            raise
+        logger.warning("Cart %s merge deferred", cart_id, exc_info=True)
+        return False
+    return True
 
-        if source is None:
-            return Cart.objects.filter(user=user).first()
 
-        target = Cart.objects.select_for_update().filter(user=user).first()
-        while target is None:
-            # ADOPT: the guest row becomes the account cart with its rows
-            # intact. The partial unique constraint arbitrates a concurrent
-            # adopt or first mutation; this savepoint turns that collision
-            # into the merge path below instead of a failed request.
-            try:
-                with transaction.atomic():
-                    source.user = user
-                    source.session_id = None
-                    source.save(update_fields=["user", "session_id", "updated_at"])
-                    return source
-            except IntegrityError as exc:
-                if not _is_active_cart_conflict(exc):
-                    raise
-                # The constraint named the winner; lock it. A winner deleted
-                # before this lock leaves the next pass to adopt instead.
-                target = Cart.objects.select_for_update().filter(user=user).first()
+def _is_missing_reference(exc):
+    return getattr(exc.__cause__, "sqlstate", None) == "23503"
 
-        _lock_merge_rows(source, target)
-        items_changed = _merge_items(source, target)
-        if target.coupon_id is None and source.coupon_id is not None:
-            # An explicit account coupon is never overwritten by a pre-login one.
-            target.coupon = source.coupon
-            target.save(update_fields=["coupon", "updated_at"])
-        elif items_changed:
-            target.save(update_fields=["updated_at"])
-        order_id = source.order_id
-        # A guest order, and an account COD order until collected, are only
-        # found through this link; other account orders are found by owner.
-        adopt_link = order_id is not None and (
-            target.order_id is None
-            or (
-                target.order.user_id is not None
-                and target.order.payment_status != "cod_pending"
-            )
+
+def _merge_carts(source, user):
+    """Adopt ``source`` as the account cart, or fold it into the one there is.
+
+    The guest row is adopted in place (session key cleared) when the account has
+    no cart, otherwise its lines merge and the target coupon wins. The caller's
+    transaction holds ``source``, so it cannot be merged twice.
+    """
+    target = Cart.objects.select_for_update().filter(user=user).first()
+    while target is None:
+        # ADOPT: the guest row becomes the account cart with its rows
+        # intact. The partial unique constraint arbitrates a concurrent
+        # adopt or first mutation; this savepoint turns that collision
+        # into the merge path below instead of a failed request.
+        try:
+            with transaction.atomic():
+                source.user = user
+                source.session_id = None
+                source.save(update_fields=["user", "session_id", "updated_at"])
+                return
+        except IntegrityError as exc:
+            if not _is_active_cart_conflict(exc):
+                raise
+            # The constraint named the winner; lock it. A winner deleted
+            # before this lock leaves the next pass to adopt instead.
+            target = Cart.objects.select_for_update().filter(user=user).first()
+
+    _lock_merge_rows(source, target)
+    items_changed = _merge_items(source, target)
+    if target.coupon_id is None and source.coupon_id is not None:
+        # An explicit account coupon is never overwritten by a pre-login one.
+        target.coupon = source.coupon
+        target.save(update_fields=["coupon", "updated_at"])
+    elif items_changed:
+        target.save(update_fields=["updated_at"])
+    order_id = source.order_id
+    # A guest order, and an account COD order until collected, are only
+    # found through this link; other account orders are found by owner.
+    adopt_link = order_id is not None and (
+        target.order_id is None
+        or (
+            target.order.user_id is not None
+            and target.order.payment_status != "cod_pending"
         )
-        source.delete()
-        if adopt_link:
-            target.order_id = order_id
-            target.save(update_fields=["order", "updated_at"])
-        return target
+    )
+    source.delete()
+    if adopt_link:
+        target.order_id = order_id
+        target.save(update_fields=["order", "updated_at"])

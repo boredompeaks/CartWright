@@ -64,11 +64,53 @@ class Cart(models.Model):
         ]
 
 
+class CartClaim(models.Model):
+    """The units of one cart line that an order was placed with.
+
+    A line is a stack, oldest units first: ``[start, stop)`` are the order's.
+    Removals come off the top, a sign-in merge stacks the guest's units above
+    the account's, and an empty range means nothing is left to take.
+    """
+
+    # No database constraints: neither orders nor cart lines are locked for this
+    # bookkeeping, and code that does not know the table can still delete both.
+    order = models.ForeignKey(
+        "orders.Order",
+        on_delete=models.CASCADE,
+        related_name="+",
+        db_constraint=False,
+    )
+    line_id = models.BigIntegerField(db_index=True)
+    start = models.PositiveIntegerField(default=0)
+    stop = models.PositiveIntegerField()
+
+    def __str__(self):
+        return f"Order {self.order_id} claim on line {self.line_id}"
+
+
+class PendingMerge(models.Model):
+    """A guest cart signed in to ``user`` whose merge has yet to complete."""
+
+    cart_id = models.BigIntegerField(unique=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="+",
+        db_constraint=False,
+    )
+
+    def __str__(self):
+        return f"Cart {self.cart_id} pending for user {self.user_id}"
+
+
 class SaleCleanup(models.Model):
     """A sale whose units are still to be taken out of the cart."""
 
     order = models.OneToOneField(
-        "orders.Order", on_delete=models.CASCADE, related_name="+"
+        "orders.Order",
+        on_delete=models.CASCADE,
+        related_name="+",
+        db_constraint=False,
     )
     # The carts tied to the sale when it was recorded; a later checkout may
     # relink them before the cleanup runs.

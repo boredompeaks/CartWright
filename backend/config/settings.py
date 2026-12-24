@@ -1086,6 +1086,11 @@ CATALOGUE_FACETS_DEADLINE_MS = _env_positive_int("CATALOGUE_FACETS_DEADLINE_MS",
 # with the identical payload inside this window.
 CHECKOUT_DEDUP_WINDOW_SECONDS = _env_int("CHECKOUT_DEDUP_WINDOW_SECONDS", 300)
 
+# How long sign-in and after-capture cart work waits for a row before leaving it
+# to a later request or the beat drain. Keep below Postgres' deadlock_timeout,
+# so these always give way instead of picking a deadlock victim.
+CART_LOCK_WAIT_MS = _env_positive_int("CART_LOCK_WAIT_MS", 150)
+
 # Rows per page and the ceiling a ?page_size caller may request; deployment
 # config, not hardcoded.
 ORDER_HISTORY_PAGE_SIZE = _env_int("ORDER_HISTORY_PAGE_SIZE", 10)

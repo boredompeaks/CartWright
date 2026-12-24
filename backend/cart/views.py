@@ -24,7 +24,14 @@ from products.models import Product, ProductVariant
 
 from .models import CartItem
 from .serializers import CartSerializer, serialize_cart
-from .services import issue_guest_id, lock_cart, resolve_cart
+from .services import (
+    cap_claims,
+    complete_pending_merges,
+    issue_guest_id,
+    lock_cart,
+    release_claims,
+    resolve_cart,
+)
 
 
 class CartMutationRateThrottle(ScopedRateThrottle):
@@ -269,6 +276,11 @@ def _save_cart_line(cart_item, named_variant, quantity):
                 {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
             )
 
+        if line.variant_id not in (None, getattr(variant, "pk", None)):
+            release_claims(line.pk)
+        elif quantity < line.quantity:
+            cap_claims(line.pk, quantity)
+
         line.quantity = quantity
         line.variant = variant
         line.save(update_fields=["quantity", "variant"])
@@ -320,6 +332,9 @@ def _apply_coupon(cart, coupon):
 @throttle_scope("cart")
 @map_deadlock_exhaustion
 def cart_detail(request):
+
+    if request.user.is_authenticated:
+        complete_pending_merges(request.user)
 
     # The boot GET must not mint a session or cart row.
     if request.method == "GET":
