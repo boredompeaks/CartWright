@@ -79,7 +79,7 @@ class HealthEndpointTests(ApiTestCase):
         res = self.client.get("/health/")
         self.assertEqual(res.status_code, 200)
         data = res.json()
-        self.assertEqual(set(data), {"status", "checks"})
+        self.assertEqual(set(data), {"status", "checks", "load"})
         self.assertEqual(data["status"], "ok")
         self.assertEqual(
             set(data["checks"]),
@@ -238,7 +238,7 @@ class HealthEndpointTests(ApiTestCase):
         self.assertEqual(res.status_code, 503, res.json())
         data = res.json()
         self.assertEqual(data["status"], "degraded")
-        self.assertEqual(set(data), {"status", "checks"})
+        self.assertEqual(set(data), {"status", "checks", "load"})
         staff = get_health()
         self.assertFalse(staff["checks"]["notification_outbox_healthy"])
 
@@ -396,7 +396,7 @@ class HealthEndpointTests(ApiTestCase):
         self.assertEqual(res.status_code, 503, res.json())
         data = res.json()
         self.assertEqual(data["status"], "degraded")
-        self.assertEqual(set(data), {"status", "checks"})
+        self.assertEqual(set(data), {"status", "checks", "load"})
         self.assertEqual(
             set(data["checks"]),
             {

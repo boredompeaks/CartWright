@@ -108,9 +108,11 @@ scrape_configs:
   #     - target_label: __address__
   #       replacement: blackbox-exporter:9115
 
-  # Django app metrics are not exposed yet (needs django-prometheus, a code
-  # change in a separate PR). When it lands, uncomment:
-  # - job_name: backend
-  #   static_configs:
-  #     - targets: ["backend:8000"]
-  #   metrics_path: /metrics
+  # The app's own metrics, on the unpublished :9808 listeners.
+  - job_name: backend
+    static_configs:
+      - targets: ["backend:9808"]
+
+  - job_name: worker
+    static_configs:
+      - targets: ["worker:9808"]

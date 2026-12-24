@@ -54,6 +54,7 @@ ssh -L 19999:127.0.0.1:19999 -L 3001:127.0.0.1:3001 -L 3000:127.0.0.1:3000 user@
 | Postgres connections/locks/cache-hits/deadlocks/txn rates | postgres-exporter | job `postgres` |
 | Redis memory/evictions/hit-ratio/latency | redis-exporter | job `redis` |
 | App reachability | blackbox probes: `backend:8000/health/`, public storefront, TCP `db:5432`/`redis:6379` (SMTP job commented out by default -- uncomment its target in `prometheus.yml` to enable) | jobs `blackbox-http/tcp` (+`smtp` when enabled) |
+| App load: requests, shedding, breakers, database errors, retries, connections, backlog | `:9808` on backend (merged over gunicorn workers) and on the Celery worker; unpublished, nothing to configure | jobs `backend`/`worker` |
 | Netdata itself | its `/api/v1/allmetrics?format=prometheus` endpoint | job `netdata` (Grafana scrapes Prometheus, which scrapes Netdata) |
 | Monitoring self-health | Prometheus/Grafana/Alertmanager health endpoints are scraped jobs; Uptime Kuma watches them from outside Prometheus (see checklist) | jobs `prometheus`/`alertmanager` + Kuma |
 
@@ -63,9 +64,9 @@ container CPU/MEM/OOM/restarts, Postgres, Redis, probe status, Netdata-up)
 are provisioned from `monitoring/grafana/` -- nothing that matters lives
 only in Grafana's DB. Alertmanager (`full` only, 64MB) routes `severity=
 critical` alerts (OOM kills, disk >=85/95%, target/probe down) to the
-env-driven `ALERTMANAGER_WEBHOOK_URL`; the receiver must be reachable from
-the internal monitoring network (an internet webhook needs a deliberate
-egress move for that one service -- documented, not silent).
+env-driven `ALERTMANAGER_WEBHOOK_URL`, which may be an internet address:
+Alertmanager alone joins the `alert-egress` network for it. Until that URL is
+set, alerts fire but reach nobody.
 
 ## Uptime Kuma monitors (click-ops checklist -- Kuma has no file config)
 
@@ -89,6 +90,7 @@ the watchers. Internal names resolve because Kuma is on the app network:
 |---|---|---|
 | Availability | TargetDown, NetdataUnreachable, ProbeFailing, SlowProbe, ScrapeSlow | `docker ps`/logs for the named target; separate exporter-down from service-down before restarting anything |
 | Host | HostMemoryLow (<10% avail), HostMemoryPressure (<20%), HostSwapPressure (>25% swap), HostDiskHigh (>=85%), HostDiskCritical (>=95%), HostDiskFillForecast (empty <24h at fill rate), HostLoadHigh (>2x cores), HostOOMKill | cadvisor panel / `docker stats` to find the consumer; prune images/build cache for disk -- never the postgres volume |
+| App load (`cartwright-load`) | page: MoneyRequestsShed, DbConnectionsNearLimit, MoneyRetryExhausted, BacklogTooOld; warn: BreakerOpen, RequestShedRate, DbTimeoutRate, VariantAggregateDrift, LoadCollectStale, DriftCollectStale | "Server is choking" in `backend/docs/runbook-incident-recovery.md` |
 | Services | PostgresDown, ConnectionsHigh, LongTransaction, Deadlocks, CacheHitLow; RedisDown, MemoryHigh, Evictions, HitRatioLow, LatencyHigh; ContainerOOM, ContainerVanished | DB/Redis: check the service container first; container OOM/vanished (crash-loop) on an app service is a deploy_guard rollback candidate. Note `ContainerVanished` uses cadvisor `container_last_seen` staleness -- `container_start_time_seconds` is Docker's Created time and cannot see restart-policy loops |
 
 ## Rollback: deploy_guard.sh trigger chain
@@ -133,9 +135,12 @@ roll forward onto a mutable tag to "fix" it.
 - Only loopback ports are published; use SSH tunnels. Prometheus and
   Alertmanager publish nothing at all.
 - Monitoring network is `internal: true` (no egress). Documented egress
-  exceptions via the app segment: Netdata (notifications/cloud if enabled --
+  exceptions via the app segment: Prometheus (scrapes the app's `:9808`), Netdata (notifications/cloud if enabled --
   disabled in shipped conf), Kuma (notification providers, public monitors),
   blackbox (public storefront/SMTP probes), exporters (app reachability).
+  Alertmanager reaches its webhook through `alert-egress`. Grafana joins
+  `grafana-access` so its loopback port works; that network has no internet
+  egress.
 - Straitjacket per service: read-only rootfs + tmpfs where writable,
   `cap_drop: ALL` (only Netdata `SYS_PTRACE` for process accounting,
   cadvisor `SYS_ADMIN` for cgroupfs walks, and Kuma `CHOWN`/`SETUID`/
@@ -169,6 +174,4 @@ roll forward onto a mutable tag to "fix" it.
 No HA/clustering, no second host, no external TSDB -- this is a single-box
 4GB overlay; if the host dies, monitoring dies with it (Kuma on-box cannot
 page about a dead box; point one Kuma monitor at a copy of its status URL
-from off-box if that matters). Django `/metrics` needs `django-prometheus`
-(a code change, separate PR; scrape job is commented in prometheus.yml).
-No Razorpay exporter exists; watch webhook failures in Sentry.
+from off-box if that matters). No Razorpay exporter exists; watch webhook failures in Sentry.
