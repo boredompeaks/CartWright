@@ -24,7 +24,6 @@ import unittest
 import uuid
 from datetime import timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest import mock
 
 import razorpay
@@ -38,8 +37,10 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
+from cart.services import consume_sold_lines
+from orders import inventory as inventory_module
 from orders.locking import lock_user
-from orders.models import Coupon, Order
+from orders.models import Coupon, Order, OrderItem
 from orders.views import checkout as checkout_module
 from orders.views import payment as payment_module
 from products.models import Product, ProductVariant
@@ -533,7 +534,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
             "a refused capture must roll its cart cleanup back",
         )
 
-    def test_session_cleanup_skips_the_cart_already_linked_to_the_order(self):
+    def test_session_cleanup_takes_the_linked_cart_only_once(self):
         order = Order.objects.create(
             user=self.buyer,
             order_number="LO-SESSION-1",
@@ -545,67 +546,50 @@ class LockOrderDeadlockTests(TransactionTestCase):
             pincode="400001",
             total_amount=Decimal("100.00"),
         )
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            price=self.product.price,
+            quantity=1,
+            subtotal=Decimal("100.00"),
+        )
         linked = Cart.objects.create(session_id="linked-session", order=order)
         linked_line = CartItem.objects.create(
-            cart=linked, product=self.product, quantity=1
+            cart=linked, product=self.product, quantity=3
         )
-        request = SimpleNamespace(session=SimpleNamespace(session_key="linked-session"))
-        payment_module._clear_session_cart(request, order, [self.product.id])
-        self.assertTrue(
-            CartItem.objects.filter(pk=linked_line.pk).exists(),
-            "the sale's own linked-cart cleanup owns these rows",
-        )
+        with transaction.atomic():
+            consume_sold_lines(order, session_key="linked-session")
+        linked_line.refresh_from_db()
+        self.assertEqual(linked_line.quantity, 2)
 
         other = Cart.objects.create(session_id="other-session")
         other_line = CartItem.objects.create(
             cart=other, product=self.product, quantity=1
         )
-        other_request = SimpleNamespace(
-            session=SimpleNamespace(session_key="other-session")
-        )
-        payment_module._clear_session_cart(other_request, order, [self.product.id])
+        with transaction.atomic():
+            consume_sold_lines(order, session_key="other-session")
         self.assertFalse(CartItem.objects.filter(pk=other_line.pk).exists())
 
-    def test_session_cleanup_is_inside_the_sale_retry(self):
-        order = object()
-        request = SimpleNamespace(session=SimpleNamespace(session_key=""))
-        clears, attempts = [], []
+    def test_a_retried_sale_takes_the_cart_units_once(self):
+        order_id, gateway_order_id, payment_id = self._mint_verifiable_order()
+        line = CartItem.objects.get(cart__user=self.buyer)
+        CartItem.objects.filter(pk=line.pk).update(quantity=3)
+        attempts = []
+        real_lock = inventory_module.lock_available_products
 
-        def counting_clear(*args, **kwargs):
-            clears.append(1)
-
-        def flaky_sale(locked_order):
+        def deadlock_once(*args, **kwargs):
             attempts.append(1)
             if len(attempts) == 1:
                 raise OperationalError("deadlock detected (40P01)")
-
-        with (
-            mock.patch.object(payment_module, "_clear_session_cart", counting_clear),
-            mock.patch.object(payment_module, "commit_order_sale", flaky_sale),
-        ):
-            payment_module.with_deadlock_retries(
-                payment_module._commit_sale_and_clear_session_cart, request, order, []
-            )
-        self.assertEqual(len(attempts), 2)
-        self.assertEqual(
-            len(clears),
-            2,
-            "a deadlocked attempt must release its cart locks before the retry",
-        )
-
-    def test_verify_retries_the_cleanup_and_sale_as_one_unit(self):
-        order_id, gateway_order_id, payment_id = self._mint_verifiable_order()
-        retried = []
-        real_retry = payment_module.with_deadlock_retries
-
-        def spy(fn, /, *args, **kwargs):
-            retried.append(fn)
-            return real_retry(fn, *args, **kwargs)
+            return real_lock(*args, **kwargs)
 
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         with (
-            mock.patch.object(payment_module, "with_deadlock_retries", spy),
+            mock.patch.object(
+                inventory_module, "lock_available_products", deadlock_once
+            ),
             mock.patch.object(razorpay, "Client") as client_cls,
         ):
             client_cls.return_value.utility.verify_payment_signature.return_value = None
@@ -621,7 +605,9 @@ class LockOrderDeadlockTests(TransactionTestCase):
                 format="json",
             )
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(retried, [payment_module._commit_sale_and_clear_session_cart])
+        self.assertEqual(len(attempts), 2)
+        line.refresh_from_db()
+        self.assertEqual(line.quantity, 2)
 
     def test_guest_same_key_replay_survives_a_cart_emptied_while_waiting(self):
         client = APIClient()

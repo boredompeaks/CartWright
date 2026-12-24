@@ -371,11 +371,11 @@ class ProviderVerifyMismatchTests(OrderTestBase):
         self._stub_fetch(client_mock, _fetched(order))
         attempts = []
 
-        def flaky(candidate):
+        def flaky(candidate, **kwargs):
             attempts.append(candidate.pk)
             if len(attempts) == 1:
                 raise OperationalError("deadlock detected")
-            return real_commit(candidate)
+            return real_commit(candidate, **kwargs)
 
         with mock.patch.object(payment_views, "commit_order_sale", side_effect=flaky):
             res = self._verify(payload)

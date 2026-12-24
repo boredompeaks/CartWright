@@ -28,7 +28,6 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
-from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
 from common.money import is_exact_minor_units, quantize_money, to_minor_units
@@ -1021,38 +1020,6 @@ def _provider_refusal_response(request, order, razorpay_payment_id, refusal):
     return Response({"error": refusal["message"]}, status=refusal["status_code"])
 
 
-def _clear_session_cart(request, order, product_ids):
-    """Delete this session's cart lines for the order's products.
-
-    Runs before the sale's stock locks. The sale empties the order's linked
-    cart before it locks products, so a cleanup that ran after the sale would
-    hold those product locks while waiting for cart items another callback is
-    deleting first: the cart-item/product ABBA (docs/conventions.md, "Lock
-    order"). When the session cart IS the linked cart the sale's own cleanup
-    already deletes every line, and deleting the subset here first would take
-    the same rows in a different order than a sign-in merge, so skip it.
-    """
-    session_key = request.session.session_key
-    if not session_key:
-        return
-    cart = Cart.objects.filter(session_id=session_key).first()
-    if cart is None or cart.order_id == order.pk:
-        return
-    cart.items.filter(product_id__in=product_ids).delete()
-
-
-def _commit_sale_and_clear_session_cart(request, order, product_ids):
-    """One retryable unit: session cleanup and the sale under one savepoint.
-
-    The retry must own the cleanup too. If the cleanup sat outside it, a
-    deadlocked attempt would keep its cart-item locks across the retry and
-    the next attempt could never release them (the sign-in merge ABBA).
-    """
-    with transaction.atomic():
-        _clear_session_cart(request, order, product_ids)
-        commit_order_sale(order)
-
-
 @extend_schema(
     request=_VERIFY_PAYMENT_REQUEST,
     parameters=[_GUEST_TOKEN_PARAM],
@@ -1272,17 +1239,12 @@ def verify_payment(request):
                 request, order, razorpay_payment_id, refusal
             )
 
-        product_ids = list(order.items.values_list("product_id", flat=True))
-
-        # The ONE sale writer (holds -> CONVERTED, stock decrement, ledger),
-        # shared with the webhook. It owns the whole lock order documented in
-        # docs/conventions.md ("Lock order"): Order -> linked cart items ->
-        # products id ASC -> variants -> coupon. This callback takes no row
-        # lock before it, so a cart writer holding a cart-item row can never
-        # wait on a product this transaction already holds.
+        # The ONE sale writer, shared with the webhook; it owns the lock order in
+        # docs/conventions.md, so this callback takes no row lock before it
+        # beyond the order's.
         try:
             with_deadlock_retries(
-                _commit_sale_and_clear_session_cart, request, order, product_ids
+                commit_order_sale, order, session_key=request.session.session_key
             )
         except StockUnavailable as unavailable:
             AuditEvent.record(
