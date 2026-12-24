@@ -283,12 +283,12 @@ groups:
           action: "See which class in the shed panel; correlate with latency and database timeouts before raising limits."
 
       - alert: DbTimeoutRate
-        expr: sum by (code) (rate(cartwright_db_errors_total{code=~"55P03|57014"}[5m])) > 0.1
+        expr: sum by (code) (rate(cartwright_db_errors_total{code=~"55P03|57014|53300|connection"}[5m])) > 0.1
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: "Database timeouts ({{ $labels.code }}) above 0.1 per second"
-          action: "55P03 is lock contention, 57014 a slow statement: look for a bulk update, migration, long report or autovacuum."
+          summary: "Database errors ({{ $labels.code }}) above 0.1 per second"
+          action: "55P03 is lock contention, 57014 a slow statement (bulk update, migration, long report, autovacuum); 53300 and connection mean Postgres is refusing or dropping connections."
 
       - alert: VariantAggregateDrift
         expr: max(cartwright_variant_aggregate_drift_products) > 0

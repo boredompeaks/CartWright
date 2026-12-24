@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from django.db import DatabaseError, connection
+from django.db import DatabaseError, InterfaceError, connection
 
 from common import metrics
 from common.db_metrics import count_db_error
@@ -134,7 +134,7 @@ def advance(previous, level, reasons, now):
 def _used_ratio():
     try:
         usage = db_connection_usage()
-    except DatabaseError as exc:
+    except (DatabaseError, InterfaceError) as exc:
         count_db_error(exc)
         return None
     return None if usage is None else usage[0] / usage[1]
