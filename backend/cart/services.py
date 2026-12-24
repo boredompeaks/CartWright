@@ -133,9 +133,7 @@ def lock_cart(cart):
 
 
 def _lock_lines(*conditions, **filters):
-    """Lock the matching lines, id-ascending: the one order every writer of
-    several lines takes them in.
-    """
+    """Lock the matching lines, id-ascending."""
     return list(
         CartItem.objects.select_for_update()
         .filter(*conditions, **filters)
@@ -244,7 +242,7 @@ def _consume_sold_lines(job):
 
 
 def _lock_merge_rows(source, target):
-    """Lock what the merge's writes reference, before any line.
+    """Lock what the merge's writes reference, before it writes any line.
 
     Order and product come first in the lock order: a product or variant delete,
     or a SKU edit, holds the product row and then needs these lines or the key
@@ -258,7 +256,6 @@ def _lock_merge_rows(source, target):
         .filter(pk__in=lines.values("product_id"))
         .order_by("pk")
     )
-    _lock_lines(cart_id__in=[source.pk, target.pk])
 
 
 def _merge_items(source, target):
