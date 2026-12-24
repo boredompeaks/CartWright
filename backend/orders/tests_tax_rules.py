@@ -386,7 +386,7 @@ class TaxPolicyGuardTests(TaxTestCase):
         row.full_clean()
         self.assertEqual(row.place_of_supply, "DE")
 
-        for typed in ("Germany", "-BE"):
+        for typed in ("Germany", "-BE", "ZZ-Atlantis"):
             with self.subTest(typed=typed), self.assertRaises(ValidationError):
                 _policy(regime="EU-VAT", place_of_supply=typed).full_clean()
 
@@ -474,7 +474,7 @@ class TaxPolicyOverlapMigrationTests(TaxTestCase):
         _drop_overlap_guard()
         first = _policy(code="a", place_of_supply="IN")
         second = _policy(
-            code="b", place_of_supply=" in ", effective_from=date(2026, 3, 1)
+            code="b", place_of_supply="in\t", effective_from=date(2026, 3, 1)
         )
         TaxPolicy.objects.bulk_create([first, second])
 

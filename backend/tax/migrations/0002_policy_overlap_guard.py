@@ -1,13 +1,15 @@
 from django.db import migrations, models
 
 CONSTRAINT = "tax_policy_no_overlap"
+# Checkout matches places with str.strip(), which takes more than spaces.
+BLANKS = r"E' \t\n\r\f\x0b'"
 
-OVERLAPS = """
+OVERLAPS = f"""
 SELECT a.id, a.code, a.version, b.id, b.code, b.version
 FROM tax_taxpolicy a JOIN tax_taxpolicy b
   ON a.id < b.id
- AND upper(btrim(a.currency)) = upper(btrim(b.currency))
- AND upper(btrim(a.place_of_supply)) = upper(btrim(b.place_of_supply))
+ AND upper(btrim(a.currency, {BLANKS})) = upper(btrim(b.currency, {BLANKS}))
+ AND upper(btrim(a.place_of_supply, {BLANKS})) = upper(btrim(b.place_of_supply, {BLANKS}))
  AND daterange(a.effective_from, a.effective_to, '[]')
   && daterange(b.effective_from, b.effective_to, '[]')
 ORDER BY a.id, b.id
@@ -32,8 +34,8 @@ def add_guard(apps, schema_editor):
     schema_editor.execute("CREATE EXTENSION IF NOT EXISTS btree_gist")
     schema_editor.execute(
         f"ALTER TABLE tax_taxpolicy ADD CONSTRAINT {CONSTRAINT} EXCLUDE USING gist ("
-        "upper(btrim(currency)) WITH =, "
-        "upper(btrim(place_of_supply)) WITH =, "
+        f"upper(btrim(currency, {BLANKS})) WITH =, "
+        f"upper(btrim(place_of_supply, {BLANKS})) WITH =, "
         "daterange(effective_from, effective_to, '[]') WITH &&)"
     )
 
