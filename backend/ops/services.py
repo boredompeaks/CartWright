@@ -89,23 +89,20 @@ def _net_paid_orders(queryset):
     processed = (
         Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
         .values("order")
-        .annotate(amounts=Sum("amount"), taxes=Sum("tax_amount"))
+        .annotate(amounts=Sum("amount"), nets=Sum(F("amount") - F("tax_amount")))
     )
-    return queryset.annotate(
+    # alias(): only the over-capture check reads the gross refunded total, so the
+    # dashboard aggregate carries one refund subquery per order, not two.
+    return queryset.alias(
         _refunded_total=Coalesce(
             Subquery(processed.values("amounts")[:1]), Decimal("0.00")
-        ),
-        # CASE is lazy: an untaxed order never pays for the second subquery.
-        _refunded_tax=Case(
-            When(tax_amount=0, then=Value(Decimal("0.00"))),
-            default=Coalesce(Subquery(processed.values("taxes")[:1]), Decimal("0.00")),
         ),
     ).annotate(
         _gross_payable=F("total_amount"),
         _net_revenue=Greatest(
             F("total_amount")
             - F("tax_amount")
-            - (F("_refunded_total") - F("_refunded_tax")),
+            - Coalesce(Subquery(processed.values("nets")[:1]), Decimal("0.00")),
             Value(Decimal("0.00")),
         ),
     )

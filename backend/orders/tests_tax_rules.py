@@ -240,7 +240,7 @@ class RefundTaxBoundTests(TaxedOrderMixin, RefundTestBase):
 
         self.assertEqual(str(refund_tax_portion(order, refund)), "180.00")
 
-    def test_untaxed_orders_skip_the_refunded_tax_lookup(self):
+    def test_the_revenue_aggregate_reads_refunds_once_per_order(self):
         sql = str(_net_paid_orders(Order.objects.all()).query)
 
-        self.assertRegex(sql, r'CASE WHEN .*"tax_amount" = 0(\.00)? THEN')
+        self.assertEqual(sql.count('FROM "orders_refund"'), 1)
