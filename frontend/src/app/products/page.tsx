@@ -47,7 +47,7 @@ export default async function ProductsPage({ searchParams }: Props) {
   const filters = parseFilters(await searchParams);
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
+    <div className="group/catalog mx-auto max-w-6xl px-4 py-10 sm:px-6">
       <header>
         <p className="text-eyebrow uppercase text-bronze">Catalogue Raisonné</p>
         <h1 className="mt-1 font-display text-display">All fragrances</h1>
@@ -65,7 +65,7 @@ export default async function ProductsPage({ searchParams }: Props) {
         </Suspense>
       </div>
 
-      <div className="mt-6">
+      <div className="mt-6 transition-opacity group-has-data-[pending]/catalog:opacity-60">
         {/* Unkeyed, so the last results stay up while the next ones load. */}
         <Suspense fallback={<GridSkeleton gridClassName={GRID_CLASS} />}>
           <ProductGrid filters={filters} />

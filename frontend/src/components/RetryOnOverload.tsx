@@ -51,5 +51,15 @@ export default function RetryOnOverload({
     return () => clearTimeout(timer);
   }, [waiting, queryKey, retryAfterMs, router]);
 
-  return waiting ? (held ?? placeholder) : children;
+  // Held results belong to the previous query: dimmed, and not clickable.
+  const stale = waiting && held !== null;
+  return (
+    <div
+      inert={stale}
+      aria-busy={waiting}
+      className={stale ? "opacity-60" : undefined}
+    >
+      {waiting ? (held ?? placeholder) : children}
+    </div>
+  );
 }

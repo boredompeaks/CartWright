@@ -1,4 +1,5 @@
 import Link from "next/link";
+import LinkPending from "@/components/LinkPending";
 
 type Props = {
   currentPage: number;
@@ -48,6 +49,7 @@ export default function Pagination({
       {prevHref ? (
         <Link href={prevHref} rel="prev" className={pageLinkClass}>
           ← Prev
+          <LinkPending />
         </Link>
       ) : (
         <span aria-disabled="true" className={`${pageLinkClass} opacity-40`}>
@@ -71,6 +73,7 @@ export default function Pagination({
         ) : (
           <Link key={entry} href={buildHref(entry)} className={pageLinkClass}>
             {entry}
+            <LinkPending />
           </Link>
         ),
       )}
@@ -78,6 +81,7 @@ export default function Pagination({
       {nextHref ? (
         <Link href={nextHref} rel="next" className={pageLinkClass}>
           Next →
+          <LinkPending />
         </Link>
       ) : (
         <span aria-disabled="true" className={`${pageLinkClass} opacity-40`}>

@@ -53,6 +53,9 @@ describe("RetryOnOverload", () => {
     await answer({ key: "search=oud", shed: false, text: "oud results" });
     await answer({ key: "search=rose", shed: true, text: "busy" });
     expect(shown()).toBe("oud results");
+    const region = container.firstElementChild!;
+    expect(region.hasAttribute("inert")).toBe(true);
+    expect(region.getAttribute("aria-busy")).toBe("true");
 
     await pass(2249);
     expect(refresh).not.toHaveBeenCalled();
@@ -61,6 +64,7 @@ describe("RetryOnOverload", () => {
 
     await answer({ key: "search=rose", shed: false, text: "rose results" });
     expect(shown()).toBe("rose results");
+    expect(region.hasAttribute("inert")).toBe(false);
   });
 
   it("shows the failure only when the retry is shed too, and stops there", async () => {

@@ -4,8 +4,9 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import FilterBar from "./FilterBar";
 
+const nav = vi.hoisted(() => ({ push: vi.fn() }));
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => nav,
   useSearchParams: () => new URLSearchParams(),
 }));
 
@@ -45,5 +46,21 @@ describe("FilterBar search length", () => {
 
   it("cuts a longer term at 100 code points", async () => {
     expect(await type("\u{1F339}".repeat(101))).toBe("\u{1F339}".repeat(100));
+  });
+});
+
+describe("FilterBar pending state", () => {
+  it("marks itself while the new results load", async () => {
+    let arrive = () => {};
+    nav.push.mockReturnValue(new Promise<void>((resolve) => (arrive = resolve)));
+    const bar = container.firstElementChild!;
+    vi.useFakeTimers();
+    await type("oud");
+    await act(async () => void vi.advanceTimersByTime(400));
+    vi.useRealTimers();
+    expect(bar.hasAttribute("data-pending")).toBe(true);
+
+    await act(async () => arrive());
+    expect(bar.hasAttribute("data-pending")).toBe(false);
   });
 });
