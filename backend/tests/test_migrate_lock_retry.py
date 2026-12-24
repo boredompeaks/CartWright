@@ -14,7 +14,7 @@ import psycopg
 from django.apps import apps
 from django.core.management import call_command, get_commands, load_command_class
 from django.core.management.base import CommandError
-from django.db import connection, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.recorder import MigrationRecorder
 from django.db.models.signals import post_migrate
@@ -205,6 +205,124 @@ class MigrateLockRetryTests(TransactionTestCase):
             with self.assertRaisesMessage(CommandError, "migrate gave up"):
                 call_command("migrate", "common", stdout=io.StringIO(), stderr=err)
         self.assertEqual(err.getvalue().count("retrying"), 1)
+
+    def long_work_between_two_brief_locks(self, atomic):
+        self.migration(
+            ADD_COLUMN,
+            "SELECT pg_sleep(3)",
+            "ALTER TABLE lock_side ADD COLUMN extra int",
+            atomic=atomic,
+        )
+        self.hold("SELECT * FROM lock_probe", seconds=1)
+        self.hold("SELECT * FROM lock_side", seconds=5.6)
+        with patch.object(lock_safe_migrate, "GIVE_UP_AFTER_SECONDS", 2):
+            self.assertEqual(self.migrate().count("in 0.5s"), 2)
+        self.assertTrue(self.column_exists())
+
+    def test_long_work_between_two_brief_locks_does_not_count(self):
+        self.long_work_between_two_brief_locks(atomic=False)
+
+    def test_long_first_time_work_in_a_transaction_does_not_count(self):
+        self.long_work_between_two_brief_locks(atomic=True)
+
+    def test_the_wait_doubles_up_to_the_cap(self):
+        calls, delays = [], []
+
+        def busy_six_times():
+            calls.append(None)
+            if len(calls) <= 6:
+                raise OperationalError from psycopg.errors.LockNotAvailable()
+
+        with patch.object(lock_safe_migrate.time, "sleep", delays.append):
+            lock_safe_migrate.run(
+                connection, busy_six_times, lambda line: None, lambda: True
+            )
+        self.assertEqual(delays, [0.5, 1, 2, 4, 5, 5])
+
+    def test_lock_timeout_is_short_during_the_run_and_restored_after(self):
+        def show():
+            with connection.cursor() as cursor:
+                cursor.execute("SHOW lock_timeout")
+                return cursor.fetchone()[0]
+
+        self.execute("SET lock_timeout = '7s'")
+        self.execute("RESET lock_timeout")
+        before, during = show(), []
+        lock_safe_migrate.run(
+            connection, lambda: during.append(show()), lambda line: None, lambda: True
+        )
+        self.assertEqual(during, ["200ms"])
+        self.assertEqual(show(), before)
+
+    def test_only_a_concurrently_statement_waits_without_a_cap(self):
+        def cap_seen(sql):
+            seen = []
+
+            def probe(execute, statement, params, many, context):
+                if statement == sql:
+                    context["cursor"].cursor.execute("SHOW lock_timeout")
+                    seen.append(context["cursor"].cursor.fetchone()[0])
+                    return None
+                return execute(statement, params, many, context)
+
+            def migrate():
+                with connection.execute_wrapper(probe):  # inside the guard
+                    self.execute(sql)
+
+            lock_safe_migrate.run(connection, migrate, lambda line: None, lambda: True)
+            return seen[0]
+
+        capped = (
+            "UPDATE lock_probe SET id = 1 WHERE 'concurrently' = ''",
+            "ALTER TABLE lock_probe ADD COLUMN c int -- concurrently",
+            "ALTER TABLE lock_probe ADD COLUMN concurrently_at int",
+            "/* CREATE INDEX CONCURRENTLY */ DROP TABLE lock_probe",
+            'DROP INDEX "drop index concurrently"',
+        )
+        uncapped = (
+            "CREATE INDEX CONCURRENTLY i ON lock_probe (id)",
+            "  -- why\n create unique index concurrently i on lock_probe (id)",
+            "/* why */ DROP INDEX CONCURRENTLY IF EXISTS i",
+            "REINDEX INDEX CONCURRENTLY i",
+            "REINDEX (VERBOSE) TABLE CONCURRENTLY lock_probe",
+            "REINDEX (CONCURRENTLY) TABLE lock_probe",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY v",
+            "ALTER TABLE p DETACH PARTITION c CONCURRENTLY",
+        )
+        for cap, statements in (("200ms", capped), ("0", uncapped)):
+            for sql in statements:
+                with self.subTest(sql=sql):
+                    self.assertEqual(cap_seen(sql), cap)
+
+    def test_a_dead_invalid_index_is_named_with_the_drop_advice(self):
+        self.execute("INSERT INTO lock_side VALUES (1), (1)")
+        with self.assertRaises(IntegrityError):
+            self.execute(
+                "CREATE UNIQUE INDEX CONCURRENTLY lock_side_dead_idx ON lock_side (id)"
+            )
+        lines = []
+        lock_safe_migrate.run(connection, lambda: None, lines.append, lambda: True)
+        self.assertIn("lock_side_dead_idx is INVALID", "".join(lines))
+        self.assertIn("DROP INDEX CONCURRENTLY", "".join(lines))
+
+    def test_a_running_index_build_is_not_offered_for_dropping(self):
+        writer = self.connect()
+        writer.execute("INSERT INTO lock_side VALUES (1)")
+        builder = self.connect(autocommit=True)
+        thread = threading.Thread(target=builder.execute, args=(ADD_INDEX,))
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not lock_safe_migrate.invalid_indexes(connection):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            lines = []
+            lock_safe_migrate.run(connection, lambda: None, lines.append, lambda: True)
+        finally:
+            writer.rollback()
+            thread.join()
+        self.assertIn("lock_probe_side_idx is still being built", "".join(lines))
+        self.assertNotIn("DROP INDEX", "".join(lines))
 
     def test_concurrent_index_build_waits_out_an_old_writer(self):
         self.migration(ADD_INDEX, atomic=False)

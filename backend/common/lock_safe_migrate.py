@@ -5,6 +5,7 @@ waiting long behind one slow query stalls cart, checkout and catalogue.
 """
 
 import contextlib
+import re
 import time
 
 from django.core.management.base import CommandError
@@ -16,11 +17,30 @@ GIVE_UP_AFTER_SECONDS = 300
 FIRST_DELAY_SECONDS = 0.5
 MAX_DELAY_SECONDS = 5
 _LOCK_NOT_AVAILABLE = "55P03"
-# Applying inserts the recorder row, unapplying deletes it.
-_RECORDS_A_MIGRATION = (
-    'INSERT INTO "django_migrations"',
-    'DELETE FROM "django_migrations"',
+# Anchored after leading comments, so the word in a literal or name is no match.
+_CONCURRENT_STATEMENT = re.compile(
+    r"""(?:\s|--[^\n]*\n|/\*.*?\*/)*
+    (?: CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY
+      | DROP\s+INDEX\s+CONCURRENTLY
+      | REINDEX\s*(?:\([^)]*\)\s*)?(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY
+      | REINDEX\s*\([^)]*\bCONCURRENTLY\b
+      | REFRESH\s+MATERIALIZED\s+VIEW\s+CONCURRENTLY
+      | ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?\S+
+        \s+DETACH\s+PARTITION\s+\S+\s+CONCURRENTLY
+    )\b""",
+    re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
+# A build's backend is in the progress view (pid only, for another role's) and
+# holds this lock on its table until it ends.
+_INVALID_INDEXES = """
+SELECT i.indexrelid::regclass::text, EXISTS (
+    SELECT FROM pg_stat_progress_create_index p
+    JOIN pg_locks l ON l.pid = p.pid
+    WHERE l.relation = i.indrelid AND l.database = p.datid
+      AND l.mode = 'ShareUpdateExclusiveLock'
+)
+FROM pg_index i WHERE NOT i.indisvalid
+"""
 
 
 def _is_lock_timeout(exc):
@@ -28,11 +48,10 @@ def _is_lock_timeout(exc):
 
 
 def invalid_indexes(connection):
+    """``(name, still_being_built)`` for every invalid index."""
     with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid"
-        )
-        return [name for (name,) in cursor.fetchall()]
+        cursor.execute(_INVALID_INDEXES)
+        return cursor.fetchall()
 
 
 def run(connection, migrate, write, replay_safe):
@@ -45,13 +64,16 @@ def run(connection, migrate, write, replay_safe):
     """
     stuck_since = None
     delay = FIRST_DELAY_SECONDS
+    timed_out = None  # the statement that last hit a lock timeout
+    awaited = None  # the one that started the clock; only its success stops it
 
     def back_off(exc):
-        nonlocal stuck_since, delay
+        nonlocal stuck_since, delay, awaited
         if not _is_lock_timeout(exc):
             raise exc
         # Wall time, so work repeated by each rerun counts too.
-        stuck_since = stuck_since or time.monotonic()
+        if stuck_since is None:
+            stuck_since, awaited = time.monotonic(), timed_out
         stuck = time.monotonic() - stuck_since
         if stuck >= GIVE_UP_AFTER_SECONDS:
             raise CommandError(
@@ -67,22 +89,25 @@ def run(connection, migrate, write, replay_safe):
     def guard(execute, sql, params, many, context):
         # CONCURRENTLY waits for old transactions without blocking reads or
         # writes; timing it out would only leave an invalid index behind.
-        concurrently = (
-            not connection.in_atomic_block and "CONCURRENTLY" in str(sql).upper()
-        )
         raw = context["cursor"].cursor
+        text = sql.as_string(raw) if hasattr(sql, "as_string") else str(sql)
+        concurrently = (
+            not connection.in_atomic_block
+            and _CONCURRENT_STATEMENT.match(text) is not None
+        )
         if concurrently:
             raw.execute("SET lock_timeout = 0")
-        nonlocal stuck_since, delay
+        nonlocal stuck_since, delay, timed_out, awaited
         try:
             while True:
                 try:
                     result = execute(sql, params, many, context)
-                    # A migration got recorded: the next wait starts afresh.
-                    if str(sql).startswith(_RECORDS_A_MIGRATION):
-                        stuck_since, delay = None, FIRST_DELAY_SECONDS
+                    if awaited is not None and awaited == (text, repr(params)):
+                        stuck_since, delay, awaited = None, FIRST_DELAY_SECONDS, None
                     return result
                 except OperationalError as exc:
+                    if _is_lock_timeout(exc):
+                        timed_out = (text, repr(params))
                     if connection.in_atomic_block:
                         raise
                     back_off(exc)
@@ -109,10 +134,13 @@ def run(connection, migrate, write, replay_safe):
     finally:
         # A dead connection must not replace the error that killed it.
         with contextlib.suppress(DatabaseError):
-            for name in invalid_indexes(connection):
+            for name, building in invalid_indexes(connection):
                 write(
-                    f"migrate: WARNING index {name} is INVALID (a concurrent build "
-                    "failed); drop it with DROP INDEX CONCURRENTLY and rerun"
+                    f"migrate: index {name} is still being built (or another build "
+                    "on its table is running); leave it and check again after"
+                    if building
+                    else f"migrate: WARNING index {name} is INVALID (a concurrent "
+                    "build failed); drop it with DROP INDEX CONCURRENTLY and rerun"
                 )
             with connection.cursor() as cursor:
                 cursor.execute("RESET lock_timeout")

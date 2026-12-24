@@ -4,9 +4,12 @@ Each web thread and Celery child holds at most one connection. The web script
 runs this module before gunicorn starts; the Celery worker calls it at boot.
 """
 
+import contextlib
 import logging
 import os
+import socket
 import sys
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -23,6 +26,8 @@ CELERY_CHILD_MB = 150
 DEFAULT_WEB_WORKERS = 2
 DEFAULT_CELERY = 2
 CONNECT_TIMEOUT_SECONDS = 3
+# Connect and queries together.
+LOOKUP_TIMEOUT_SECONDS = 5
 
 # Free slots are the tightest of the server, role and database limits, each less
 # the sessions that are not ours. Ours is this role on this database: web, Celery,
@@ -131,18 +136,45 @@ def plan(available, cores, memory_mb, env):
     return Budget(workers, threads, celery, available, per_release)
 
 
+def _limits_row(dsn):
+    """The limits row, within a client-side deadline: a silent server obeys none."""
+    import psycopg  # noqa: PLC0415 - optional: the web script survives without it
+
+    opened, outcome = [], []
+
+    def look():
+        try:
+            with psycopg.connect(
+                dsn, connect_timeout=CONNECT_TIMEOUT_SECONDS, autocommit=True
+            ) as conn:
+                opened.append(conn)
+                outcome.append(conn.execute(_QUERY).fetchone())
+        except Exception as exc:  # re-raised by the caller's thread
+            outcome.append(exc)
+
+    thread = threading.Thread(target=look, daemon=True)
+    thread.start()
+    thread.join(LOOKUP_TIMEOUT_SECONDS)
+    if thread.is_alive():
+        # Shutting the socket ends the thread and frees the server's slot.
+        with contextlib.suppress(Exception):
+            for conn in opened:
+                with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock:
+                    sock.shutdown(socket.SHUT_RDWR)
+        raise TimeoutError
+    if isinstance(outcome[0], Exception):
+        raise outcome[0]
+    return outcome[0]
+
+
 def read_available(url):
     """Free connection slots for the app, or None if the database will not say."""
     scheme, _, rest = (url or "").partition("://")
     if scheme.lower() not in ("postgres", "postgresql"):
         return None
     try:
-        import psycopg  # noqa: PLC0415 - optional: the web script survives without it
-
-        with psycopg.connect(  # libpq wants the scheme in lower case
-            f"{scheme.lower()}://{rest}", connect_timeout=CONNECT_TIMEOUT_SECONDS
-        ) as conn:
-            row = conn.execute(_QUERY).fetchone()
+        # libpq wants the scheme in lower case
+        row = _limits_row(f"{scheme.lower()}://{rest}")
         assert row is not None  # a SELECT with no FROM returns one row
         return max(0, min(value for value in row if value is not None))
     except Exception as exc:  # never fail a boot over sizing
@@ -162,7 +194,8 @@ def compute_budget(env=None):
     if not budget.fits:
         logger.error(
             "connection budget does not fit: %s connections needed, %s available "
-            "per release. Raise max_connections or the role/database limit.",
+            "per release, so a rolling release will not fit (old and new run "
+            "together). Raise max_connections or the role/database limit.",
             budget.connections,
             budget.per_release,
         )

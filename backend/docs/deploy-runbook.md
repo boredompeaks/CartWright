@@ -113,11 +113,27 @@ Both are computed at boot; nothing needs configuring.
 | 5000 | 64, 256 GB | 16 x 4 | 8 | 72 |
 
 The log line `connection budget: ...` shows the result at each boot. If the
-database cannot be asked, web is 2 x 4 and Celery 2; if even one worker of two
-threads and one Celery child do not fit, the boot continues and logs an error.
-The budget assumes one web and one worker replica per database: further
-replicas each compute the same share, so set the three keys above for them.
-It is computed at boot only and caps nothing outside this application.
+database cannot be asked (the lookup is abandoned after 5 s), web is 2 x 4 and
+Celery 2.
+
+The smallest release is one worker of two threads and one Celery child, three
+connections. With 10 or fewer free slots a rolling release (old and new side by
+side) will not fit: the app still starts and logs that error. Raise the limit,
+or stop the old release before starting the new one.
+
+The server cannot tell the budget the following. Where one applies, set
+`GUNICORN_WORKERS`, `GUNICORN_THREADS` and `CELERY_WORKER_CONCURRENCY` so that
+workers x threads + Celery, summed over every replica and doubled for a rolling
+release, stays within what is really free:
+
+- other load under the app's own role on its database (another application,
+  a long-lived script): it is counted as this application;
+- extra web or worker replicas: each computes the same share;
+- a connection pooler: the server's limits are not the pooler's client limits;
+- web and worker on different machines: each sizes from its own cores and
+  memory, and both plan on the same database.
+
+The budget is computed at boot only and caps nothing outside this application.
 
 Raise threads first for slow outbound calls (a stalled Razorpay or SMTP wait);
 the script also passes crash-stop bounds, not a request deadline: `--timeout
@@ -133,11 +149,13 @@ the storefront stays responsive while the gateway is slow.
 lock blocks every later query on that table. A timed-out statement is retried
 with backoff (atomic migrations roll back and rerun; outside a transaction only
 the failed statement repeats; a timeout inside a transaction of a non-atomic
-migration stops the run for you to check and rerun). `CONCURRENTLY` builds wait as long as they need.
-After 300 s stuck on a lock it exits non-zero, the release stops before the restart
+migration stops the run for you to check and rerun). `CONCURRENTLY` statements
+wait as long as they need. After 300 s stuck on a lock, not counting work done
+for the first time (a rerun of rolled-back work does count), it exits non-zero, the release stops before the restart
 and the old version keeps serving; migrations already applied stay applied. End
 the blocking transaction (`pg_stat_activity`) and rerun. An `INVALID` index
-left by a failed concurrent build is named in the output.
+left by a failed concurrent build is named in the output with drop advice; one
+whose build is still running is named as such, and must not be dropped.
 
 ## Environments and the database (SPEC-22-03, closes R-22.3)
 
