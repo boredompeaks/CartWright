@@ -55,9 +55,7 @@ class ShippingMethodAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Rates")
     def rate_count(self, obj):
-        if hasattr(obj, "_rate_count"):
-            return obj._rate_count
-        return obj.rates.count()
+        return obj._rate_count
 
     def get_queryset(self, request):
         return super().get_queryset(request).annotate(_rate_count=Count("rates"))

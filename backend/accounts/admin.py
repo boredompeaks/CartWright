@@ -403,18 +403,11 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
 
     @admin.display(description="Orders")
     def order_count(self, obj):
-        if hasattr(obj, "_order_count"):
-            return obj._order_count
-        return obj.orders.count()
+        return obj._order_count
 
     @admin.display(description="Spent")
     def spent_total(self, obj):
-        if hasattr(obj, "_spent_total"):
-            total = obj._spent_total
-        else:
-            total = obj.orders.filter(
-                status__in=("confirmed", "shipped", "delivered")
-            ).aggregate(s=Sum("total_amount"))["s"]
+        total = obj._spent_total
         return f"₹{total}" if total is not None else "₹0"
 
 

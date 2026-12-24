@@ -2145,17 +2145,18 @@ class AccountAdminListQueryTests(ApiTestCase):
         self._order(buyer, "2", "shipped", "250.75")
         self._order(buyer, "3", "pending", "999.00")
         self._order(buyer, "4", "cancelled", "888.00")
+        self._order(buyer, "5", "delivered", "40.00")
 
         res = self.client.get("/admin/auth/user/")
         self.assertEqual(res.status_code, 200)
         listed = {user.username: user for user in res.context["cl"].result_list}
         model_admin = admin.site._registry[User]
 
-        self.assertEqual(model_admin.order_count(listed[buyer.username]), 4)
-        self.assertEqual(model_admin.spent_total(listed[buyer.username]), "₹350.75")
+        self.assertEqual(model_admin.order_count(listed[buyer.username]), 5)
+        self.assertEqual(model_admin.spent_total(listed[buyer.username]), "₹390.75")
         self.assertEqual(model_admin.order_count(listed[empty.username]), 0)
         self.assertEqual(model_admin.spent_total(listed[empty.username]), "₹0")
-        self.assertContains(res, "₹350.75")
+        self.assertContains(res, "₹390.75")
 
     def test_user_list_queries_do_not_grow_with_rows(self):
         self._customers(0, 2)
