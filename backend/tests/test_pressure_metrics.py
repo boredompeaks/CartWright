@@ -28,8 +28,10 @@ from django.utils import timezone
 from common import db_metrics, metrics, metrics_store, pressure
 from common.admission import AdmissionController
 from common.breaker import CircuitBreaker
+from common.connection_budget import Budget
 from common.models import NotificationOutbox
 from config import gunicorn_conf
+from ops import pressure_collect
 from ops import views as ops_views
 from ops.pressure_collect import collect_aggregate_drift, collect_load
 from orders._deadlock import with_deadlock_retries
@@ -84,6 +86,18 @@ def scrape(server):
     url = f"http://127.0.0.1:{server.server_port}/metrics"
     with urllib.request.urlopen(url, timeout=10) as response:
         return response.read().decode()
+
+
+def scrape_when_free(server):
+    """A slot frees a moment after its peer sees the close."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return scrape(server)
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
 
 
 class MultiprocessTests(SimpleTestCase):
@@ -155,6 +169,57 @@ class ScrapeListenerTests(SimpleTestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server
+
+
+class ListenerLimitTests(SimpleTestCase):
+    """The listener shares the gunicorn master's file descriptors."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = temporary.name
+
+    def start(self, seconds):
+        for name, value in (("MAX_CONNECTIONS", 2), ("CONNECTION_SECONDS", seconds)):
+            patcher = mock.patch.object(metrics_store, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        server = metrics_store.serve(self.directory, 0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def peer(self, server, patience=5):
+        peer = socket.create_connection(("127.0.0.1", server.server_port), 5)
+        peer.settimeout(patience)
+        self.addCleanup(peer.close)
+        return peer
+
+    def test_a_connection_past_the_cap_is_closed_at_once(self):
+        server = self.start(seconds=60)
+        held = [self.peer(server, patience=0.2) for _ in range(2)]
+        self.assertEqual(self.peer(server).recv(1), b"")
+        for peer in held:
+            with self.assertRaises(TimeoutError):
+                peer.recv(1)
+
+    def test_idle_and_trickling_peers_are_dropped_and_scrapes_resume(self):
+        server = self.start(seconds=0.5)
+        idle, trickling = self.peer(server), self.peer(server)
+        trickling.sendall(b"GET /met")
+        self.assertEqual(idle.recv(1), b"")
+        # Any reply to the half request is fine; the connection must end.
+        while trickling.recv(1024):
+            pass
+        scrape_when_free(server)
+
+
+class WorkerStartTests(SimpleTestCase):
+    def test_the_master_starts_the_listener_when_ready(self):
+        with mock.patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": "/metrics"}):
+            with mock.patch.object(metrics_store, "serve") as serve:
+                gunicorn_conf.when_ready(None)
+        serve.assert_called_once_with("/metrics")
 
 
 class BrokenDirectoryTests(SimpleTestCase):
@@ -464,6 +529,29 @@ class PostgresErrorTests(TransactionTestCase):
 
 
 class CollectTests(TestCase):
+    def budget_gauges(self, budget):
+        metrics.DB_CONNECTION_BUDGET.clear()
+        with mock.patch.object(pressure_collect, "current_budget", return_value=budget):
+            collect_load()
+        return {
+            state: metrics.REGISTRY.get_sample_value(
+                "cartwright_db_connection_budget", {"state": state}
+            )
+            for state in ("available", "per_release", "connections")
+        }
+
+    def test_the_connection_budget_is_exported(self):
+        self.assertEqual(
+            self.budget_gauges(Budget(2, 4, 3, available=90, per_release=40)),
+            {"available": 90, "per_release": 40, "connections": 11},
+        )
+
+    def test_an_unknown_budget_exports_no_false_zero(self):
+        self.assertEqual(
+            self.budget_gauges(Budget(2, 4, 2)),
+            {"available": None, "per_release": None, "connections": 10},
+        )
+
     def test_backlog_depth_and_age(self):
         row = NotificationOutbox.objects.create(event_type="x", dedup_key="a")
         NotificationOutbox.objects.filter(pk=row.pk).update(

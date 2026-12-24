@@ -113,6 +113,13 @@ Order bodies carry read-only `tax_amount` (decimal string) and `tax_inclusive`
 (boolean), and each item carries `tax_amount`. With `TAX_POLICY_ENABLED` off
 they read `"0.00"` and `true`. Rules and refusals: [tax.md](tax.md).
 
+## Staff health detail: connection budget
+
+GET `/api/v1/admin/health/` (`reports.read`) carries `connection_budget`
+`{available, per_release, connections}`. It is `null` until the process has
+computed it, which no request waits for; `available` and `per_release` are
+`null` when the database could not be asked. `/health/` never carries it.
+
 ## Out of scope, by decision
 
 - **Django admin HTML writes.** The `/admin/...` change forms, the saved-filter

@@ -1,0 +1,77 @@
+# promtool test rules alerts_test.yml
+rule_files:
+  - alerts.yml
+evaluation_interval: 30s
+
+tests:
+  - name: one isolated money shed on an existing series stays silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '4x20 5x40'
+    alert_rule_test:
+      - { eval_time: 11m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 14m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: the first ever money shed stays silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '_x20 1x40'
+    alert_rule_test:
+      - { eval_time: 11m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 14m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: checkout failing once a minute pages within five minutes
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '4x20 5 5 6 6 7 7 8 8 9 9 10 10'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a burst that creates the series pages at once
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="evicted"}'
+        values: '_x20 6x10'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: two sheds in twenty requests do not warn
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="cart",reason="timeout"}'
+        values: '0+0.2x60'
+      - series: 'cartwright_admission_admitted_total{class="cart"}'
+        values: '0+1.8x60'
+    alert_rule_test:
+      - { eval_time: 20m, alertname: RequestShedRate, exp_alerts: [] }
+
+  - name: ten percent shed at volume warns
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="cart",reason="timeout"}'
+        values: '0+2x60'
+      - series: 'cartwright_admission_admitted_total{class="cart"}'
+        values: '0+18x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RequestShedRate
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "More than 5% of requests are being shed (at least 100 requests in 5 minutes)"
+              action: "See which class in the shed panel; correlate with latency and database timeouts before raising limits."
