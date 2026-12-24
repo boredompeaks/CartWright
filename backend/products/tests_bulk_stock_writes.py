@@ -334,6 +334,64 @@ class BulkStockParityTests(ApiTestCase):
 
 
 @tag("products")
+class BulkStockEdgeTests(ApiTestCase):
+    def setUp(self):
+        self.client.force_authenticate(_inventory_user())
+
+    def _adjust(self, *items):
+        response = self.client.post(URL, {"items": list(items)}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_restocking_a_delisted_product_mails_nobody(self):
+        listed, delisted = _product("listed"), _product("delisted")
+        Product.objects.filter(pk=delisted.pk).update(is_active=False)
+        optins = {
+            product: RestockNotification.objects.create(
+                email=f"{product.slug}@example.com", product=product
+            )
+            for product in (listed, delisted)
+        }
+
+        self._adjust(_item(listed, 3), _item(delisted, 3))
+
+        for optin in optins.values():
+            optin.refresh_from_db()
+        self.assertIsNotNone(optins[listed].notified_at)
+        self.assertIsNone(optins[delisted].notified_at)
+        self.assertEqual(
+            list(NotificationIntent.objects.values_list("occurrence", flat=True)),
+            [f"restock:{listed.pk}:1:{optins[listed].pk}"],
+        )
+
+    def test_inactive_variant_restock_is_ledgered_but_not_a_restock(self):
+        product = _product("shelved", (2, True), (1, False))
+        optin = RestockNotification.objects.create(
+            email="shelved@example.com", product=product
+        )
+
+        self._adjust(_item(product, 3, "v1"))
+
+        movement = StockMovement.objects.get()
+        self.assertEqual(
+            (movement.stock_after - movement.delta, movement.stock_after), (1, 4)
+        )
+        product.refresh_from_db()
+        optin.refresh_from_db()
+        self.assertEqual(product.restock_cycle, 0)
+        self.assertIsNone(optin.notified_at)
+        self.assertEqual(NotificationIntent.objects.count(), 0)
+
+    def test_product_without_a_slug_stores_the_new_stock(self):
+        product = _product("unslugged", stock=2)
+        Product.objects.filter(pk=product.pk).update(slug="")
+
+        self._adjust(_item(product, 5))
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 7)
+
+
+@tag("products")
 class BulkStockSaleRaceTests(TransactionTestCase):
     """A sale that arrives while a batch is in flight waits, then subtracts."""
 
