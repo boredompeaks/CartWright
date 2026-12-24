@@ -144,7 +144,7 @@ class ScrapeListenerTests(SimpleTestCase):
 
     def test_a_taken_port_costs_only_the_listener(self):
         with socket.socket() as holder:
-            holder.bind(("0.0.0.0", 0))
+            holder.bind(("127.0.0.1", 0))
             holder.listen()
             port = holder.getsockname()[1]
             with self.assertLogs("common.metrics_store", "WARNING"):
