@@ -8,6 +8,7 @@ import logging
 import threading
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
+from celery.signals import worker_process_shutdown, worker_ready
 from django.conf import settings
 from prometheus_client import CONTENT_TYPE_LATEST, multiprocess
 
@@ -53,3 +54,8 @@ def mark_child_dead(pid=None, **kwargs):
     """``worker_process_shutdown`` receiver: drop the child's live gauges."""
     if pid:
         multiprocess.mark_process_dead(pid)
+
+
+def connect():
+    worker_ready.connect(start_worker_exporter, dispatch_uid="cartwright_metrics")
+    worker_process_shutdown.connect(mark_child_dead, dispatch_uid="cartwright_metrics")

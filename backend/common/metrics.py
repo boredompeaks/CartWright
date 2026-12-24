@@ -40,9 +40,7 @@ LATENCY = Histogram(
 ADMITTED = Counter(
     "cartwright_admission_admitted_total", "Requests admitted", ["class"]
 )
-SHED = Counter(
-    "cartwright_admission_shed_total", "Requests shed", ["class", "reason"]
-)
+SHED = Counter("cartwright_admission_shed_total", "Requests shed", ["class", "reason"])
 INFLIGHT = Gauge(
     "cartwright_admission_inflight", "Slots held", multiprocess_mode="livesum"
 )
@@ -64,9 +62,7 @@ BREAKER_OPEN = Gauge(
 BREAKER_OPENINGS = Counter(
     "cartwright_breaker_openings_total", "Times a breaker opened", ["name"]
 )
-DB_ERRORS = Counter(
-    "cartwright_db_errors_total", "Database errors", ["code", "class"]
-)
+DB_ERRORS = Counter("cartwright_db_errors_total", "Database errors", ["code", "class"])
 DEADLOCK_RETRIES = Counter(
     "cartwright_deadlock_retries_total", "Deadlock retries", ["operation"]
 )

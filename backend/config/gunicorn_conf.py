@@ -7,6 +7,9 @@ recycling continues the same files rather than adding new ones forever.
 import glob
 import os
 
+from prometheus_client import multiprocess, values
+
+
 def on_starting(server):
     # Set in the master before any fork, so every worker inherits it.
     directory = os.environ.setdefault(
@@ -24,13 +27,9 @@ def pre_fork(server, worker):
 
 
 def post_fork(server, worker):
-    from prometheus_client import values
-
     slot = worker.metrics_slot
     values.ValueClass = values.MultiProcessValue(lambda: slot)
 
 
 def child_exit(server, worker):
-    from prometheus_client import multiprocess
-
     multiprocess.mark_process_dead(worker.metrics_slot)

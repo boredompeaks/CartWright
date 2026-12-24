@@ -89,7 +89,7 @@ class ErrorEnvelopeTests(ApiTestCase):
         with patch.object(ops_views, "get_health", return_value={"status": "degraded"}):
             res = self.client.get("/health/")
         self.assertEqual(res.status_code, 503, res.content)
-        self.assertEqual(json.loads(res.content), {"status": "degraded"})
+        self.assertEqual(json.loads(res.content), {"status": "degraded", "load": "ok"})
         self.assertNotIn(b"code", res.content)
 
     def test_error_json_body_on_plain_view_is_rewritten(self):

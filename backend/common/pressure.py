@@ -155,7 +155,8 @@ def _resample(previous, now):
         "errors": _since(totals["errors"], old["errors"]),
         "exhausted": max(0, totals["exhausted"] - old["exhausted"]),
     }
-    state = advance(previous, *assess(window, open_breakers, ratio), now)
+    level, reasons = assess(window, open_breakers, ratio)
+    state = advance(previous, level, reasons, now)
     state["samples"] = [*samples, [now, totals]]
     state["sampled_at"] = now
     metrics.LOAD_LEVEL.labels("web").set(state["level"])
