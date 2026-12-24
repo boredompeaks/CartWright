@@ -1,15 +1,31 @@
 from django.db import migrations, models
 
 CONSTRAINT = "tax_policy_no_overlap"
-# Checkout matches places with str.strip(), which takes more than spaces.
-BLANKS = r"E' \t\n\r\f\x0b'"
+# Every character Python's str.strip(), and so checkout, removes.
+BLANKS = (
+    r"\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680"
+    r"\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _match_key(column):
+    return f"upper(regexp_replace({column}, '^[{BLANKS}]+|[{BLANKS}]+$', '', 'g'))"
+
+
+def _scope(prefix=""):
+    """Currency and place as one point, so built-in range GiST can compare it."""
+    point = (
+        f"hashtextextended({_match_key(prefix + 'currency')} || E'\\n' || "
+        f"{_match_key(prefix + 'place_of_supply')}, 0)"
+    )
+    return f"numrange({point}, {point}, '[]')"
+
 
 OVERLAPS = f"""
 SELECT a.id, a.code, a.version, b.id, b.code, b.version
 FROM tax_taxpolicy a JOIN tax_taxpolicy b
   ON a.id < b.id
- AND upper(btrim(a.currency, {BLANKS})) = upper(btrim(b.currency, {BLANKS}))
- AND upper(btrim(a.place_of_supply, {BLANKS})) = upper(btrim(b.place_of_supply, {BLANKS}))
+ AND {_scope("a.")} && {_scope("b.")}
  AND daterange(a.effective_from, a.effective_to, '[]')
   && daterange(b.effective_from, b.effective_to, '[]')
 ORDER BY a.id, b.id
@@ -31,11 +47,9 @@ def add_guard(apps, schema_editor):
             "Overlapping tax policies, nothing was changed. Change the dates of "
             f"(or remove) one of each pair, then migrate again: {listed}"
         )
-    schema_editor.execute("CREATE EXTENSION IF NOT EXISTS btree_gist")
     schema_editor.execute(
         f"ALTER TABLE tax_taxpolicy ADD CONSTRAINT {CONSTRAINT} EXCLUDE USING gist ("
-        f"upper(btrim(currency, {BLANKS})) WITH =, "
-        f"upper(btrim(place_of_supply, {BLANKS})) WITH =, "
+        f"{_scope()} WITH &&, "
         "daterange(effective_from, effective_to, '[]') WITH &&)"
     )
 

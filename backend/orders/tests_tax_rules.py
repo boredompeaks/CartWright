@@ -465,6 +465,77 @@ class TaxPolicyGuardTests(TaxTestCase):
 
         self.assertEqual(Order.objects.count(), 0)
 
+    def test_a_currency_is_stored_as_checkout_spells_it(self):
+        boss = User.objects.create_superuser("boss", "b@x.com", "pw-123456!")
+        client = Client()
+        client.force_login(boss)
+        form = _admin_form("lower", [("cgst", ""), ("sgst", "")], place="IN")
+
+        res = client.post("/admin/tax/taxpolicy/add/", {**form, "currency": "inr"})
+
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(TaxPolicy.objects.get().currency, "INR")
+        self.assertEqual(self.checkout().status_code, 201)
+
+    def test_a_currency_checkout_cannot_charge_is_refused(self):
+        for typed in ("JPY", "KWD", "XXX", "RS", "R$1"):
+            with self.subTest(typed=typed):
+                with self.assertRaises(ValidationError) as caught:
+                    _policy(currency=typed).full_clean()
+                self.assertEqual(list(caught.exception.message_dict), ["currency"])
+
+    def test_a_stored_blank_variant_is_a_form_error_in_the_admin(self):
+        boss = User.objects.create_superuser("boss", "b@x.com", "pw-123456!")
+        client = Client()
+        client.force_login(boss)
+        for stored in ("IN\t", "IN\n", "\u00a0in", "IN\u3000"):
+            with self.subTest(stored=stored):
+                TaxPolicy.objects.all().delete()
+                _policy(code="legacy", place_of_supply=stored).save()
+
+                res = client.post(
+                    "/admin/tax/taxpolicy/add/",
+                    _admin_form("new", [("igst", "")], place="IN"),
+                )
+
+                self.assertContains(res, "end that policy before this one starts")
+                self.assertEqual(TaxPolicy.objects.count(), 1)
+
+
+@skipUnless(connection.vendor == "postgresql", "exclusion constraint")
+@tag("orders")
+class TaxPolicyOverlapConstraintTests(TaxTestCase):
+    def assert_database_refuses(self, **values):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            _policy(code="second", **values).save()
+
+    def test_the_last_day_is_part_of_the_window(self):
+        _policy(place_of_supply="IN", effective_to=date(2026, 3, 1)).save()
+
+        self.assert_database_refuses(
+            place_of_supply="IN", effective_from=date(2026, 3, 1)
+        )
+
+    def test_the_next_day_is_free(self):
+        _policy(place_of_supply="IN", effective_to=date(2026, 3, 1)).save()
+
+        _policy(
+            code="second", place_of_supply="IN", effective_from=date(2026, 3, 2)
+        ).save()
+
+    def test_case_and_every_blank_checkout_strips_are_one_place(self):
+        _policy(place_of_supply="IN", currency="INR").save()
+        blanks = [chr(c) for c in range(0x110000) if chr(c).isspace()]
+        for blank in blanks:
+            with self.subTest(blank=ascii(blank)):
+                self.assert_database_refuses(place_of_supply=f"{blank}in{blank}")
+        self.assert_database_refuses(place_of_supply="IN", currency="inr")
+
+    def test_the_guard_needs_no_extension(self):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1 FROM pg_extension WHERE extname = 'btree_gist'")
+            self.assertIsNone(cursor.fetchone())
+
 
 @skipUnless(connection.vendor == "postgresql", "exclusion constraint")
 @tag("orders")
@@ -491,6 +562,20 @@ class TaxPolicyOverlapMigrationTests(TaxTestCase):
             guard.add_guard(None, editor)
         with self.assertRaises(IntegrityError), transaction.atomic():
             _policy(code="c", place_of_supply="IN").save()
+
+    def test_windows_sharing_one_day_stop_the_migration(self):
+        guard = import_module("tax.migrations.0002_policy_overlap_guard")
+        _drop_overlap_guard()
+        TaxPolicy.objects.bulk_create(
+            [
+                _policy(code="a", effective_to=date(2026, 3, 1)),
+                _policy(code="b", effective_from=date(2026, 3, 1)),
+            ]
+        )
+
+        with connection.schema_editor() as editor:
+            with self.assertRaisesMessage(RuntimeError, "Overlapping tax policies"):
+                guard.add_guard(None, editor)
 
 
 @skipUnless(connection.vendor == "postgresql", "real row and advisory locks")

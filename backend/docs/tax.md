@@ -66,6 +66,7 @@ available per policy (`rounding_mode=half_even`).
   line is refused the same way.
 - `place_of_supply` is stored as checkout spells it (`IN-Karnataka` becomes
   `IN-KA`); a place the regime does not know is refused at save.
+- `currency` is stored upper-case; one checkout cannot charge is refused.
 - `effective_from`/`effective_to` are calendar days in `TIME_ZONE` (default
   `UTC`), so under the default a new rate starts at 05:30 IST.
 - IN-GST: `state` must be a known state or union territory (name or code),
@@ -111,7 +112,7 @@ says why. The hook is present and **off by default**
    Two policies of one place and currency must not overlap in time: saving one
    is refused, and so is pricing. End the old policy (`effective_to`) before
    the new one starts; neither date nor `version` picks a winner. PostgreSQL
-   enforces this with an exclusion constraint (`btree_gist`); migration
+   enforces this with an exclusion constraint (no extension needed); migration
    `tax.0002` stops and names any overlapping pairs already stored. A selected policy with no rate rows is refused, never
    silently replaced by a broader policy. Place of supply is the ship-to for
    goods (the customer's registration jurisdiction for B2B services), with GST

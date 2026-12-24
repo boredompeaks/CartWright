@@ -3,9 +3,10 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import connection, models
-from django.db.models.functions import Trim
 
-from .policy import TAX_KIND_MAX_LENGTH
+from common.money import is_supported_currency
+
+from .policy import TAX_KIND_MAX_LENGTH, normalise_jurisdiction
 from .regimes import get_regime, is_registered
 
 
@@ -132,7 +133,18 @@ class TaxPolicy(models.Model):
                 }
             )
         self.place_of_supply = place
+        self.currency = normalise_jurisdiction(self.currency)
+        if not is_supported_currency(self.currency):
+            raise ValidationError(
+                {"currency": f"{self.currency!r} is not a currency checkout can charge"}
+            )
         self._refuse_overlap()
+
+    def _scope(self):
+        return (
+            normalise_jurisdiction(self.currency),
+            normalise_jurisdiction(self.place_of_supply),
+        )
 
     def _refuse_overlap(self):
         if self.effective_from is None:
@@ -145,21 +157,16 @@ class TaxPolicy(models.Model):
                     "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
                     ["tax_policy_overlap"],
                 )
-        others = (
-            TaxPolicy.objects.alias(place=Trim("place_of_supply"))
-            .filter(
-                currency__iexact=self.currency,
-                place__iexact=self.place_of_supply,
-            )
-            .exclude(pk=self.pk)
-        )
+        others = TaxPolicy.objects.exclude(pk=self.pk)
         others = others.filter(
             models.Q(effective_to__isnull=True)
             | models.Q(effective_to__gte=self.effective_from)
         )
         if self.effective_to is not None:
             others = others.filter(effective_from__lte=self.effective_to)
-        other = others.first()
+        # Compared as checkout compares, which also covers rows stored unnormalised.
+        scope = self._scope()
+        other = next((row for row in others if row._scope() == scope), None)
         if other:
             raise ValidationError(
                 {
