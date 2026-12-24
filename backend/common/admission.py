@@ -407,20 +407,21 @@ class AdmissionController:
             self._reap_locked()
             if self._can_grant_locked(cls):
                 permit = self._grant_locked(cls)
-                # A grant may use the thread kept outside the gate: free one.
+                # A grant may use the last thread: take one back from a waiter
+                # that must leave it free.
                 if (
                     self.thread_limit is not None
                     and self._inflight + len(self._waiters) >= self.thread_limit
                 ):
                     victim = self._eviction_victim_locked(MONEY)
-                    if victim is not None:
+                    if victim is not None and victim.rank < CLASS_RANKS[CART]:
                         self._evict_locked(victim)
                 return permit
             if self._wait_seconds_for(cls) <= 0 or (
                 cls == CATALOGUE_SEARCH and self._general_room(cls) <= 0
             ):
                 return self._reject_locked(cls, "pool_full")
-            no_thread = self._no_thread_left_locked()
+            no_thread = self._no_thread_left_locked(cls)
             if no_thread or len(self._waiters) >= self.max_waiters:
                 victim = self._eviction_victim_locked(cls)
                 if victim is None:
@@ -453,16 +454,17 @@ class AdmissionController:
             self._publish_locked()
             return self._reject_locked(cls, "wait_timeout")
 
-    def _no_thread_left_locked(self):
-        """True when parking another waiter could take the last free thread.
+    def _no_thread_left_locked(self, cls):
+        """True when ``cls`` may not park without taking the last free thread.
 
-        Only enforced when the pool size is known; the shipped gate passes it
-        so one thread always remains outside the gate for health and shedding.
+        Only enforced when the pool size is known. A cart may wait in that
+        thread for its short bounded wait, so running work alone never refuses
+        it; every other class leaves it for health and shedding.
         """
-        return (
-            self.thread_limit is not None
-            and self._inflight + len(self._waiters) >= self.thread_limit - 1
-        )
+        if self.thread_limit is None:
+            return False
+        kept = 0 if cls == CART else 1
+        return self._inflight + len(self._waiters) >= self.thread_limit - kept
 
     def release(self, permit, elapsed_seconds=None):
         """Return a Permit, or one live permit of a class name (legacy callers).

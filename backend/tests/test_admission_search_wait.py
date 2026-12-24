@@ -171,13 +171,27 @@ class OrderingTests(GateTestCase):
         newer = self.pool.submit(gate.acquire, CATALOGUE_SEARCH)
         self.assertFalse(older.result(timeout=2))
         self.assertFalse(newer.done())
-        cart = self.pool.submit(gate.acquire, CART)
+        money = gate.acquire(MONEY)
         self.assertFalse(newer.result(timeout=2))
         self.assertFalse(listing.done())
-        for permit in carts:
+        for permit in [*carts, money]:
             gate.release(permit)
-        gate.release(cart.result(timeout=2))
         gate.release(listing.result(timeout=2))
+        self.assert_drained(gate)
+
+    def test_a_cart_waits_in_the_last_thread_when_running_work_fills_the_rest(self):
+        gate = shipped_gate(6)
+        held = self.fill(gate, CATALOGUE_SEARCH) + self.fill(gate, CART)
+        held += [gate.acquire(MONEY), gate.acquire(MONEY)]
+        self.assertEqual(len(held), 5)
+        self.assertFalse(gate.acquire(CATALOGUE_LIST))
+        cart = self.park(gate, CART)
+        gate.release(held.pop(0))
+        gate.release(held.pop(0))
+        permit = cart.result(timeout=2)
+        self.assertTrue(permit)
+        for held_permit in [*held, permit]:
+            gate.release(held_permit)
         self.assert_drained(gate)
 
     def test_money_takes_a_waiting_search_thread_at_every_size(self):
@@ -289,11 +303,9 @@ class StormTests(SimpleTestCase):
         with ThreadPoolExecutor(max_workers=threads) as pool:
             list(pool.map(request, range(1500), timeout=60))
         snapshot = gate.snapshot()
-        # At two threads nothing can wait; at four, a payment, a listing and a
-        # search running together leave no thread for the cart to wait in.
-        if threads >= 4:
-            self.assertNotIn(MONEY, refused)
-        if threads >= 5:
+        self.assertNotIn(CART, refused)
+        # A two-thread worker has no thread a payment may wait in.
+        if threads > 2:
             self.assertEqual(refused, [])
         self.assertEqual((snapshot["inflight"], snapshot["waiters"]), (0, 0))
         self.assertEqual(set(snapshot["by_class"].values()), {0})
