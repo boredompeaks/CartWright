@@ -341,7 +341,8 @@ class CodCheckoutTests(ApiTestCase):
             status=Shipment.Status.DISPATCHED,
         )
         append_carrier_scan(shipment, CarrierScan(status="picked_up"))
-        append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        with self.captureOnCommitCallbacks(execute=True):
+            append_carrier_scan(shipment, CarrierScan(status="delivered"))
         order.refresh_from_db()
         coupon.refresh_from_db()
         self.assertEqual(order.payment_status, "cod_collected")
@@ -587,7 +588,8 @@ class CodScanOutcomeTests(CodOrderFactory):
         )
         CartItem.objects.create(cart=cart, product=tester, quantity=1)
         shipment = self._shipment(order, "COD-CART-1")
-        append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        with self.captureOnCommitCallbacks(execute=True):
+            append_carrier_scan(shipment, CarrierScan(status="delivered"))
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "cod_collected")
         remaining = list(cart.items.values_list("product_id", "quantity"))

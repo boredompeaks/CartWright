@@ -8,7 +8,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
     dependencies = [
         ("cart", "0008_alter_cartitem_options"),
-        ("orders", "0039_hot_path_indexes"),
+        ("orders", "0001_initial"),
     ]
 
     operations = [
