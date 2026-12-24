@@ -13,7 +13,9 @@ import json
 import logging
 
 from django.conf import settings
+from django.db import DataError
 from django.urls import Resolver404, resolve
+from rest_framework.exceptions import ParseError
 from rest_framework.utils.encoders import JSONEncoder
 from rest_framework.views import exception_handler as drf_exception_handler
 
@@ -59,7 +61,10 @@ def _is_envelope(body):
 
 def error_envelope_exception_handler(exc, context):
     """``REST_FRAMEWORK["EXCEPTION_HANDLER"]``: envelop DRF errors before
-    render. Only DRF-produced responses are reshaped; others stay 500s."""
+    render. Only DRF-produced responses are reshaped; others stay 500s, except
+    the driver's refusal of a NUL in text, which is the client's input."""
+    if isinstance(exc, DataError) and "NUL (0x00)" in str(exc):
+        exc = ParseError("Text fields cannot contain null characters.")
     response = drf_exception_handler(exc, context)
     if response is None:
         return None
