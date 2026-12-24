@@ -220,6 +220,8 @@ class LoadStateTests(SimpleTestCase):
     databases = {"default"}
 
     def setUp(self):
+        # A breaker some earlier test left refusing would count as load here.
+        metrics.BREAKER_OPEN_UNTIL.clear()
         pressure.reset()
         self.addCleanup(pressure.reset)
         patcher = mock.patch.object(
