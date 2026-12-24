@@ -179,8 +179,10 @@ class TaxEngineGuardTests(TaxTestCase):
         self.assertFalse(policy.rules[0].inclusive)
 
     def test_a_negative_rate_is_refused(self):
-        with self.assertRaises(InvalidTaxInput):
+        with self.assertRaises(InvalidTaxInput) as caught:
             standard_rule("igst", Decimal("-100"), "IN")
+
+        self.assertEqual(str(caught.exception), "a tax rate cannot be negative")
 
     def test_padded_places_still_overlap(self):
         self.make_policy(place=" IN-KA ")
