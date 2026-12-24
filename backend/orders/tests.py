@@ -27,7 +27,7 @@ from rest_framework.settings import api_settings
 from rest_framework.test import APIClient
 from rest_framework.throttling import ScopedRateThrottle
 
-from cart.models import Cart, CartItem
+from cart.models import Cart, CartClaim, CartItem
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.money import to_minor_units
@@ -1469,6 +1469,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.auth(self.token)
 
         _client_mock, order, payload = self._prepare_paid_setup()
+        CartClaim.objects.filter(order=order).delete()
         with self.captureOnCommitCallbacks(execute=True):
             res = self.client.post(
                 "/api/v1/store/orders/payment/verify/", payload, format="json"
@@ -5214,7 +5215,10 @@ class CartOrderCaptureClearTests(OrderTestBase):
             subtotal=Decimal("1000.00"),
         )
         cart = Cart.objects.create(session_id="session-webhook-cart-clear")
-        CartItem.objects.create(cart=cart, product=product, quantity=2)
+        # Placed before cart claims were recorded: its lines predate it.
+        CartItem.objects.create(
+            cart=cart, product=product, quantity=2, created_at=order.created_at
+        )
         cart.order = order
         cart.save(update_fields=["order"])
 

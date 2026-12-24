@@ -28,7 +28,7 @@ from rest_framework.exceptions import NotFound
 
 from common.authentication import GUEST_ID_COOKIE
 from orders.models import Order
-from products.models import Product
+from products.models import Product, ProductVariant
 
 from .models import Cart, CartClaim, CartItem, PendingMerge, SaleCleanup
 
@@ -357,21 +357,38 @@ def _consume_unrecorded(job):
             cap_claims(line.pk, line.quantity)
 
 
+def _key_share(model, ids):
+    """Lock ``model`` rows id-ascending in the mode their FK checks take.
+
+    Deletes and key updates conflict with it; checkout and capture, which hold
+    these rows for stock, do not.
+    """
+    if connection.vendor != "postgresql":
+        return
+    table = connection.ops.quote_name(model._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"SELECT id FROM {table} WHERE id = ANY(%s) ORDER BY id FOR KEY SHARE",
+            [sorted(ids)],
+        )
+
+
 def _lock_merge_rows(source, target):
     """Lock what the merge's writes reference, before it writes any line.
 
-    Order and product come first in the lock order: a product or variant delete,
-    or a SKU edit, holds the product row and then needs these lines or the key
-    this merge references.
+    Order, products and variants come first in the lock order: a product or
+    variant delete, or a SKU edit, holds them and then needs these lines or the
+    keys this merge references.
     """
     if source.order_id:
         Order.objects.select_for_update(no_key=True).filter(pk=source.order_id).first()
-    lines = CartItem.objects.filter(cart_id__in=[source.pk, target.pk])
-    list(
-        Product.objects.select_for_update(no_key=True)
-        .filter(pk__in=lines.values("product_id"))
-        .order_by("pk")
+    refs = list(
+        CartItem.objects.filter(cart_id__in=[source.pk, target.pk]).values_list(
+            "product_id", "variant_id"
+        )
     )
+    _key_share(Product, {product for product, _ in refs})
+    _key_share(ProductVariant, {variant for _, variant in refs if variant})
 
 
 def _merge_items(source, target):
@@ -466,7 +483,7 @@ def merge_session_cart_into_user_cart(request, user):
     recorded as this account's, and the browser drops the session naming it so
     no one else signing in there can receive it.
     """
-    complete_pending_merges(user)
+    clear = complete_pending_merges(user)
     session_key = request.session.session_key
     if session_key:
         # user__isnull=True: a cart already stamped with an account is not
@@ -476,20 +493,26 @@ def merge_session_cart_into_user_cart(request, user):
             .values_list("pk", flat=True)
             .first()
         )
-        if cart_id is not None and not _try_merge(cart_id, user):
+        # One wait per sign-in: behind a merge still waiting, do not try.
+        if cart_id is not None and not (clear and _try_merge(cart_id, user)):
             PendingMerge.objects.get_or_create(cart_id=cart_id, defaults={"user": user})
             request.session.cycle_key()
     return Cart.objects.filter(user=user).first()
 
 
 def complete_pending_merges(user):
-    """Finish the merges a sign-in of ``user`` had to leave."""
+    """Finish the merges a sign-in of ``user`` had to leave; False if one waits.
+
+    Stops at the first that cannot run, so a request waits out one lock at most.
+    """
     for cart_id in list(
         PendingMerge.objects.filter(user=user)
         .order_by("pk")
         .values_list("cart_id", flat=True)
     ):
-        _try_merge(cart_id, user)
+        if not _try_merge(cart_id, user):
+            return False
+    return True
 
 
 def _try_merge(cart_id, user):
