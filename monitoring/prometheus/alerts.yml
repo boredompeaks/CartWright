@@ -239,7 +239,7 @@ groups:
       # Three in 5 minutes, so one isolated shed stays quiet. The second term
       # counts a series' first sheds, which increase() cannot see.
       - alert: MoneyRequestsShed
-        expr: sum(increase(cartwright_admission_shed_total{class="money"}[5m])) + (sum(cartwright_admission_shed_total{class="money"} unless cartwright_admission_shed_total{class="money"} offset 5m) or vector(0)) > 2.5
+        expr: sum(increase(cartwright_admission_shed_total{class="money"}[5m])) + (sum(min_over_time(cartwright_admission_shed_total{class="money"}[5m]) unless last_over_time(cartwright_admission_shed_total{class="money"}[1h] offset 5m)) or vector(0)) > 2.5
         labels: { severity: critical }
         annotations:
           summary: "Checkout, payment or webhook requests are being shed repeatedly"

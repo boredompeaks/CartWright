@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -111,8 +112,8 @@ class MediaProbeTests(SimpleTestCase):
 
 class ConnectionBudgetHealthTests(APITestCase):
     def setUp(self):
-        services.budget_future.cache_clear()
-        self.addCleanup(services.budget_future.cache_clear)
+        services.start_budget_lookup.cache_clear()
+        self.addCleanup(services.start_budget_lookup.cache_clear)
         self.release = threading.Event()
         self.addCleanup(self.release.set)
         reader = User.objects.create_user("reader", is_staff=True)
@@ -138,6 +139,29 @@ class ConnectionBudgetHealthTests(APITestCase):
                 self.detail(),
                 {"available": 90, "per_release": 40, "connections": 11},
             )
+
+    def test_simultaneous_first_calls_start_one_lookup(self):
+        calls, start = [], threading.Barrier(8)
+
+        def lookup():
+            calls.append(1)
+            return Budget(2, 4, 2)
+
+        def ask(_):
+            start.wait(10)
+            return services.budget_future()
+
+        switching = sys.getswitchinterval()
+        self.addCleanup(sys.setswitchinterval, switching)
+        sys.setswitchinterval(1e-6)
+        with mock.patch.object(services, "current_budget", lookup):
+            for _ in range(50):
+                services.start_budget_lookup.cache_clear()
+                calls.clear()
+                with ThreadPoolExecutor(8) as pool:
+                    for future in set(pool.map(ask, range(8))):
+                        future.result(10)
+                self.assertEqual(len(calls), 1)
 
     def test_an_unknown_budget_is_reported_as_unknown(self):
         unknown = Budget(2, 4, 2)

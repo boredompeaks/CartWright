@@ -2,6 +2,7 @@
 
 import logging
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
@@ -191,13 +192,22 @@ def get_sales_series(days=None):
     return series
 
 
+_budget_lock = threading.Lock()
+
+
 @lru_cache(maxsize=1)
-def budget_future():
+def start_budget_lookup():
     """``current_budget()`` on a thread: its first call can wait seconds on the database."""
     pool = ThreadPoolExecutor(max_workers=1)
     future = pool.submit(current_budget)
     pool.shutdown(wait=False)
     return future
+
+
+def budget_future():
+    """The one lookup: the cache alone lets simultaneous first calls start several."""
+    with _budget_lock:
+        return start_budget_lookup()
 
 
 def connection_budget_detail() -> dict | None:
