@@ -1,12 +1,5 @@
-"""Issue #110 R1+R2: refund/return notifications via the outbox, durable replay.
-
-R1 pins run the REAL settle / transition_return paths (never direct enqueue)
-and assert one outbox row + rendered mail. R2 pins inject enqueue failure at
-money/transition sites: the operation commits, intent persists, replay
-delivers exactly once, poison dead-letters with an alert after the bound.
-On base (pre-PR) none of this existed: enqueue failure lost the mail (the
-pre-existing ``outbox count == 0`` pins) and refund/return had no events.
-"""
+"""Refund/return notifications via durable outbox replay: one mail per event;
+failed enqueues still commit, persist an intent, replay once, dead-letter with alert."""
 
 import threading
 from contextlib import suppress
@@ -117,7 +110,7 @@ class RefundSettledNotificationTests(ApiTestCase):
         self.assertIn("Refund amount: 100.00", msg.body)
 
     def test_two_equal_refunds_two_mails_replay_and_echo_still_one_each(self):
-        # Devin #194: occurrence distinguishes equal-value refunds end to end.
+        # Occurrence distinguishes equal-value refunds end to end.
         buyer = self.make_user("dur-two-refunds")
         order = self._captured(buyer)
         self._settle(order, gateway_id="rfnd_A110")
@@ -300,7 +293,7 @@ class DurableIntentReplayTests(ApiTestCase):
                 notifications.replay_pending_notification_intents() for _ in range(3)
             ]
             self.assertEqual([r.dead for r in results], [0, 0, 0])
-            # PR194-delta1: dead-letter alert defers out of the TestCase atomic.
+            # Dead-letter alert defers out of the TestCase atomic.
             with self.captureOnCommitCallbacks(execute=True):
                 with self.assertLogs("common.notifications", level="ERROR") as logs:
                     final = notifications.replay_pending_notification_intents()
@@ -316,8 +309,8 @@ class DurableIntentReplayTests(ApiTestCase):
             self.assertEqual(row.status, NotificationIntent.Status.DEAD)
             self.assertEqual(row.attempts, 5)
         self.assertEqual(alert.call_count, 2)
-        # Round 4: the alert payload is ops-triaged external contract —
-        # pin its exact pk/event/attempts prefix (error suffix follows).
+        # The alert payload is an ops-triaged external contract: pin its
+        # exact pk/event/attempts prefix (an error suffix follows).
         prefixes = {
             f"notification outbox row {row.pk} (event {row.event_type!r}) was "
             "dead-lettered after 5 attempt(s):"
@@ -383,8 +376,8 @@ class DurableIntentReplayTests(ApiTestCase):
         )
 
     def test_crash_after_claim_at_bound_dead_letters_exactly_at_max(self):
-        # PR194-delta2 P3: claim spends attempt 5, crash before enqueue;
-        # entry cap dead-letters at 5 with no 6th claim/enqueue.
+        # Claim spends attempt 5, crash before enqueue; entry cap dead-letters
+        # at 5 with no 6th claim/enqueue.
         buyer = self.make_user("dur-bound-crash")
         order = _order(buyer, number="ORD-110-BOUNDCRASH")
         payload = notifications.serialize_context({"order": order})
@@ -435,8 +428,8 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(intent2.attempts, 5)
 
     def test_final_enqueue_success_then_crash_stamps_done_not_dead(self):
-        # PR194-delta3: final claim enqueues, worker dies before DONE stamp;
-        # next sweep stamps DONE from the outbox row, never false-DEAD.
+        # Final claim enqueues, worker dies before DONE stamp; next sweep
+        # stamps DONE from the outbox row, never false-DEAD.
         buyer = self.make_user("dur-final-crash")
         order = _order(buyer, number="ORD-110-FINALCRASH")
         payload = notifications.serialize_context({"order": order})
@@ -473,8 +466,8 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
 
     def test_overlapping_sweep_at_cap_does_not_false_dead_letter(self):
-        # PR194-delta3: concurrent sweep reads attempts==MAX while the final
-        # attempt's enqueue landed but its DONE stamp has not.
+        # Concurrent sweep reads attempts==MAX while the final attempt's
+        # enqueue landed but its DONE stamp has not.
         buyer = self.make_user("dur-overlap")
         order = _order(buyer, number="ORD-110-OVERLAP")
         payload = notifications.serialize_context({"order": order})
@@ -500,8 +493,8 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(NotificationOutbox.objects.count(), 1)
 
     def test_crash_after_claim_at_cap_preserves_final_error(self):
-        # PR194-delta3: entry-cap DEAD keeps the real final failure text,
-        # never overwrites it with "attempts exhausted".
+        # Entry-cap DEAD keeps the real final failure text, never overwrites
+        # it with "attempts exhausted".
         buyer = self.make_user("dur-keep-error")
         order = _order(buyer, number="ORD-110-KEEPERR")
         payload = notifications.serialize_context({"order": order})
@@ -560,7 +553,7 @@ class DurableIntentReplayTests(ApiTestCase):
         return order, row, intent
 
     def test_exhausted_intent_with_dead_outbox_row_dead_letters_not_done(self):
-        # S1/R2: a DEAD dedup row must not stamp the exhausted intent DONE.
+        # A DEAD dedup row must not stamp the exhausted intent DONE.
         buyer = self.make_user("s1-dead-cap")
         _order_obj, row, intent = self._intent_and_row(
             buyer,
@@ -599,7 +592,7 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 0)
 
     def test_exhausted_intent_with_sent_live_outbox_row_stamps_done(self):
-        # PR194-delta3 preserved, live-row form: SENT + unexpired is delivery.
+        # SENT + unexpired is delivery.
         buyer = self.make_user("s1-sent-cap")
         _order_obj, row, intent = self._intent_and_row(
             buyer,
@@ -616,8 +609,8 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(alert.call_count, 0)
 
     def test_replay_dedup_onto_dead_row_fails_then_dead_letters(self):
-        # S1/R2 dedup path: enqueue() returns None over the DEAD row; the
-        # attempt must fail (retryable) and dead-letter at the intent bound.
+        # Dedup path: enqueue() returns None over the DEAD row; the attempt
+        # must fail (retryable) and dead-letter at the intent bound.
         buyer = self.make_user("s1-dead-dedup")
         _order_obj, row, intent = self._intent_and_row(
             buyer, "DEADDUP", row_status=NotificationOutbox.Status.DEAD
@@ -821,8 +814,8 @@ class DurableIntentReplayTests(ApiTestCase):
         )
 
     def test_replay_command_batch_size_flag_limits_pass(self):
-        # Round 4: --batch-size is parsed by the command's own argparse
-        # (type=positive_int) and forwarded — proven pin, auditor-verified.
+        # --batch-size is parsed by the command's own argparse
+        # (type=positive_int) and forwarded.
         from io import StringIO
 
         from django.core.management import call_command
@@ -937,8 +930,8 @@ class DurableIntentReplayTests(ApiTestCase):
         ]
         for event_type, extra in cases:
             with self.subTest(event_type=event_type):
-                # S1/R1: missing order raises UnresolvableNotification; the
-                # legacy dispatch path logs it at ERROR and still never raises.
+                # A missing order raises UnresolvableNotification; dispatch
+                # logs it at ERROR and never raises.
                 with self.assertLogs("common.notifications", level="ERROR") as logs:
                     notifications.dispatch(event_type, {})
                 output = "\n".join(logs.output)
@@ -963,8 +956,8 @@ class DurableIntentReplayTests(ApiTestCase):
                     self.assertIs(captured[key], value)
 
     def test_bookkeeping_failures_never_raise_into_caller(self):
-        # Devin #194: DONE-stamp and failure-record writes failing must not
-        # escape enqueue_durable into the caller's money transaction.
+        # DONE-stamp and failure-record writes failing must not escape
+        # enqueue_durable into the caller's money transaction.
         from django.db.models.query import QuerySet
 
         buyer = self.make_user("dur-book")
@@ -1049,8 +1042,8 @@ class DurableIntentReplayTests(ApiTestCase):
             down = get_health()
         self.assertEqual(down["checks"]["notification_dead_letters"], 0)
         self.assertEqual(down["checks"]["notification_pending_intents"], 0)
-        # S2: the same key set degrades to zeros/false -- no notification query
-        # runs once the database probe already failed.
+        # The same key set degrades to zeros/false -- no notification query runs
+        # once the database probe already failed.
         self.assertFalse(down["checks"]["notification_outbox_healthy"])
         for key in (
             "notification_dead_letter_outbox",
@@ -1119,7 +1112,7 @@ class DurableIntentReplayTests(ApiTestCase):
                 get_template(f"emails/{template}.txt")
 
     def test_intent_max_attempts_declared_in_settings_and_env_example(self):
-        # PR194-delta1 P3: the knob code reads must be declared like its siblings.
+        # The knob code reads must be declared like its siblings.
         import importlib
 
         settings_module = importlib.import_module("config.settings")
@@ -1149,8 +1142,8 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertIn("notification_pending_intents", data["checks"])
         self.assertEqual(data["checks"]["notification_pending_intents"], 2)
         self.assertEqual(data["checks"]["notification_dead_letters"], 1)
-        # S2 split: the one DEAD row is an intent, none is an outbox row, and a
-        # fresh unleased pending intent is reported without gating status.
+        # The one DEAD row is an intent, none is an outbox row, and a fresh
+        # unleased pending intent is reported without gating status.
         self.assertEqual(data["checks"]["notification_dead_letter_outbox"], 0)
         self.assertEqual(data["checks"]["notification_dead_letter_intents"], 1)
         self.assertLess(
@@ -1161,7 +1154,7 @@ class DurableIntentReplayTests(ApiTestCase):
 
 @tag("notifications")
 class DeadLetterAlertTransactionTests(TransactionTestCase):
-    # PR194-delta1 P1: the dead-letter OPS alert must never SMTP inside an atomic block.
+    # The dead-letter OPS alert must never SMTP inside an atomic block.
     reset_sequences = True
 
     def setUp(self):
@@ -1289,9 +1282,8 @@ class DeadLetterAlertTransactionTests(TransactionTestCase):
                 self.assertEqual(send.call_count, 1)
 
     def test_intent_persist_failure_alert_is_queued_once_after_commit(self):
-        # R3: the persist failure has no durable row, so the queued alert is
-        # the only signal beside the ERROR log; it fires once, after the money
-        # commits, never as inline SMTP inside the settlement transaction.
+        # A persist failure has no durable row, so the queued alert is the only
+        # signal beside the ERROR log; it fires once after commit, never inline SMTP.
         from ops.tasks import send_notification_persist_failure_alert
 
         buyer = User.objects.create_user(
@@ -1356,9 +1348,8 @@ class DeadLetterAlertTransactionTests(TransactionTestCase):
         self.assertEqual(in_atomic_at_delay, [False])
 
     def test_dead_letter_and_persist_failure_alerts_each_mail_once(self):
-        # One shared cooldown bucket muted the second alert: a dead letter and
-        # an intent-persist failure carry different triage information, so
-        # each must produce its own mail without clearing the cache between.
+        # A dead letter and an intent-persist failure carry different triage
+        # information: each must produce its own mail without clearing the cache.
         from ops.tasks import send_notification_persist_failure_alert
 
         with override_settings(ALERT_RECIPIENTS="ops@example.test"):
@@ -1375,7 +1366,7 @@ class DeadLetterAlertTransactionTests(TransactionTestCase):
 
 @tag("notifications")
 class ConcurrentReplayClaimTests(TransactionTestCase):
-    # PR194-delta1 P3: concurrent sweeps claim each intent exactly once.
+    # Concurrent sweeps claim each intent exactly once.
     reset_sequences = True
 
     def test_concurrent_sweeps_claim_each_intent_exactly_once(self):
@@ -1400,9 +1391,8 @@ class ConcurrentReplayClaimTests(TransactionTestCase):
             self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
             self.assertEqual(intent.attempts, 1)
         real_enqueue = notifications.enqueue
-        # intent-claim-race: per-intent gates, 2s timeout. A double claim
-        # releases its gate at once and names the row in the per-intent
-        # count; a sole claimer proceeds after 2s, never a 15s stall.
+        # Per-intent 2s gates: a double claim releases at once and names the
+        # row in the per-intent count; a sole claimer proceeds after 2s, never 15s.
         order_to_intent = {
             intent.payload["order"]["pk"]: intent.pk for intent in intents
         }
@@ -1493,8 +1483,8 @@ class ConcurrentReplayClaimTests(TransactionTestCase):
 
 @tag("notifications")
 class IntentClaimRaceTests(TransactionTestCase):
-    # intent-claim-race: one sweep owns a claim until its outcome stamp;
-    # a snapshot read after that claim commits must not claim again.
+    # One sweep owns a claim until its outcome stamp; a snapshot read after
+    # that claim commits must not claim again.
     reset_sequences = True
 
     def _intent(self, key):

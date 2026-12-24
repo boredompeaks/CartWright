@@ -1332,6 +1332,10 @@ SERIALIZER_EXCLUDED_FIELDS = {
     "has_variants",
     "has_active_variants",
     "variant_min_price",
+    # Tax classification keys (tax seam): the rate table's input, never
+    # public catalogue copy; a customer sees the tax breakdown on the order.
+    "tax_code",
+    "hsn_code",
 }
 # task: T-20261120-009 — fields derived from ProductVariant, not columns on Product.
 SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}

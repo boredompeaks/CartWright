@@ -1581,9 +1581,9 @@ paths:
         POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
 
         Locks the catalogue aggregate advisory lock, then every selected product row
-        ascending and every variant row ascending before validating targets; all
-        adjustments run through ``adjust_stock`` inside one transaction, so any
-        refusal or failure rolls the whole batch back.
+        ascending and every variant row ascending; targets and new levels are
+        validated in memory and written in bulk, so a refusal writes nothing and a
+        failure rolls the whole batch back.
       tags:
       - admin
       requestBody:
@@ -4211,6 +4211,14 @@ components:
           format: decimal
           pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
+          readOnly: true
+        tax_inclusive:
+          type: boolean
+          readOnly: true
         shipping_method_code:
           type: string
           readOnly: true
@@ -4289,6 +4297,8 @@ components:
       - shipping_method_code
       - state
       - status
+      - tax_amount
+      - tax_inclusive
       - total_amount
       - updated_at
       - user
@@ -4350,6 +4360,11 @@ components:
           format: decimal
           pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
+          readOnly: true
         currency:
           type: string
           readOnly: true
@@ -4362,6 +4377,7 @@ components:
       - quantity
       - sku
       - subtotal
+      - tax_amount
       - variant_name
     OrderPaymentMethodEnum:
       enum:

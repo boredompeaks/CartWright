@@ -57,6 +57,7 @@ from .catalogue import catalogue_get
 from .models import (
     Product,
     ProductVariant,
+    StockAdjustmentRefused,
     StockMovement,
     lock_catalogue_aggregates,
 )
@@ -1004,9 +1005,9 @@ def bulk_stock(request):
     """POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
 
     Locks the catalogue aggregate advisory lock, then every selected product row
-    ascending and every variant row ascending before validating targets; all
-    adjustments run through ``adjust_stock`` inside one transaction, so any
-    refusal or failure rolls the whole batch back.
+    ascending and every variant row ascending; targets and new levels are
+    validated in memory and written in bulk, so a refusal writes nothing and a
+    failure rolls the whole batch back.
     """
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
@@ -1084,7 +1085,6 @@ def bulk_stock(request):
             }
         )
 
-    refused_index = None
     with transaction.atomic():
         lock_catalogue_aggregates()
         product_ids = sorted({row["product_id"] for row in parsed})
@@ -1148,27 +1148,20 @@ def bulk_stock(request):
                 )
             targets.add(key)
             resolved.append((row, products[product_id], variant))
-        movements = []
-        for row, product, variant in resolved:
-            try:
-                movement = product.adjust_stock(
-                    request.user,
-                    row["delta"],
-                    row["reason"],
-                    row["note"],
-                    variant=variant,
-                )
-            except ValueError:
-                refused_index = row["index"]
-                break
-            movements.append(movement)
-        if refused_index is not None:
-            transaction.set_rollback(True)
-    if refused_index is not None:
-        return Response(
-            {"error": f"items[{refused_index}]: stock adjustment refused"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        try:
+            movements = Product.bulk_adjust_stock(
+                request.user,
+                [
+                    (product, variant, row["delta"], row["reason"], row["note"])
+                    for row, product, variant in resolved
+                ],
+                variants_by_product,
+            )
+        except StockAdjustmentRefused as refused:
+            return Response(
+                {"error": f"items[{refused.index}]: stock adjustment refused"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
     return Response(
         {
             "adjusted": [

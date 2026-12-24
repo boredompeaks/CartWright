@@ -52,6 +52,7 @@ from .models import (
 )
 from .refunds import RefundGatewayError, RefundRefused, _echo_candidate, issue_refund
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
+from .tax import RETURN_KEY_PREFIX, refund_tax_share
 
 logger = logging.getLogger("orders.returns")
 
@@ -281,7 +282,7 @@ def transition_return(request, return_request, *, from_status, to_status):
 
 def _refund_key(return_request):
     """The stable operator-action id for a return's one refund."""
-    return f"return-request-{return_request.pk}"
+    return f"{RETURN_KEY_PREFIX}{return_request.pk}"
 
 
 def ensure_refund_capability(actor, return_request):
@@ -468,6 +469,8 @@ def refund_amount_for_return(return_request):
     discount = order.discount_amount if order is not None else Decimal("0.00")
     if merchandise > 0:
         gross = gross * (merchandise - discount) / merchandise
+    if order is not None:
+        gross += refund_tax_share(order=order, lines=lines, prior_by_item=prior_by_item)
     amount = _exact_return_amount(gross, order.currency if order is not None else None)
     if order is None:
         return amount

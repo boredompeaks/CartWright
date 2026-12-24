@@ -1108,18 +1108,13 @@ class BulkStockApiTests(ApiTestCase):
                 self.assertEqual(res.status_code, 201, res.data)
 
     def test_mid_request_failure_rolls_back_earlier_adjustment(self):
-        original = Product.adjust_stock
-        calls = {"count": 0}
-
-        def fail_second(self, *args, **kwargs):
-            calls["count"] += 1
-            if calls["count"] == 2:
-                raise RuntimeError("mid-batch failure")
-            return original(self, *args, **kwargs)
-
+        # Fails after the stock rows are written, before their ledger rows.
+        failure = RuntimeError("mid-batch failure")
         self.client.raise_request_exception = False
         try:
-            with mock.patch.object(Product, "adjust_stock", fail_second):
+            with mock.patch.object(
+                StockMovement.objects, "bulk_create", side_effect=failure
+            ):
                 res = self._post(
                     [
                         {
