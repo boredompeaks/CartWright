@@ -277,7 +277,8 @@ class CodCheckoutTests(ApiTestCase):
             self.assertEqual(at_cap.data["payment_status"], "cod_pending")
 
         pricier = self.make_product(name="Dear Attar", price="4500.01", stock=10)
-        self.seed_session_cart([(pricier, 2)])
+        # The placed order took its lines: rebuild the cart one cent a unit over.
+        self.seed_session_cart([(self.product, 2), (pricier, 2)])
         with override_settings(COD_MAX_ORDER_TOTAL=Decimal("10000.00")):
             over = self.checkout(payment_method="cod")
             self.assertEqual(over.status_code, 400, over.data)

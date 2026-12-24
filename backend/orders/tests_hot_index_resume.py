@@ -98,4 +98,4 @@ class HotPathIndexResumeTests(TransactionTestCase):
             self._drop_leftovers()
             self._migrate(PREVIOUS)
             executor = MigrationExecutor(connection)
-            executor.migrate(executor.loader.graph.leaf_nodes("orders"))
+            executor.migrate(executor.loader.graph.leaf_nodes())

@@ -163,7 +163,7 @@ class DeferredMergeTests(CartHelpers):
             first.join(timeout=30)
             second.join(timeout=30)
 
-        self.assertEqual(outcome, {"first": None, "second": None})
+        self.assertEqual(outcome, {"first": True, "second": True})
         self.assertEqual(self._lines(account), [(self.a.id, 3)])
 
     def test_a_guest_order_paid_before_the_merge_takes_its_units(self):

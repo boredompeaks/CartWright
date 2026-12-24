@@ -555,8 +555,12 @@ class LockOrderDeadlockTests(TransactionTestCase):
             subtotal=Decimal("100.00"),
         )
         linked = Cart.objects.create(session_id="linked-session", order=order)
+        # An order with no cart record: only lines as old as it are taken.
         linked_line = CartItem.objects.create(
-            cart=linked, product=self.product, quantity=3
+            cart=linked,
+            product=self.product,
+            quantity=3,
+            created_at=order.created_at,
         )
         with transaction.atomic():
             consume_sold_lines(order, session_key="linked-session")
@@ -565,7 +569,10 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         other = Cart.objects.create(session_id="other-session")
         other_line = CartItem.objects.create(
-            cart=other, product=self.product, quantity=1
+            cart=other,
+            product=self.product,
+            quantity=1,
+            created_at=order.created_at,
         )
         with transaction.atomic():
             consume_sold_lines(order, session_key="other-session")
