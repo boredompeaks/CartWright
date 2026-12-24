@@ -8,6 +8,7 @@ from celery import shared_task
 from django.core.management import call_command
 
 from .alerts import notify_intent_persist_failure
+from .pressure_collect import collect_aggregate_drift, collect_load
 
 _VERBOSITY = 0
 
@@ -20,6 +21,18 @@ def reconcile_payments():
     failing tick stays a failing task rather than a silent clean sweep.
     """
     call_command("reconcile_payments", verbosity=_VERBOSITY)
+
+
+@shared_task(name="ops.tasks.collect_load_metrics")
+def collect_load_metrics():
+    """Refresh the connection and backlog gauges."""
+    collect_load()
+
+
+@shared_task(name="ops.tasks.collect_drift_metrics")
+def collect_drift_metrics():
+    """Refresh the variant aggregate drift gauge."""
+    collect_aggregate_drift()
 
 
 @shared_task(name="ops.tasks.send_notification_persist_failure_alert")

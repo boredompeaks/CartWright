@@ -30,6 +30,8 @@ sentry-sdk==2.78.0
 gunicorn==26.2.0
 # Task queue/beat scheduler; redis is its broker client on the import path.
 celery==5.7.0
+# GET /metrics (common/metrics.py), multiprocess mode across gunicorn workers.
+prometheus_client==0.27.0
 redis==8.2.0
 # kombu's Redis transport imports packaging.version at runtime, but packaging
 # is only a kombu[redis] transitive and this file declares celery without the

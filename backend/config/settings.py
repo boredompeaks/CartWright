@@ -172,6 +172,8 @@ MIDDLEWARE = [
     # First so X-Request-ID is on every response, including ones produced above
     # the view and the unhandled-exception 500.
     "common.middleware.RequestIDMiddleware",
+    # Above admission, so shed requests are counted too.
+    "common.metrics_http.MetricsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Above WhiteNoise, or static short-circuits would escape the policy. The
     # nonce reaches admin templates through the csp context processor below.
@@ -803,6 +805,18 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
             month_of_year="*",
         ),
     },
+}
+
+# Gauges behind the load alerts; an unexecuted tick expires instead of piling up.
+CELERY_BEAT_EXTRA_SCHEDULE["collect_load_metrics"] = {
+    "task": "ops.tasks.collect_load_metrics",
+    "schedule": _interval_schedule(60),
+    "options": {"expires": 55},
+}
+CELERY_BEAT_EXTRA_SCHEDULE["collect_drift_metrics"] = {
+    "task": "ops.tasks.collect_drift_metrics",
+    "schedule": _interval_schedule(900),
+    "options": {"expires": 850},
 }
 
 # Tracking poll (F2/F4): registered ONLY when a carrier adapter is enabled,

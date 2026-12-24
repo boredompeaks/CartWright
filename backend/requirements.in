@@ -96,6 +96,8 @@ gunicorn==26.2.0
 # tzlocal, wcwidth) is what CI installs, and a floating celery resolves a
 # different one each time it runs.
 celery==5.7.0
+# GET /metrics (common/metrics.py), multiprocess mode across gunicorn workers.
+prometheus_client==0.27.0
 # The Redis protocol client, pinned as a DIRECT dependency rather than left
 # implicit in celery's extras, for the same reason the broker URL is
 # env-driven rather than hardcoded: config.settings hands it to celery as the
