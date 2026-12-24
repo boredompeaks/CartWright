@@ -111,6 +111,7 @@ def _lock_user_addresses(user):
     """Lock the owner row before address rows so default-flag writes are race-
     and deadlock-free. Caller must be in a transaction.
     """
+    # The first default has no row to lock.
     User.objects.select_for_update().get(pk=user.pk)
     return Address.objects.select_for_update().filter(user=user, is_default=True)
 
@@ -565,7 +566,7 @@ class LoginView(TokenObtainPairView):
 
     def post(self, request, *args, **kwargs):
         # Per-account backoff before credential check: blocked attempts are not
-        # authenticated, counted, or audited, and never extend the delay.
+        # audited or counted; the cap stops an attacker locking a victim out forever.
         backoff = AccountLoginBackoff()
         username = submitted_username(request.data)
         retry_after = backoff.retry_after(username)
@@ -596,6 +597,7 @@ class LoginView(TokenObtainPairView):
 
     @staticmethod
     def _logged_in_user(request):
+        # The username lookup is safe: the serializer already validated that exact name.
         payload = request.data if isinstance(request.data, dict) else {}
         username = str(payload.get("username", "") or "")
         return User.objects.filter(username=username).first()
@@ -678,6 +680,7 @@ def _legacy_body_refresh_allowed():
     """Whether the legacy body refresh carrier is inside its dual-accept window.
     Read per call so a deployment or test can move the window without a restart.
     """
+    # Keeping the window open leaves a token carrier that XSS can read.
     if not settings.JWT_REFRESH_BODY_ACCEPT_ENABLED:
         return False
     deadline = settings.JWT_REFRESH_BODY_ACCEPT_START + timedelta(
@@ -713,6 +716,7 @@ def _lock_presented_refresh(raw):
     """Lock the presented token's row to serialize concurrent rotations; simplejwt's
     check-then-blacklist is not atomic. Only verified tokens lock; FOR UPDATE needs PostgreSQL.
     """
+    # A forged jti must not lock a stranger's row.
     if not raw:
         return
     try:
@@ -728,6 +732,7 @@ def _record_throttled_refusal(request, view):
     """Record one bounded AUTH_THROTTLED row for an auth-scope 429 without credentials,
     username, email, or IP; cache.add dedupes per actor key and failures never change the 429.
     """
+    # Never emit AUTH_LOGIN_FAILED here; it would inflate that metric.
     try:
         # The only caller is RefreshView, whose throttle_scope is always set.
         scope = view.throttle_scope
@@ -899,6 +904,8 @@ def _enforce_access_challenge(request):
     """Optional signed-challenge hook: disabled when secret is unset; otherwise
     requires a fresh valid TimestampSigner token with CHALLENGE_SALT/CHALLENGE_VALUE.
     """
+    # Runs after DRF throttling, so token guessing is bounded; missing, forged
+    # and stale tokens get the same refusal.
     secret = settings.ACCOUNT_CHALLENGE_SECRET
     if not secret:
         return
@@ -1111,7 +1118,8 @@ def verify_email(request):
         )
 
     if not user.is_active:
-        # Activation and audit row commit together; re-verifying an active account is a no-op.
+        # Activation and audit row commit together; re-verifying an active
+        # account is a no-op.
         with transaction.atomic():
             user.is_active = True
             user.save(update_fields=["is_active"])
@@ -1265,7 +1273,8 @@ def reset_password(request):
     with transaction.atomic():
         user.set_password(password)
         user.save(update_fields=["password"])
-        # Blacklist all sessions in the same transaction so old sessions cannot outlive new credentials.
+        # Blacklist all sessions in the same transaction so old sessions cannot
+        # outlive new credentials.
         _blacklist_user_refresh_tokens(user)
         AuditEvent.record(
             AuditEvent.EventType.AUTH_PASSWORD_RESET,
@@ -1303,7 +1312,8 @@ def _body_value(request, key):
     return payload.get(key)
 
 
-# Password-only bootstrap must never mint a factor for the Django superuser trust anchor.
+# A staff admin who can reset that account's password could otherwise attach a
+# device they control (#109); an authenticated superuser session keeps the normal path.
 MFA_SUPERUSER_BOOTSTRAP_REFUSED = (
     "Superuser accounts cannot be enrolled with a password alone."
 )
@@ -1315,7 +1325,8 @@ def _authorize_enrollment(request):
     user = request.user
     if not user.is_authenticated:
         payload = request.data if isinstance(request.data, dict) else {}
-        # Same backoff gate as LoginView before credential check; blocked attempts are not counted.
+        # Same backoff gate as LoginView before credential check; blocked
+        # attempts are not counted.
         backoff = AccountLoginBackoff()
         username = submitted_username(request.data)
         retry_after = backoff.retry_after(username)
@@ -1328,7 +1339,8 @@ def _authorize_enrollment(request):
         )
         if user is None:
             backoff.record_failure(username)
-            # Uniform rejection: no signal whether username, password, or both were wrong.
+            # Uniform rejection: no signal whether username, password, or both
+            # were wrong.
             return None, Response(
                 {"error": "Invalid credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
@@ -1345,7 +1357,8 @@ def _authorize_enrollment(request):
                 status=status.HTTP_403_FORBIDDEN,
             )
         if user.is_superuser:
-            # Gate before any device row is touched: no secret or pending device for the trust anchor.
+            # Gate before any device row is touched: no secret or pending device
+            # for the trust anchor.
             return None, Response(
                 {"error": MFA_SUPERUSER_BOOTSTRAP_REFUSED},
                 status=status.HTTP_403_FORBIDDEN,
@@ -1414,7 +1427,8 @@ class MFASetupView(APIView):
     valid confirm.
     """
 
-    # Public: unconfirmed device holds no JWT; _authorize_enrollment is the credential gate.
+    # Public: unconfirmed device holds no JWT; _authorize_enrollment is the
+    # credential gate.
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
@@ -1499,7 +1513,8 @@ class MFAConfirmView(APIView):
     the secret just enrolled.
     """
 
-    # Public: a pending device cannot hold a JWT yet, so enrollment proof is the credential.
+    # Public: a pending device cannot hold a JWT yet, so enrollment proof is
+    # the credential.
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
