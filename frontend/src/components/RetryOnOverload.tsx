@@ -41,25 +41,39 @@ export default function RetryOnOverload({
     if (!waiting) return;
     const delay =
       Math.min(retryAfterMs, MAX_DELAY_MS) + Math.random() * JITTER_MS;
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const retry = () => {
+      // A navigation in flight brings its own answer; refreshing now would
+      // fetch the new query twice.
+      if (document.querySelector("[data-pending]")) {
+        timer = setTimeout(retry, delay);
+        return;
+      }
       // One transition: "retried" becomes visible with the new answer.
       startTransition(() => {
         router.refresh();
         setRetriedKey(queryKey);
       });
-    }, delay);
+    };
+    timer = setTimeout(retry, delay);
     return () => clearTimeout(timer);
   }, [waiting, queryKey, retryAfterMs, router]);
 
   // Held results belong to the previous query: dimmed, and not clickable.
   const stale = waiting && held !== null;
+  // `inert` hides its subtree from assistive technology, so the busy flag and
+  // the announcement stay outside it.
   return (
-    <div
-      inert={stale}
-      aria-busy={waiting}
-      className={stale ? "opacity-60" : undefined}
-    >
-      {waiting ? (held ?? placeholder) : children}
+    <div className="relative" aria-busy={waiting}>
+      <p
+        role="status"
+        className="absolute inset-x-0 -top-5 text-center text-sm text-ink-secondary"
+      >
+        {stale ? "Updating results…" : ""}
+      </p>
+      <div inert={stale} className={stale ? "opacity-60" : undefined}>
+        {waiting ? (held ?? placeholder) : children}
+      </div>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, Suspense, use, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import RetryOnOverload from "./RetryOnOverload";
@@ -46,7 +46,8 @@ async function answer({ key, shed, text, after = 2000 }: Answer) {
 }
 
 const pass = (ms: number) => act(async () => void vi.advanceTimersByTime(ms));
-const shown = () => container.textContent;
+const shown = () => container.firstElementChild!.lastElementChild!.textContent;
+const status = () => container.querySelector('[role="status"]')!.textContent;
 
 describe("RetryOnOverload", () => {
   it("holds the previous results, retries once after Retry-After plus jitter", async () => {
@@ -54,8 +55,11 @@ describe("RetryOnOverload", () => {
     await answer({ key: "search=rose", shed: true, text: "busy" });
     expect(shown()).toBe("oud results");
     const region = container.firstElementChild!;
-    expect(region.hasAttribute("inert")).toBe(true);
+    const results = () => region.lastElementChild!;
+    expect(results().hasAttribute("inert")).toBe(true);
     expect(region.getAttribute("aria-busy")).toBe("true");
+    expect(region.hasAttribute("inert")).toBe(false);
+    expect(status()).toBe("Updating results…");
 
     await pass(2249);
     expect(refresh).not.toHaveBeenCalled();
@@ -64,7 +68,8 @@ describe("RetryOnOverload", () => {
 
     await answer({ key: "search=rose", shed: false, text: "rose results" });
     expect(shown()).toBe("rose results");
-    expect(region.hasAttribute("inert")).toBe(false);
+    expect(results().hasAttribute("inert")).toBe(false);
+    expect(status()).toBe("");
   });
 
   it("shows the failure only when the retry is shed too, and stops there", async () => {
@@ -107,5 +112,58 @@ describe("RetryOnOverload", () => {
     await answer({ key: "search=rose", shed: true, text: "busy", after: 60_000 });
     await pass(5250);
     expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a query again after it has been answered in between", async () => {
+    await answer({ key: "search=rose", shed: true, text: "busy" });
+    await pass(2250);
+    await answer({ key: "search=rose", shed: false, text: "rose results" });
+    await answer({ key: "search=rose", shed: true, text: "busy" });
+    expect(shown()).toBe("rose results");
+    await pass(2250);
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not refresh while a navigation is in flight", async () => {
+    const marker = document.body.appendChild(document.createElement("span"));
+    marker.setAttribute("data-pending", "");
+    await answer({ key: "search=rose", shed: true, text: "busy" });
+    await pass(4500);
+    expect(refresh).not.toHaveBeenCalled();
+    marker.remove();
+    await pass(2250);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps waiting until the retried answer arrives", async () => {
+    const pending = new Promise<never>(() => {});
+    let load = () => {};
+    function Slow() {
+      use(pending);
+      return null;
+    }
+    function Page() {
+      const [loading, setLoading] = useState(false);
+      load = () => setLoading(true);
+      return (
+        <Suspense fallback="fallback">
+          <RetryOnOverload
+            queryKey="search=rose"
+            overloaded
+            retryAfterMs={2000}
+            keep={false}
+            placeholder="loading"
+          >
+            busy
+          </RetryOnOverload>
+          {loading && <Slow />}
+        </Suspense>
+      );
+    }
+    refresh.mockImplementation(() => load());
+    await act(async () => root.render(<Page />));
+    await pass(2250);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toBe("loading");
   });
 });

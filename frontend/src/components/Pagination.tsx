@@ -1,5 +1,6 @@
 import Link from "next/link";
 import LinkPending from "@/components/LinkPending";
+import PaginationNav from "@/components/PaginationNav";
 
 type Props = {
   currentPage: number;
@@ -42,10 +43,7 @@ export default function Pagination({
     currentPage < totalPages ? buildHref(currentPage + 1) : null;
 
   return (
-    <nav
-      aria-label="Pagination"
-      className="mt-14 flex items-center justify-center gap-1"
-    >
+    <PaginationNav page={currentPage}>
       {prevHref ? (
         <Link href={prevHref} rel="prev" className={pageLinkClass}>
           ← Prev
@@ -66,6 +64,7 @@ export default function Pagination({
           <span
             key={entry}
             aria-current="page"
+            tabIndex={-1}
             className="flex h-11 min-w-11 items-center justify-center bg-ink px-2 text-sm text-paper"
           >
             {entry}
@@ -88,6 +87,6 @@ export default function Pagination({
           Next →
         </span>
       )}
-    </nav>
+    </PaginationNav>
   );
 }
