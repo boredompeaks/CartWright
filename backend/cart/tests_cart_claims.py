@@ -1,11 +1,13 @@
 """Which units each order takes out of the cart, on real PostgreSQL."""
 
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth.models import Group, User
 from django.db import OperationalError, connection, transaction
 from django.test import TransactionTestCase, override_settings, tag
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart import services
@@ -19,7 +21,7 @@ from cart.tests_sale_cleanup import (
 )
 from cart.tests_write_races import _settle, _spawn, paused_at_sql
 from common.roles import ROLE_ADMIN
-from orders.models import Order
+from orders.models import Coupon, Order
 
 LOGIN_URL = "/api/v1/account/login/"
 
@@ -150,12 +152,46 @@ class CartClaimTests(CartHelpers):
         for changes in (
             {"address": "99 Other Road"},
             {"payment_method": "prepaid"},
+            {"payment_method": "cheque"},
+            {"payment_method": None},
             {"shipping_method": "nope"},
             {"coupon_code": "NOPE"},
         ):
             with self.subTest(changes=changes):
                 response = place(**changes)
                 self.assertEqual(response.status_code, 409, response.data)
+
+    def test_a_guest_cod_retry_after_removing_the_coupon_is_a_conflict(self):
+        coupon = Coupon.objects.create(
+            code="CODCUT",
+            discount_type="fixed",
+            discount_value="1.00",
+            valid_from=timezone.now() - timedelta(days=1),
+            valid_until=timezone.now() + timedelta(days=1),
+        )
+        guest, cart = self._guest(self.rose, self.a, 1)
+        Cart.objects.filter(pk=cart.pk).update(coupon=coupon)
+        body = {
+            "full_name": "Sale Buyer",
+            "phone": "9876543210",
+            "address": "12 Rose Lane",
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "pincode": "400001",
+            "guest_email": "g@example.com",
+            "payment_method": "cod",
+        }
+
+        def place():
+            return guest.post(
+                CHECKOUT_URL, body, format="json", HTTP_IDEMPOTENCY_KEY="cod-cut"
+            )
+
+        self.assertEqual(place().status_code, 201)
+        self.assertEqual(place().status_code, 200)
+        guest.delete(f"{CART_URL}coupon/")
+
+        self.assertEqual(place().status_code, 409)
 
     def test_a_job_for_a_missing_order_does_not_starve_later_jobs(self):
         SaleCleanup.objects.create(order_id=10**9)

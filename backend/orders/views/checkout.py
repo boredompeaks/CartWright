@@ -311,8 +311,8 @@ def _same_purchase(order, cart_items, coupon, payload):
 
 def _same_delivery(order, payload):
     """Does the payload agree with ``order`` on payment and delivery?"""
-    requested_method, _rejection = _requested_payment_method(payload)
-    if requested_method is not None and requested_method != order.payment_method:
+    requested_method, rejection = _requested_payment_method(payload)
+    if rejection is not None or requested_method != order.payment_method:
         # a deliberate payment-method difference is a new purchase too
         return False
     if not _same_shipping_choice(order, payload):
@@ -421,12 +421,15 @@ def _replay_placed_cod(request, user, owner, idempotency_key, cart, body):
         # As in ``_replay_by_key``: a guest key names one submission. The lines
         # have left the cart, so only what the body repeats can be compared.
         if user is None:
-            code = body.get("coupon_code") or (
-                cart is not None and _checkout_coupon_code(body, cart)
-            )
+            if cart is None:
+                code = body.get("coupon_code")
+            else:
+                code = _checkout_coupon_code(body, cart)
             used = order.coupon.code if order.coupon_id else ""
+            # No coupon named is a change only on the cart that placed the order.
+            comparable = code or (cart is not None and cart.order_id == order.pk)
             if not _same_delivery(order, body) or (
-                code and str(code).lower() != used.lower()
+                comparable and str(code or "").lower() != used.lower()
             ):
                 return Response(
                     {"error": "idempotency_key_conflict"},
