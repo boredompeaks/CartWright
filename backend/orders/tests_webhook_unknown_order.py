@@ -457,6 +457,23 @@ class RefundedWhileWaitingTests(_UnknownOrderCase):
             1,
         )
 
+    def test_a_cancelled_orders_partial_refund_is_booked_and_the_rest_held(self):
+        order, product, body = self._waiting()
+        self.assertEqual(self._cancel(order), 200)
+        self._refund_delivery(500)
+        self._bind(order)
+        self._at_gateway(refunded=500)
+
+        self._every_writer(order, product, body)
+        cache.clear()
+        heal_stranded_captures()
+
+        order.refresh_from_db()
+        self.assertEqual(
+            (order.status, order.payment_status), ("cancelled", "partially_refunded")
+        )
+        self.assertEqual(order.refundable_remaining, Decimal("1195.50"))
+
     def test_a_second_waiting_payment_is_refused_not_forgotten(self):
         order, product, _body = self._waiting()
         self.deliver(self._body(order, payment_id="pay_B"), event_id="evt_B")
