@@ -465,7 +465,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         posted = {
             int(value): request.POST.get(f"{key[: -len('-id')]}-status")
             for key, value in request.POST.items()
-            if key.startswith("form-") and key.endswith("-id") and value.isdigit()
+            if key.startswith("form-") and key.endswith("-id") and value.isdecimal()
         }
         if "delivered" not in posted.values():
             return
