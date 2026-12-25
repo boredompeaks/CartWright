@@ -1492,10 +1492,10 @@ def _admission_class_limits():
     global cap already bounds every class at grant time.
     """
     # Beside the thread outside the gate: money reserve, staff detail, and for
-    # search also the cart's slot.
+    # search also the cart's slot and a thread for a waiting cart.
     listing = max(2, GUNICORN_THREADS - 3)
     limits = {
-        "catalogue_search": max(1, GUNICORN_THREADS - 4),
+        "catalogue_search": max(1, GUNICORN_THREADS - 5),
         "catalogue_list": listing,
         "cart": max(2, GUNICORN_THREADS - 1),
         "auth": 2,

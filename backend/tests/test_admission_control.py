@@ -1684,7 +1684,7 @@ class SettingsWiringTests(SimpleTestCase):
         self.assertEqual(
             limits,
             {
-                "catalogue_search": 2,
+                "catalogue_search": 1,
                 "catalogue_list": 3,
                 "cart": 5,
                 "auth": 2,
@@ -1710,7 +1710,7 @@ class SettingsWiringTests(SimpleTestCase):
         # A JSON bool is not a budget: True must not become 1.
         self.assertEqual(parsed({"catalogue_list": True})["catalogue_list"], 3)
         # A non-integral number is not truncated into one.
-        self.assertEqual(parsed({"catalogue_search": 2.9})["catalogue_search"], 2)
+        self.assertEqual(parsed({"catalogue_search": 2.9})["catalogue_search"], 1)
         # A string number is not parsed into one.
         self.assertEqual(parsed({"cart": "3"})["cart"], 5)
         # Unknown keys never enter the controller map.
