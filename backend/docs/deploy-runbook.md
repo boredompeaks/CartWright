@@ -1201,6 +1201,22 @@ rerun-safe/idempotent if a run fails. Residual: a variant created mid-migration
 can leave a duplicate `Default` - delete the unintended `Default` afterwards
 (PROTECT: only if no stock movements or order items reference it).
 
+## Cash-on-delivery stock holds
+
+A COD order holds its units until delivery, cancellation or refusal; nothing
+cancels it automatically, so an abandoned one keeps stock unsellable. Find old
+ones, then cancel those that will never ship:
+`/admin/orders/order/?payment_method__exact=cod&payment_status__exact=cod_pending&status__in=pending,confirmed,shipped&o=1`
+
+The `expire_reservations` sweep restores holds that lapsed before this rule,
+for orders not yet delivered or cancelled.
+`COD order <id> has no stock left` at ERROR means those units were resold:
+restock or cancel that order.
+
+A parcel refused after a courier exception leaves sellable stock
+(`cod-qc:<tracking>` movement); add back what passes inspection with a stock
+adjustment.
+
 ## Rolling back a bad release (SPEC-22-02, closes R-22.23)
 
 `scripts/release.sh` deploys a commit that CI has already gated. When the

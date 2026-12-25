@@ -11,6 +11,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from orders.inventory import restore_cod_holds
 from products.models import (
     Product,
     ProductVariant,
@@ -32,8 +33,13 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         # Returns None: call_command would print a non-None handle() result
         # as output text; the stdout summary is the operator-visible count.
+        restored = restore_cod_holds()
         released = self._expire_stale(timezone.now())
         if options.get("verbosity", 1) >= 1:
+            if restored:
+                self.stdout.write(
+                    f"expire_reservations: restored {restored} COD hold(s)."
+                )
             self.stdout.write(
                 f"expire_reservations: released {released} stale reservation(s)."
             )
