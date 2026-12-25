@@ -1,6 +1,7 @@
 """Shared logic for the admin dashboard and the /health/ endpoint."""
 
 import logging
+import tempfile
 from datetime import timedelta
 from decimal import Decimal
 
@@ -25,6 +26,7 @@ from django.db.models.functions import Coalesce, Greatest, TruncDate
 from django.utils import timezone
 
 from cart.models import Cart
+from common.connection_budget import known_budget
 from common.models import (
     NotificationDrainHeartbeat,
     NotificationIntent,
@@ -187,12 +189,26 @@ def get_sales_series(days=None):
     return series
 
 
+def connection_budget_detail() -> dict | None:
+    """The connection budget, or None while it is not known yet."""
+    budget = known_budget()
+    if budget is None:
+        return None
+    return {
+        "available": budget.available,
+        "per_release": budget.per_release,
+        "connections": budget.connections,
+    }
+
+
 def _media_writable() -> bool:
     try:
         settings.MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
-        probe = settings.MEDIA_ROOT / "health_probe.txt"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        # Nameless where the filesystem allows it (O_TMPFILE): parallel probes
+        # cannot collide and a killed process leaves nothing behind.
+        with tempfile.TemporaryFile(dir=settings.MEDIA_ROOT) as probe:
+            probe.write(b"ok")
+            probe.flush()
         return True
     except Exception:
         return False

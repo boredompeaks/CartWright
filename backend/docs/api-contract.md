@@ -118,6 +118,14 @@ and refund `tax_amount` to taxed orders only. Rules and refusals: [tax.md](tax.m
 No endpoint previews tax: an API client placing a cash-on-delivery order learns
 the exclusive tax only from the order response.
 
+## Staff health detail: connection budget
+
+GET `/api/v1/admin/health/` (`reports.read`) carries `connection_budget`
+`{available, per_release, connections}`. It is `null` until the process has
+computed it, which no request waits for; `available` and `per_release` are
+`null` while the database has not answered (asked again at most every 30 s).
+`/health/` never carries it.
+
 ## Out of scope, by decision
 
 - **Django admin HTML writes.** The `/admin/...` change forms, the saved-filter

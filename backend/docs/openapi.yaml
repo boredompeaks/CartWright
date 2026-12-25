@@ -1171,6 +1171,18 @@ paths:
                   admission:
                     type: object
                     additionalProperties: true
+                  connection_budget:
+                    type: object
+                    nullable: true
+                    properties:
+                      available:
+                        type: integer
+                        nullable: true
+                      per_release:
+                        type: integer
+                        nullable: true
+                      connections:
+                        type: integer
                   pressure:
                     type: object
                     properties:
