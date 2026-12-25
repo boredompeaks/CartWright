@@ -10,8 +10,16 @@ from django.db import transaction
 from django.db.models import Count
 
 from common.admin import RoleAwareModelAdmin
+from orders.models import Order
 
-from .lifecycle import sync_order_status
+from .lifecycle import (
+    COD_DELIVERY_NOTE,
+    ORDER_DELIVERED,
+    cod_stock_warning,
+    collect_cod_for_parcel,
+    collect_cod_on_delivery,
+    sync_order_status,
+)
 from .models import (
     Shipment,
     ShipmentEvent,
@@ -131,6 +139,11 @@ class ShipmentAdmin(RoleAwareModelAdmin):
             readonly += ("order",)
         return readonly
 
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if db_field.name == "status":
+            kwargs["help_text"] = COD_DELIVERY_NOTE
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
+
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         if db_field.name == "order":
             kwargs["help_text"] = SHIPMENT_ORDER_HELP_TEXT
@@ -175,7 +188,21 @@ class ShipmentAdmin(RoleAwareModelAdmin):
                     to_status=obj.status,
                     actor=request.user,
                 )
+            delivering = old != obj.status and obj.status == Shipment.Status.DELIVERED
+            short = (
+                collect_cod_for_parcel(obj, actor=request.user) if delivering else []
+            )
             result = sync_order_status(obj, actor=request.user)
+            if delivering and result.moved_to == ORDER_DELIVERED:
+                # The last parcel of an order delivers the order itself.
+                order = Order.objects.select_for_update().get(pk=obj.order_id)
+                short += collect_cod_on_delivery(order, actor=request.user)
+            if short:
+                self.message_user(
+                    request,
+                    cod_stock_warning(obj.order_id, short),
+                    level=messages.WARNING,
+                )
             if result.refusal:
                 self.message_user(
                     request,

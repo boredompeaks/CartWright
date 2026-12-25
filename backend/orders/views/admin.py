@@ -216,6 +216,11 @@ def admin_order_fulfill(request, order_id):
             actor=request.user,
             trigger=TRIGGER_ADMIN_API_FULFIL,
         )
+        short = []
+        if target == "delivered":
+            short = shipping_lifecycle.collect_cod_on_delivery(
+                order, actor=request.user
+            )
         # Side effects ride the same atomic block, after the audit row.
         notify_transition(order, previous_status, target)
         # Privileged-action record the admin surface would have written.
@@ -239,6 +244,7 @@ def admin_order_fulfill(request, order_id):
                 "from_status": previous_status,
                 "to_status": target,
                 "trigger": TRIGGER_ADMIN_API_FULFIL,
+                **({"stock_not_taken": short} if short else {}),
             },
             source=AuditEvent.Source.API,
         )

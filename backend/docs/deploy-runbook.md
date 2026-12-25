@@ -1213,6 +1213,16 @@ for orders not yet delivered or cancelled.
 `COD order <id> has no stock left` at ERROR means those units were resold:
 restock or cancel that order.
 
+### Running COD without a courier integration
+
+Move the order to confirmed, then shipped. When the cash is in hand, mark it
+delivered (order action, order form, grid, fulfil API or the parcel's status).
+That records the cash as received, takes the units off stock and ends the hold,
+once; there is no undo, so do not mark it before the money is collected.
+A warning that stock was not taken means the count was already short: count the
+shelf and adjust stock. Orders marked delivered before this behaviour stay
+`cod_pending`, with stock untouched.
+
 A parcel refused after a courier exception leaves sellable stock
 (`cod-qc:<tracking>` movement); add back what passes inspection with a stock
 adjustment.
