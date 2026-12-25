@@ -1,4 +1,4 @@
-from django.db.models import Prefetch
+from django.db.models import Manager, Prefetch, prefetch_related_objects
 from rest_framework import serializers
 
 from common.money import is_exact_minor_units, quantize_money
@@ -123,6 +123,20 @@ class OrderItemSerializer(serializers.ModelSerializer):
         ]
 
 
+class TaxComponentSerializer(serializers.Serializer):
+    tax_kind = serializers.CharField(read_only=True)
+    rate = serializers.CharField(read_only=True)
+    amount = RowMoneyField()
+
+
+class _OrderListSerializer(serializers.ListSerializer):
+    def to_representation(self, data):
+        orders = list(data.all() if isinstance(data, Manager) else data)
+        # Only taxed orders read their snapshot, in one query for the page.
+        prefetch_related_objects([o for o in orders if o.tax_amount], "tax_lines")
+        return super().to_representation(orders)
+
+
 class OrderSerializer(serializers.ModelSerializer):
     """The order read projection: the sequential ``id`` stays the internal key
     while ``order_number`` is the customer-facing reference.
@@ -149,9 +163,12 @@ class OrderSerializer(serializers.ModelSerializer):
     total_amount = RowMoneyField()
     shipping_amount = RowMoneyField()
     tax_amount = RowMoneyField()
+    # Not ``read_only``: the schema would then list a usually absent key as required.
+    tax_components = TaxComponentSerializer(many=True, required=False)
 
     class Meta:
         model = Order
+        list_serializer_class = _OrderListSerializer
 
         fields = [
             "id",
@@ -182,6 +199,8 @@ class OrderSerializer(serializers.ModelSerializer):
             # Frozen tax snapshot copies: read-only, additive fields.
             "tax_amount",
             "tax_inclusive",
+            # Present only when the order carries tax.
+            "tax_components",
             # Frozen label: a hard-deleted ShippingMethod nulls the method but
             # this still names what the customer bought.
             "shipping_method_code",
@@ -230,6 +249,8 @@ class OrderSerializer(serializers.ModelSerializer):
     # task: T-20261120-006
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        if not instance.tax_amount:
+            data.pop("tax_components", None)
         if not self.context.get("include_guest_token"):
             data.pop("guest_token", None)
         return data
