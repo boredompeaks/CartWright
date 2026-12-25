@@ -1200,7 +1200,12 @@ order total. Turning it off again stops new COD orders only: orders already
 placed are still delivered, collected, cancelled, returned and refunded.
 
 A store that takes COD must record deliveries through its courier integration.
-Marking a COD order delivered by hand is under review.
+A store without courier tracking should leave COD off for now.
+
+## Refunds at the gateway
+
+Do not refund part of a payment in the gateway dashboard while its order is
+still unconfirmed. Wait until the order shows as confirmed, then refund.
 
 ## Variant-backfill migration (#121): pause catalogue/variant writes
 
