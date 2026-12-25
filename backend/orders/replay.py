@@ -13,7 +13,7 @@ from django.db.models import QuerySet
 from . import recorded_refunds
 from .maintenance import maintenance_active
 from .models import PaymentEvent
-from .state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_REFUND_EVENTS
+from .state import WEBHOOK_REFUND_EVENTS
 from .webhooks import replay_recorded_event
 
 logger = logging.getLogger(__name__)
@@ -21,10 +21,7 @@ logger = logging.getLogger(__name__)
 
 def recorded_capture_events() -> QuerySet[PaymentEvent]:
     """The durable queue: captures recorded but not yet applied or refused."""
-    return PaymentEvent.objects.filter(
-        event_type=WEBHOOK_EVENT_CAPTURED,
-        outcome=PaymentEvent.Outcome.RECORDED,
-    ).order_by("id")
+    return PaymentEvent.replayable_captures().order_by("id")
 
 
 def recorded_refund_events() -> QuerySet[PaymentEvent]:

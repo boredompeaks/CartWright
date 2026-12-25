@@ -14,7 +14,6 @@ from django.utils import timezone
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from orders.models import PaymentEvent
-from orders.state import WEBHOOK_EVENT_CAPTURED
 
 # Dedicated channel so deployments can route alert output independently.
 logger = logging.getLogger("ops.alerts")
@@ -333,11 +332,9 @@ def check_recorded_capture_backlog(now=None):
     now = now or timezone.now()
     cutoff = now - timedelta(seconds=settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS)
     stale = list(
-        PaymentEvent.objects.filter(
-            event_type=WEBHOOK_EVENT_CAPTURED,
-            outcome=PaymentEvent.Outcome.RECORDED,
-            created_at__lt=cutoff,
-        ).order_by("created_at", "id")
+        PaymentEvent.replayable_captures()
+        .filter(created_at__lt=cutoff)
+        .order_by("created_at", "id")
     )
     return notify_recorded_capture_backlog(stale)
 

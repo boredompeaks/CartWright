@@ -8,7 +8,8 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import Expression, F, Q, Sum
+from django.db.models import Exists, Expression, F, OuterRef, Q, Sum
+from django.db.models.fields.json import KT
 from django.utils import timezone
 
 from common.money import quantize_money
@@ -2064,6 +2065,18 @@ class PaymentEvent(models.Model):
 
     def __str__(self):
         return f"{self.event_type} {self.event_id} ({self.outcome})"
+
+    @classmethod
+    def replayable_captures(cls):
+        """Recorded captures, less those naming a gateway order nobody holds."""
+        bound = Order.objects.filter(razorpay_order_id=OuterRef("claimed_order_id"))
+        return cls.objects.annotate(
+            claimed_order_id=KT("payload__payload__payment__entity__order_id")
+        ).filter(
+            Q(order__isnull=False) | Q(claimed_order_id__isnull=True) | Exists(bound),
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=cls.Outcome.RECORDED,
+        )
 
 
 class GuestClaimCode(models.Model):

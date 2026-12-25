@@ -21,6 +21,7 @@ from common.pressure import db_connection_usage
 from orders.models import Order, PaymentEvent, Refund
 from orders.recorded_refunds import _bindable_refund, _entity, _store_money
 from orders.replay import recorded_capture_events, recorded_refund_events
+from orders.state import WEBHOOK_EVENT_CAPTURED
 from products.models import Product, ProductVariant
 
 
@@ -93,8 +94,14 @@ def collect_load():
         age = (now - owed["oldest"]).total_seconds() if owed["oldest"] else 0
         metrics.BACKLOG_DEPTH.labels(queue).set(owed["depth"])
         metrics.BACKLOG_AGE.labels(queue).set(max(age, 0))
-    # Refunds for a payment no order holds: visible, never paged or discarded.
-    recorded = recorded_refund_events().count() + recorded_capture_events().count()
+    # Money for a payment or order this store does not hold: visible, never paged.
+    recorded = (
+        recorded_refund_events().count()
+        + PaymentEvent.objects.filter(
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=PaymentEvent.Outcome.RECORDED,
+        ).count()
+    )
     metrics.BACKLOG_WAITING.labels("payment_events").set(
         max(recorded - backlogs["payment_events"].count(), 0)
     )
