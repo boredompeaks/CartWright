@@ -5,6 +5,7 @@ import time
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.db import connection, models, transaction
 from django.test import TransactionTestCase, tag
@@ -13,7 +14,12 @@ from rest_framework.test import APIClient
 
 from common.testing import ApiSettings, ApiTestCase
 from orders.models import Order
-from products.models import ProductVariant, StockMovement, StockReservation
+from products.models import (
+    Product,
+    ProductVariant,
+    StockMovement,
+    StockReservation,
+)
 from shipping.lifecycle import append_carrier_scan
 from shipping.models import Shipment
 from shipping.provider import CarrierScan
@@ -93,8 +99,9 @@ class CodHoldTests(_Shop, ApiTestCase):
         self._cod_order()
         rival = self._buyer_with_cart()
         with later():
-            sweep()
             response = self._place(rival, "prepaid", "rival@example.com")
+            sweep()
+            self.assertEqual(self._available(), 0)
         self.assertEqual(response.status_code, 409, response.data)
         self.assertEqual(Order.objects.count(), 1)
 
@@ -110,6 +117,18 @@ class CodHoldTests(_Shop, ApiTestCase):
             response = self._place(rival, "prepaid", "rival@example.com")
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(self._holds(order), [EXPIRED])
+
+    def test_the_admin_link_in_the_runbook_lists_open_cod_orders(self):
+        order = self._cod_order()
+        self.client.force_login(
+            User.objects.create_superuser("root", "root@example.com", "pw")
+        )
+        response = self.client.get(
+            "/admin/orders/order/?payment_method__exact=cod"
+            "&payment_status__exact=cod_pending"
+            "&status__in=pending,confirmed,shipped,delivered&o=1"
+        )
+        self.assertContains(response, order.order_number)
 
     def test_delivery_takes_the_stock_once_and_converts_the_hold(self):
         order = self._cod_order()
@@ -293,6 +312,20 @@ class CodHoldRaceTests(_Shop, TransactionTestCase):
         threads[0].join(timeout=30)
         self.assertEqual(errors, [])
         self.assertEqual(self._holds(order), [EXPIRED])
+
+    def test_the_restore_waits_for_a_checkout_holding_the_product(self):
+        order = self._cod_order()
+        order.stock_reservations.update(
+            status=EXPIRED, expires_at=timezone.now() - timedelta(days=2)
+        )
+        with transaction.atomic():
+            Product.objects.select_for_update(no_key=True).get(pk=self.product.pk)
+            threads, errors = self._run(sweep)
+            self._await_lock_waiter()
+            self.assertEqual(self._holds(order), [EXPIRED])
+        threads[0].join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual(self._holds(order), [HELD])
 
     def _await_lock_waiter(self):
         deadline = time.monotonic() + 10

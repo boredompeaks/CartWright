@@ -41,10 +41,10 @@ from .lifecycle import (
 from .models import Coupon, Order
 from .recorded_refunds import _reconcile_after_commit, _reconcile_recorded_refunds
 from .state import (
-    PAYMENT_METHOD_COD,
     CAPTURED_SALE_PAYMENT_STATUSES,
     COD_SETTLED_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
+    PAYMENT_METHOD_COD,
 )
 
 logger = logging.getLogger(__name__)

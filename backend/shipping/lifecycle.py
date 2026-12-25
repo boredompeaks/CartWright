@@ -569,7 +569,6 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
         return
     if carrier_status != "rto":
         return
-    was_pending = order.payment_status == "cod_pending"
     _set_cod_payment_status(order, "cod_refused")
     if order.payment_status != "cod_refused":
         return
@@ -582,7 +581,7 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
     if COD_QC_HOLD_MARKER not in note:
         _restock_cod_rto_intact(shipment, order)
         _end_cod_holds(order, StockReservation.Status.RELEASED)
-    elif was_pending:
+    else:
         # Goods awaiting inspection leave sellable stock; staff add back what
         # passes with a stock adjustment.
         _decrement_cod_sale_stock(
