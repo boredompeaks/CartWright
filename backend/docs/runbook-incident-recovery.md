@@ -142,8 +142,9 @@ over the web workers for the last 60 s. A state rises at once and falls after
 Raw values are on the unpublished listener, from inside the container:
 `docker compose exec backend python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9808').read().decode())"`.
 `cartwright_backlog_waiting` counts recorded refunds that no drain can book yet
-(unknown payment or unusable reference). They never page; look them up in the
-payment events admin.
+(unknown payment or unusable reference) and recorded captures whose gateway order
+no order holds. They never page; look them up in the payment events admin (event
+type tells them apart).
 
 ## 2. Triage (first 15 minutes, no writes)
 

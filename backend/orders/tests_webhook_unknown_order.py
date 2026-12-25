@@ -180,6 +180,19 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
         call_command("purge_payment_events", days=30, stdout=StringIO())
         self.assertEqual(PaymentEvent.objects.count(), 1)
 
+    def test_a_late_bound_capture_blocks_cancelling_its_order(self):
+        order, _product = self._unbound()
+        self.deliver(self._body(order))
+        self.assertFalse(order.has_queued_capture())
+        PaymentEvent.objects.create(
+            event_id="evt_NO_CLAIM", event_type="payment.captured", payload={}
+        )
+        self.assertFalse(order.has_queued_capture())
+
+        self._bind(order)
+
+        self.assertTrue(order.has_queued_capture())
+
     def test_window_edges_allow_for_clock_skew(self):
         order, _product = self._unbound()
         start = timezone.now().replace(microsecond=0)

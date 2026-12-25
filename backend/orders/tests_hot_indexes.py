@@ -17,7 +17,7 @@ from django.test import SimpleTestCase, tag
 from common.testing import ApiTestCase
 from orders.models import Order, PaymentEvent
 from orders.replay import recorded_capture_events, recorded_refund_events
-from orders.state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_REFUND_EVENTS
+from orders.state import WEBHOOK_REFUND_EVENTS
 
 PG_ONLY = unittest.skipUnless(
     connection.vendor == "postgresql", "EXPLAIN index proof (PostgreSQL only)"
@@ -161,11 +161,8 @@ class HotPathIndexPlanTests(ApiTestCase):
 
         self._seed_payment_events()
         plan = (
-            PaymentEvent.objects.filter(
-                event_type=WEBHOOK_EVENT_CAPTURED,
-                outcome=PaymentEvent.Outcome.RECORDED,
-                created_at__lt=timezone.now() - timedelta(hours=1),
-            )
+            PaymentEvent.replayable_captures()
+            .filter(created_at__lt=timezone.now() - timedelta(hours=1))
             .order_by("created_at", "id")
             .explain()
         )
