@@ -57,7 +57,7 @@ def _recipients():
     return seen
 
 
-def _in_cooldown(alert_key, timeout=None):
+def _in_cooldown(alert_key):
     """True when an alert of this type was sent within the cooldown window.
 
     The get-then-set is deliberately not atomic (a race costs one duplicate
@@ -77,7 +77,7 @@ def _in_cooldown(alert_key, timeout=None):
         caches["alerts"].set(
             cooldown_key,
             True,
-            timeout=timeout or settings.ALERT_COOLDOWN_SECONDS,
+            timeout=settings.ALERT_COOLDOWN_SECONDS,
         )
     except Exception:
         logger.exception(
@@ -105,7 +105,7 @@ def _send(alert_key, context, subject, cooldown_key=None, cooldown_seconds=None)
         # attempted (worst case un-deduped) mail, never a 500 in the
         # dashboard/health flow that tripped the alert.
         effective_key = cooldown_key or alert_key
-        if _in_cooldown(effective_key, cooldown_seconds):
+        if _in_cooldown(effective_key):
             logger.info("alert %s suppressed (cooldown)", effective_key)
             return False
         for recipient in _recipients():
@@ -118,6 +118,11 @@ def _send(alert_key, context, subject, cooldown_key=None, cooldown_seconds=None)
                 sent = True
             except Exception:
                 logger.exception("alert %s send to %s failed", alert_key, recipient)
+        # Only a delivered mail earns the longer window; a failed send retries.
+        if sent and cooldown_seconds:
+            caches["alerts"].set(
+                f"alerts:cooldown:{effective_key}", True, timeout=cooldown_seconds
+            )
     except Exception:
         # Log-only: the alert must never break the flow that detected the problem.
         logger.exception("alert %s dispatch failed", alert_key)

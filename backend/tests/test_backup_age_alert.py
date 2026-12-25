@@ -14,6 +14,7 @@ from django.core.management import CommandError, call_command
 from django.test import override_settings, tag
 from django.utils import timezone
 
+from common import notifications
 from common.models import AuditEvent
 from common.roles import ROLE_FINANCE
 from common.testing import ApiTestCase
@@ -132,13 +133,28 @@ class BackupAgeAlertTests(AlertCase):
         self.assertFalse(alerts.check_backup_age())
         self.assertEqual(len(mail.outbox), 1)
 
-    def test_the_cooldown_lasts_hours_not_the_default_minutes(self):
+    def test_a_delivered_mail_is_not_repeated_for_hours(self):
         record_success(hours_ago=100)
         cache = caches["alerts"]
         with mock.patch.object(cache, "set", wraps=cache.set) as marked:
             alerts.check_backup_age()
 
         self.assertEqual(marked.call_args.kwargs["timeout"], 6 * 3600)
+
+    def test_a_failed_send_keeps_only_the_default_cooldown(self):
+        record_success(hours_ago=100)
+        cache = caches["alerts"]
+        with (
+            mock.patch.object(cache, "set", wraps=cache.set) as marked,
+            mock.patch.object(
+                notifications, "send_email", side_effect=OSError("smtp down")
+            ),
+        ):
+            self.assertFalse(alerts.check_backup_age())
+
+        self.assertEqual(
+            marked.call_args.kwargs["timeout"], settings.ALERT_COOLDOWN_SECONDS
+        )
 
     def test_the_drain_tick_runs_the_check(self):
         record_success(hours_ago=100)
@@ -206,6 +222,18 @@ class BackupRecordingTests(ApiTestCase):
         self.backup(dry_run=True)
         self.backup(prune_only=True)
         self.backup(database="replica")
+
+        self.assertFalse(self.recorded().exists())
+
+    def test_a_dump_that_retention_removed_is_not_recorded(self):
+        out = self.directory / "out"
+        out.mkdir()
+        # A later-named dump (clock set back) makes keep=1 prune the new one.
+        (out / "cartwright-29990101T000000Z.sqlite3").write_bytes(
+            backup_db.SIGNATURES[backup_db.SQLITE_SUFFIX]
+        )
+
+        self.backup(keep=1)
 
         self.assertFalse(self.recorded().exists())
 

@@ -1137,16 +1137,18 @@ a backup succeeds. Staff see `backup_age_hours` on `/api/v1/admin/health/`;
 
 ### Copy to another server
 
-The product does not do this. Schedule it yourself after `backup.sh`, for
-example with [rclone](https://rclone.org/) and a remote of your own:
+The product does not do this. Schedule it yourself after `backup.sh`. Dumps
+hold customer data, so copy only to an encrypted destination: for example, with
+[rclone](https://rclone.org/), first create a `crypt` remote (`rclone config`,
+here `offsite-crypt`) over your storage, and keep its password off this host
+too, or a lost host takes the key with it.
 
 ```cron
 # 03:30 daily, after the 02:30 backup.
-30 3 * * * rclone copy /srv/cartwright-store/backups offsite:cartwright-backups >> /var/log/cartwright-store-backup.log 2>&1
+30 3 * * * rclone copy /srv/cartwright-store/backups offsite-crypt: >> /var/log/cartwright-store-backup.log 2>&1
 ```
 
-Dumps hold customer data: encrypt them (an rclone `crypt` remote, or `gpg`
-before upload) and keep the key off this host. `rclone copy` does not delete,
+`rclone copy` does not delete,
 so set retention on the far side. Regularly fetch a copy back and run
 `restore_drill --from-backup` on it.
 

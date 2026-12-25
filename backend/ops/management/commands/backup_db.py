@@ -310,7 +310,7 @@ class Command(BaseCommand):
                 f"{keep}: {', '.join(removed)}"
             )
         # The age alert watches the store's own database, not other aliases.
-        if alias == "default":
+        if alias == "default" and destination.exists():
             self._record_success(destination.name)
         self.stdout.write(
             self.style.SUCCESS(
