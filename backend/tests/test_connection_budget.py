@@ -110,8 +110,8 @@ class PlanTests(SimpleTestCase):
         conf = SimpleNamespace(worker_concurrency=None)
         with patch.object(budget_module, "compute_budget") as compute:
             compute.return_value = budget_module.Budget(1, 4, 3)
-            budget_module.current_budget.cache_clear()
-            self.addCleanup(budget_module.current_budget.cache_clear)
+            budget_module.reset_budget()
+            self.addCleanup(budget_module.reset_budget)
             size_worker_pool(conf=conf)
         self.assertEqual(conf.worker_concurrency, 3)
 

@@ -93,6 +93,12 @@ DB_CONNECTIONS = Gauge(
     ["state"],
     multiprocess_mode="mostrecent",
 )
+DB_CONNECTION_BUDGET = Gauge(
+    "cartwright_db_connection_budget",
+    "Free slots, share per release and connections planned; unknown ones are absent",
+    ["state"],
+    multiprocess_mode="mostrecent",
+)
 BACKLOG_DEPTH = Gauge(
     "cartwright_backlog_depth",
     "Rows still owed",

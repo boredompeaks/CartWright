@@ -1,0 +1,226 @@
+# promtool test rules alerts_test.yml
+rule_files:
+  - alerts.yml
+evaluation_interval: 30s
+
+tests:
+  - name: one isolated money shed on an existing series stays silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '4x20 5x40'
+    alert_rule_test:
+      - { eval_time: 11m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 14m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: the first ever money shed stays silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '_x20 1x40'
+    alert_rule_test:
+      - { eval_time: 11m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 14m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: checkout failing once a minute pages within five minutes
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '4x20 5 5 6 6 7 7 8 8 9 9 10 10'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a burst that creates the series pages at once
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="evicted"}'
+        values: '_x20 6x10'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: two sheds on a new series stay silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '_x20 1 1 2x20'
+    alert_rule_test:
+      - { eval_time: 12m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 14m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: old sheds that return after a scrape gap stay silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '9x10 _x20 9x20'
+    alert_rule_test:
+      - { eval_time: 17m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: a quiet shop shedding every attempt, one per 90s, pages
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x2 2x2 3x2 4x2 5x2 6x2 7x2 8x2 9x2 10x2 11x2 12x2 13x2 14x2 15x2 16x2 17x2 18x2 19x2 20x2 21x2 22x2 23x2 24x2 25x2 26x2 27x2 28x2 29x2 30x2 31x2 32x2 33x2 34x2 35x2 36x2 37x2 38x2 39x2 40x2 41x2 42x2 43x2 44x2 45x2 46x2 47x2 48x2 49x2 50x2 51x0'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a quiet shop shedding every attempt, one per 120s, pages
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x3 2x3 3x3 4x3 5x3 6x3 7x3 8x3 9x3 10x3 11x3 12x3 13x3 14x3 15x3 16x3 17x3 18x3 19x3 20x3 21x3 22x3 23x3 24x3 25x3 26x3 27x3 28x3 29x3 30x3 31x3 32x3 33x3 34x3 35x3 36x3 37x3 38x2'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a quiet shop shedding every attempt, one per 150s, pages
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x4 2x4 3x4 4x4 5x4 6x4 7x4 8x4 9x4 10x4 11x4 12x4 13x4 14x4 15x4 16x4 17x4 18x4 19x4 20x4 21x4 22x4 23x4 24x4 25x4 26x4 27x4 28x4 29x4 30x4 31x0'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a quiet shop shedding every attempt, one per 180s, pages
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x0'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a quiet shop shedding every attempt, one per 300s, pages
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x9 2x9 3x9 4x9 5x9 6x9 7x9 8x9 9x9 10x9 11x9 12x9 13x9 14x9 15x9 16x0'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a quiet shop shedding every attempt, one per 600s, pages
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x19 2x19 3x19 4x19 5x19 6x19 7x19 8x10'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: one isolated shed in a quiet hour stays silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '0x20 1x130'
+    alert_rule_test:
+      - { eval_time: 15m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 40m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 65m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: two isolated sheds in a quiet hour stay silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '0x20 1x40 2x90'
+    alert_rule_test:
+      - { eval_time: 35m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 50m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 65m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: half of a quiet shop's money attempts shed pages
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x19 2x19 3x19 4x19 5x19 6x19 7x19 8x10'
+      - series: 'cartwright_admission_admitted_total{class="money"}'
+        values: '1x19 2x19 3x19 4x19 5x19 6x19 7x19 8x10'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: MoneyRequestsShed
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Checkout, payment or webhook requests are being shed repeatedly"
+              action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+  - name: a few sheds among many admitted money requests stay silent
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="money",reason="timeout"}'
+        values: '1x29 2x29 3x29 4x29 5x29 6x0'
+      - series: 'cartwright_admission_admitted_total{class="money"}'
+        values: '0+1x150'
+    alert_rule_test:
+      - { eval_time: 50m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 62m, alertname: MoneyRequestsShed, exp_alerts: [] }
+      - { eval_time: 70m, alertname: MoneyRequestsShed, exp_alerts: [] }
+
+  - name: two sheds in twenty requests do not warn
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="cart",reason="timeout"}'
+        values: '0+0.2x60'
+      - series: 'cartwright_admission_admitted_total{class="cart"}'
+        values: '0+1.8x60'
+    alert_rule_test:
+      - { eval_time: 20m, alertname: RequestShedRate, exp_alerts: [] }
+
+  - name: ten percent shed at volume warns
+    interval: 30s
+    input_series:
+      - series: 'cartwright_admission_shed_total{class="cart",reason="timeout"}'
+        values: '0+2x60'
+      - series: 'cartwright_admission_admitted_total{class="cart"}'
+        values: '0+18x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RequestShedRate
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "More than 5% of requests are being shed (at least 100 requests in 5 minutes)"
+              action: "See which class in the shed panel; correlate with latency and database timeouts before raising limits."

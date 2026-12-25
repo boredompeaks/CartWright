@@ -15,6 +15,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from common import metrics
+from common.connection_budget import current_budget
 from common.models import NotificationOutbox
 from common.pressure import db_connection_usage
 from orders.models import Order, PaymentEvent, Refund
@@ -81,6 +82,11 @@ def collect_load():
     if usage is not None:
         metrics.DB_CONNECTIONS.labels("in_use").set(usage[0])
         metrics.DB_CONNECTIONS.labels("limit").set(usage[1])
+    budget = current_budget()
+    for state in ("available", "per_release", "connections"):
+        value = getattr(budget, state)
+        if value is not None:
+            metrics.DB_CONNECTION_BUDGET.labels(state).set(value)
     backlogs = _backlogs(now)
     for queue, rows in backlogs.items():
         owed = rows.aggregate(depth=Count("pk"), oldest=Min("created_at"))
