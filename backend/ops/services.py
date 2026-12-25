@@ -2,11 +2,8 @@
 
 import logging
 import tempfile
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
-from functools import lru_cache
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -29,7 +26,7 @@ from django.db.models.functions import Coalesce, Greatest, TruncDate
 from django.utils import timezone
 
 from cart.models import Cart
-from common.connection_budget import current_budget
+from common.connection_budget import known_budget
 from common.models import (
     NotificationDrainHeartbeat,
     NotificationIntent,
@@ -192,30 +189,11 @@ def get_sales_series(days=None):
     return series
 
 
-_budget_lock = threading.Lock()
-
-
-@lru_cache(maxsize=1)
-def start_budget_lookup():
-    """``current_budget()`` on a thread: its first call can wait seconds on the database."""
-    pool = ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(current_budget)
-    pool.shutdown(wait=False)
-    return future
-
-
-def budget_future():
-    """The one lookup: the cache alone lets simultaneous first calls start several."""
-    with _budget_lock:
-        return start_budget_lookup()
-
-
 def connection_budget_detail() -> dict | None:
     """The connection budget, or None while it is not known yet."""
-    future = budget_future()
-    if not future.done() or future.exception() is not None:
+    budget = known_budget()
+    if budget is None:
         return None
-    budget = future.result()
     return {
         "available": budget.available,
         "per_release": budget.per_release,

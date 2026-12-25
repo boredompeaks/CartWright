@@ -123,7 +123,8 @@ the exclusive tax only from the order response.
 GET `/api/v1/admin/health/` (`reports.read`) carries `connection_budget`
 `{available, per_release, connections}`. It is `null` until the process has
 computed it, which no request waits for; `available` and `per_release` are
-`null` when the database could not be asked. `/health/` never carries it.
+`null` while the database has not answered (asked again at most every 30 s).
+`/health/` never carries it.
 
 ## Out of scope, by decision
 

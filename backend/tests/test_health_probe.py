@@ -8,12 +8,14 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from django.contrib.auth.models import Group, User
 from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APITestCase
 
+from common import connection_budget as budget_module
 from common.connection_budget import Budget
 from common.roles import ROLE_FINANCE
 from ops import services
@@ -112,8 +114,8 @@ class MediaProbeTests(SimpleTestCase):
 
 class ConnectionBudgetHealthTests(APITestCase):
     def setUp(self):
-        services.start_budget_lookup.cache_clear()
-        self.addCleanup(services.start_budget_lookup.cache_clear)
+        budget_module.reset_budget()
+        self.addCleanup(budget_module.reset_budget)
         self.release = threading.Event()
         self.addCleanup(self.release.set)
         reader = User.objects.create_user("reader", is_staff=True)
@@ -130,11 +132,11 @@ class ConnectionBudgetHealthTests(APITestCase):
         return response.json()["connection_budget"]
 
     def test_the_detail_never_waits_for_the_budget(self):
-        with mock.patch.object(services, "current_budget", self.slow_budget):
+        with mock.patch.object(budget_module, "compute_budget", self.slow_budget):
             self.assertIsNone(self.detail())
-            self.assertFalse(services.budget_future().done())
+            self.assertFalse(budget_module.budget_future().done())
             self.release.set()
-            services.budget_future().result(10)
+            budget_module.budget_future().result(10)
             self.assertEqual(
                 self.detail(),
                 {"available": 90, "per_release": 40, "connections": 11},
@@ -149,14 +151,14 @@ class ConnectionBudgetHealthTests(APITestCase):
 
         def ask(_):
             start.wait(10)
-            return services.budget_future()
+            return budget_module.budget_future()
 
         switching = sys.getswitchinterval()
         self.addCleanup(sys.setswitchinterval, switching)
         sys.setswitchinterval(1e-6)
-        with mock.patch.object(services, "current_budget", lookup):
+        with mock.patch.object(budget_module, "compute_budget", lookup):
             for _ in range(50):
-                services.start_budget_lookup.cache_clear()
+                budget_module.reset_budget()
                 calls.clear()
                 with ThreadPoolExecutor(8) as pool:
                     for future in set(pool.map(ask, range(8))):
@@ -165,12 +167,53 @@ class ConnectionBudgetHealthTests(APITestCase):
 
     def test_an_unknown_budget_is_reported_as_unknown(self):
         unknown = Budget(2, 4, 2)
-        with mock.patch.object(services, "current_budget", return_value=unknown):
-            services.budget_future().result(10)
+        with mock.patch.object(budget_module, "compute_budget", return_value=unknown):
+            budget_module.budget_future().result(10)
             self.assertEqual(
                 self.detail(),
                 {"available": None, "per_release": None, "connections": 10},
             )
+
+    def test_a_database_that_comes_back_is_seen_after_the_retry_wait(self):
+        clock, asked = [1000.0], []
+        answers = iter([None, 90])
+
+        def read(url):
+            asked.append(url)
+            return next(answers)
+
+        fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+        with (
+            mock.patch.object(budget_module, "read_available", read),
+            mock.patch.object(budget_module, "time", fake_time),
+        ):
+            self.assertIsNone(budget_module.current_budget().available)
+            clock[0] += 29
+            self.assertIsNone(budget_module.current_budget().available)
+            self.assertIsNone(self.detail()["available"])
+            self.assertEqual(len(asked), 1)
+            clock[0] += 1
+            self.assertEqual(budget_module.current_budget().available, 90)
+            self.assertEqual(self.detail()["available"], 90)
+            # A known value is never looked up again.
+            clock[0] += 3600
+            self.assertEqual(budget_module.current_budget().available, 90)
+            self.assertEqual(len(asked), 2)
+
+    def test_the_detail_keeps_answering_while_a_retry_is_stalled(self):
+        unknown = Budget(2, 4, 2)
+        answers = iter([lambda: unknown, self.slow_budget])
+        with (
+            mock.patch.object(budget_module, "compute_budget", lambda: next(answers)()),
+            mock.patch.object(budget_module, "RETRY_SECONDS", 0),
+        ):
+            budget_module.current_budget()
+            for _ in range(2):
+                self.assertIsNone(self.detail()["available"])
+            self.assertFalse(budget_module.budget_future().done())
+            self.release.set()
+            budget_module.budget_future().result(10)
+            self.assertEqual(self.detail()["available"], 90)
 
     def test_the_public_body_does_not_carry_it(self):
         response = self.client.get("/health/")
