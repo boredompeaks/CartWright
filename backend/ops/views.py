@@ -22,6 +22,7 @@ from .alerts import check_payment_failure_spike
 from .models import SiteSettings
 from .services import (
     check_stock_alerts,
+    connection_budget_detail,
     get_health,
     get_sales_series,
     get_stats,
@@ -108,6 +109,15 @@ _HEALTH_DETAIL_SCHEMA = {
         "low_stock_threshold": {"type": "integer"},
         "stock_alert_checked": {"type": "boolean"},
         "admission": {"type": "object", "additionalProperties": True},
+        "connection_budget": {
+            "type": "object",
+            "nullable": True,
+            "properties": {
+                "available": {"type": "integer", "nullable": True},
+                "per_release": {"type": "integer", "nullable": True},
+                "connections": {"type": "integer"},
+            },
+        },
         "pressure": {
             "type": "object",
             "properties": {
@@ -149,6 +159,7 @@ def health_detail(request):
             **get_health(),
             "admission": admission_snapshot(),
             "pressure": pressure.current(),
+            "connection_budget": connection_budget_detail(),
         }
     )
 

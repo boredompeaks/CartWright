@@ -236,11 +236,14 @@ groups:
   # pages; a missing metrics target pages through TargetDown above.
   - name: cartwright-load
     rules:
+      # Three in 5 minutes, or for a quiet shop three in an hour that are at least
+      # half of all money attempts. The second term counts a series' first
+      # sheds, which increase() cannot see.
       - alert: MoneyRequestsShed
-        expr: sum(increase(cartwright_admission_shed_total{class="money"}[5m])) > 0
+        expr: sum(increase(cartwright_admission_shed_total{class="money"}[5m])) + (sum(min_over_time(cartwright_admission_shed_total{class="money"}[5m]) unless last_over_time(cartwright_admission_shed_total{class="money"}[1h] offset 5m)) or vector(0)) > 2.5 or (sum(increase(cartwright_admission_shed_total{class="money"}[1h])) > 2.5 and sum(increase(cartwright_admission_shed_total{class="money"}[1h])) >= (sum(increase(cartwright_admission_admitted_total{class="money"}[1h])) or vector(0)))
         labels: { severity: critical }
         annotations:
-          summary: "Checkout, payment or webhook requests are being shed"
+          summary: "Checkout, payment or webhook requests are being shed repeatedly"
           action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
 
       - alert: DbConnectionsNearLimit
@@ -275,11 +278,11 @@ groups:
           action: "The dependency behind it is failing: check database timeouts and slow queries."
 
       - alert: RequestShedRate
-        expr: sum(rate(cartwright_admission_shed_total[5m])) / clamp_min(sum(rate(cartwright_admission_shed_total[5m])) + sum(rate(cartwright_admission_admitted_total[5m])), 0.001) > 0.05
+        expr: sum(rate(cartwright_admission_shed_total[5m])) / clamp_min(sum(rate(cartwright_admission_shed_total[5m])) + sum(rate(cartwright_admission_admitted_total[5m])), 0.001) > 0.05 and sum(increase(cartwright_admission_shed_total[5m])) + sum(increase(cartwright_admission_admitted_total[5m])) >= 100
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: "More than 5% of requests are being shed"
+          summary: "More than 5% of requests are being shed (at least 100 requests in 5 minutes)"
           action: "See which class in the shed panel; correlate with latency and database timeouts before raising limits."
 
       - alert: DbTimeoutRate

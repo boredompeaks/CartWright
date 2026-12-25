@@ -13,6 +13,8 @@ class MetricsMiddleware:
         # A paged series must exist at 0, or increase() misses its first event.
         for reason in ("no_thread", "queue_full", "wait_timeout"):
             metrics.SHED.labels("money", reason)
+        # The other half of the shed share in MoneyRequestsShed.
+        metrics.ADMITTED.labels("money")
 
     def __call__(self, request):
         cls = classify_request(

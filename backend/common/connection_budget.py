@@ -10,8 +10,9 @@ import os
 import socket
 import sys
 import threading
+import time
+from concurrent.futures import Future
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 from common.capacity import detect_cpu_cores, detect_memory_mb
@@ -29,6 +30,8 @@ DEFAULT_CELERY = 2
 CONNECT_TIMEOUT_SECONDS = 3
 # Connect and queries together.
 LOOKUP_TIMEOUT_SECONDS = 5
+# Between lookups while the database has not answered.
+RETRY_SECONDS = 30
 
 # Free slots are the tightest of the server, role and database limits, each less
 # the sessions that are not ours. Ours is this role on this database: web, Celery,
@@ -204,12 +207,59 @@ def compute_budget(env=None):
     return budget
 
 
-@lru_cache(maxsize=1)
+_lookup_lock = threading.Lock()  # never held while a lookup runs
+_lookup: Future | None = None
+_newest: Budget | None = None
+_retry_at = 0.0
+
+
+def _look(future):
+    global _newest, _retry_at
+    try:
+        budget = compute_budget()
+        logger.info(budget.describe())
+    except Exception as exc:  # re-raised to whoever waits
+        _retry_at = time.monotonic() + RETRY_SECONDS
+        future.set_exception(exc)
+    else:
+        _newest = budget
+        _retry_at = time.monotonic() + RETRY_SECONDS
+        future.set_result(budget)
+
+
+def _due(lookup):
+    """Whether a finished lookup failed long enough ago to be redone."""
+    if not lookup.done() or time.monotonic() < _retry_at:
+        return False
+    return lookup.exception() is not None or lookup.result().available is None
+
+
+def budget_future():
+    """This process's one lookup, on a thread. An answer is kept for good."""
+    global _lookup
+    with _lookup_lock:
+        if _lookup is None or _due(_lookup):
+            _lookup = Future()
+            threading.Thread(target=_look, args=(_lookup,), daemon=True).start()
+        return _lookup
+
+
 def current_budget():
-    """This process's budget, computed once and logged."""
-    budget = compute_budget()
-    logger.info(budget.describe())
-    return budget
+    """The budget, waiting for a lookup if one is running."""
+    return budget_future().result()
+
+
+def known_budget():
+    """The last finished budget without waiting, or None before the first."""
+    budget_future()
+    return _newest
+
+
+def reset_budget():
+    """Forget the lookup, for tests."""
+    global _lookup, _newest
+    with _lookup_lock:
+        _lookup = _newest = None
 
 
 def main():

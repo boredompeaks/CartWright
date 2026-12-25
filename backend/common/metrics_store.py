@@ -5,13 +5,18 @@ metrics, never the server. Imports no project module, because the gunicorn
 master loads it without the app.
 """
 
+import contextlib
 import glob
 import json
 import logging
 import os
+import socket
+import threading
 import time
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from prometheus_client import multiprocess, start_http_server, values
+from prometheus_client import make_wsgi_app, multiprocess, values
 from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.mmap_dict import MmapedDict
 
@@ -19,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 # Container-internal: no compose file publishes it and no proxy forwards to it.
 PORT = 9808
+# The listener shares the gunicorn master's descriptors, so peers are bounded in
+# number and in total time, not only in idle time.
+MAX_CONNECTIONS = 8
+CONNECTION_SECONDS = 5
 
 
 def prepare(directory):
@@ -126,10 +135,54 @@ class Exposition:
                 yield is_open
 
 
+def _hang_up(request):
+    with contextlib.suppress(OSError):
+        request.shutdown(socket.SHUT_RDWR)
+
+
+class _Handler(WSGIRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+class _Server(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        deadline = threading.Timer(CONNECTION_SECONDS, _hang_up, [request])
+        deadline.daemon = True
+        try:
+            deadline.start()
+            super().process_request_thread(request, client_address)
+        finally:
+            deadline.cancel()
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        logger.debug("metrics_peer_failed", exc_info=True)
+
+
 def serve(directory, port=PORT):
     """Serve ``directory`` from a daemon thread; None when that is impossible."""
     try:
-        server, _ = start_http_server(port, registry=Exposition(MergedFiles(directory)))
+        app = make_wsgi_app(Exposition(MergedFiles(directory)))
+        server = make_server("0.0.0.0", port, app, _Server, _Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     except Exception:
         logger.warning("metrics_listener_disabled port=%s", port, exc_info=True)
         return None
