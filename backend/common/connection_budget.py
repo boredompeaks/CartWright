@@ -205,8 +205,9 @@ def compute_budget(env=None):
     ):
         logger.warning(
             "connection budget: only %s web threads because too few database "
-            "connections are free (%s); search and cart share one slot. Raise "
-            "max_connections or the role/database limit.",
+            "connections are free (%s); there is one general slot, and higher "
+            "classes run beside a search. Raise max_connections or the "
+            "role/database limit.",
             budget.web_threads,
             budget.available,
         )

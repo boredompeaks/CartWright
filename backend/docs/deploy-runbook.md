@@ -95,7 +95,8 @@ that needs a thread takes it from the lowest-ranked waiter. No waiting request
 holds the last free thread, a cart included: a cart that cannot run and cannot
 wait is shed. With three threads or fewer there is one general slot: an idle
 worker serves one search in it, and requests ranked above search run beside
-that search on a spare thread. Such a worker logs a warning at boot, because
+that search on a spare thread, so `/health/` can wait until one of them ends.
+Such a worker logs a warning at boot, because
 too few database connections are free.
 
 ### Connection budget (`common/connection_budget.py`)
