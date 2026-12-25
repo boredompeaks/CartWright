@@ -4,7 +4,7 @@
 # task: PR285-devin - 0 workers binds without ever serving and 0 threads
 # fail worker boot, so non-positive GUNICORN_WORKERS/GUNICORN_THREADS are
 # refused here. Unset or empty sizes from the connection budget
-# (common/connection_budget.py), 2 x 4 if that cannot run.
+# (common/connection_budget.py), 2 x 6 if that cannot run.
 # PR285-devin-delta1: parse with Python int() semantics (the parser
 # gunicorn itself uses) so previously accepted forms - surrounding
 # whitespace, an optional sign, underscores between digits - keep working
@@ -17,7 +17,7 @@ command -v python3 >/dev/null 2>&1 || {
     exit 1
 }
 
-auto=$(python3 -m common.connection_budget) || auto="2 4"
+auto=$(python3 -m common.connection_budget) || auto="2 6"
 workers=${GUNICORN_WORKERS:-${auto% *}}
 threads=${GUNICORN_THREADS:-${auto#* }}
 

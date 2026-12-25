@@ -165,6 +165,18 @@ describe("apiFetch silent refresh", () => {
     expect(tokens.hasSessionHint()).toBe(true);
   });
 
+  it("carries the server's Retry-After on the error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response("{}", { status: 503, headers: { "Retry-After": "2" } }),
+      ),
+    );
+    const { apiFetch } = await import("./api");
+    await expect(apiFetch("/x/")).rejects.toMatchObject({ retryAfterMs: 2000 });
+  });
+
   it("isOverload flags only the 503 overloaded envelope", async () => {
     const { ApiError, isOverload } = await import("./api");
 
