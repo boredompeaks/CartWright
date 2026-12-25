@@ -14,7 +14,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.auth.models import Group, User
 from django.db import connection
-from django.test import TransactionTestCase, tag
+from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -41,6 +41,7 @@ def _age_past_ttl(order):
     )
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class CodCouponDurableHoldTests(ApiTestCase):
     def setUp(self):
@@ -323,6 +324,7 @@ class CodCouponHoldRankingTests(ApiTestCase):
         self.assertFalse(coupon_capture_available(coupon, prepaid))
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class CodCouponCollectionCapTests(ApiTestCase):
     def setUp(self):
@@ -499,6 +501,7 @@ class CodCouponCollectionCapTests(ApiTestCase):
         self.assertEqual(coupon.used_count, 2)
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class CodCouponRaceTests(TransactionTestCase):
     """PG pin: two concurrent COD checkouts race for the last slot; the

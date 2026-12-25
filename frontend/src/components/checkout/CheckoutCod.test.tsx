@@ -157,6 +157,8 @@ describe("choosing how to pay", () => {
     mocks.checkout.mockResolvedValue(placed({ payment_method: "prepaid" }));
     await toReview();
     expect(find("payment-method-cod")).toBeNull();
+    expect(container.querySelector("fieldset")).toBeNull();
+    expect(container.textContent).not.toMatch(/cash on delivery/i);
     await click("create-order");
     expect(payload(0)).not.toHaveProperty("payment_method");
     expect(find("payment-launcher")).not.toBeNull();

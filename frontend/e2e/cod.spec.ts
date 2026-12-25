@@ -6,7 +6,8 @@ import {
   formatINR,
 } from "./helpers";
 
-/** Cash on delivery against the real backend: no gateway, so never gated. */
+/** Cash on delivery against the real backend: no gateway, so never gated.
+ * The backend under test must run with COD_ENABLED=true (off by default). */
 
 const ADDRESS = {
   full_name: "E2E Tester",

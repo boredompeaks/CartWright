@@ -149,6 +149,10 @@ class _CouponUsageUnavailable(Exception):
         super().__init__("This coupon has reached its usage limit")
 
 
+class _CodDisabled(Exception):
+    """A new COD order while the store has COD switched off."""
+
+
 class _CodTotalOverCap(Exception):
     """A COD checkout priced above the store's COD cap (settings)."""
 
@@ -1640,8 +1644,12 @@ def _price_order(
     """``(delivery, tax_quote)``, the one place an order total is computed.
 
     ``delivery`` is ``_price_delivery``'s tuple with tax in the total. Raises
-    every pricing refusal, the COD cap included.
+    every pricing refusal, the COD switch and cap included.
     """
+    # Replays answer before pricing, so placed COD orders are still returned.
+    if payment_method == PAYMENT_METHOD_COD and not settings.COD_ENABLED:
+        raise _CodDisabled
+
     shipping = _price_delivery(
         user,
         body,
@@ -1723,6 +1731,7 @@ def quote_cod_total(request, body):
             lock=False,
         )
     except (
+        _CodDisabled,
         _CodTotalOverCap,
         ShippingUnavailable,
         UnknownRegion,
@@ -2455,6 +2464,15 @@ def _create_order_atomically(
         return Response(
             {"error": "idempotency_key_conflict"},
             status=status.HTTP_409_CONFLICT,
+        )
+    except _CodDisabled:
+        return Response(
+            {
+                "error": "Cash on delivery is not available",
+                "code": "cod_unavailable",
+                "details": {},
+            },
+            status=status.HTTP_400_BAD_REQUEST,
         )
     except _CodTotalOverCap:
         cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)

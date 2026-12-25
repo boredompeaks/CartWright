@@ -1180,6 +1180,16 @@ so set retention on the far side. Regularly fetch a copy back and run
   its filesystem and its cron are healthy. None of this defends against a
   destroyed host, a wiped volume, or a credential leak.
 
+## Cash on delivery
+
+Off by default. To turn it on, set `COD_ENABLED=true` in the backend
+environment (`.env`) and restart the backend; `COD_MAX_ORDER_TOTAL` caps the
+order total. Turning it off again stops new COD orders only: orders already
+placed are still delivered, collected, cancelled, returned and refunded.
+
+A store that takes COD must record deliveries through its courier integration.
+Marking a COD order delivered by hand is under review.
+
 ## Variant-backfill migration (#121): pause catalogue/variant writes
 
 During `migrate` in the release flow the old backend is still serving, so pause

@@ -118,8 +118,13 @@ and refund `tax_amount` to taxed orders only. Rules and refusals: [tax.md](tax.m
 `GET /api/v1/store/shipping/estimate/?state=&pincode=&cod=1` (optional
 `shipping_method`) prices the caller's cart as a cash-on-delivery checkout,
 tax included: `cod` is `{"total"}`, or `null` when checkout would refuse it
-(over `COD_MAX_ORDER_TOTAL`, no cart, unserviceable). It reserves nothing;
-checkout decides.
+(COD switched off, over `COD_MAX_ORDER_TOTAL`, no cart, unserviceable). It
+reserves nothing; checkout decides.
+
+COD is off unless `COD_ENABLED` is set. While off, checkout answers a new
+`payment_method=cod` order with 400 `code: cod_unavailable` and writes nothing,
+the quote is not throttled and reads `null`, and a keyed replay of a COD order
+already placed still returns it.
 
 ## Staff health detail: connection budget
 
