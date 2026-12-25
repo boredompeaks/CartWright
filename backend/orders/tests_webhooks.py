@@ -1240,7 +1240,7 @@ class MaintenanceReplayCommandTests(WebhookTestCase):
 
 
 class CaptureReconciliationTests(WebhookTestCase):
-    def test_capture_event_for_an_unknown_order_is_recorded_and_refused(self):
+    def test_capture_event_for_an_unknown_order_is_recorded_and_waits(self):
         # A validly-signed event about a gateway order this store never recorded is still a fact about
         # a payment: it is kept, with no order to attach, and moves nothing.
         order = self.make_pending_order()
@@ -1251,7 +1251,7 @@ class CaptureReconciliationTests(WebhookTestCase):
 
         self.assertEqual(response.status_code, 200)
         event = PaymentEvent.objects.get(event_id="evt_TEST0009")
-        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
         self.assertIsNone(event.order)
         self.assertEqual(event.gateway_payment_id, "pay_TEST9")
         self.assertEqual(event.amount, Decimal("1200.50"))

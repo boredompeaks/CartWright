@@ -77,6 +77,7 @@ from .state import (
     WEBHOOK_EVENT_CAPTURED,
     WEBHOOK_EVENT_REFUND_DONE,
     WEBHOOK_EVENT_REFUNDED,
+    WEBHOOK_REFUND_EVENTS,
     fulfilment_for_status,
     payment_transition_allowed,
     status_for_payment,
@@ -94,6 +95,12 @@ WEBHOOK_SIGNATURE_HEADER = "X-Razorpay-Signature"
 # PAYMENT_INTENT_ATTEMPTS: a safety net around the constraint, never a
 # substitute for it.
 PAYMENT_EVENT_INSERT_ATTEMPTS = 3
+
+# A capture can beat the commit that binds its gateway order id. While the event
+# is this young (either side of now, for clock skew) ask the gateway to redeliver;
+# past it answer 200: 24h of failures makes Razorpay disable the webhook.
+UNKNOWN_ORDER_RETRY_WINDOW_SECONDS = 900
+UNKNOWN_ORDER_RETRY_AFTER_SECONDS = 60
 
 # The money is already in for these; a second capture event is a duplicate
 # delivery of a fact already held. Derived from the state machine (the
@@ -362,7 +369,8 @@ def _apply_captured(event, body):
 
     Every refusal still records the event (the caller commits it): an unknown
     order, a mismatched reference, a wrong amount or an undeclared edge are all
-    facts reconciliation needs, and none may move money.
+    facts reconciliation needs, and none may move money. Only an unknown order
+    stays RECORDED, for the strand healer to apply once the order is bound.
     """
     payment = _entity(body, "payment")
     gateway_payment_id = str(payment.get("id") or "")
@@ -430,7 +438,11 @@ def _apply_captured(event, body):
                     "gateway_payment_id": gateway_payment_id,
                 },
             )
-            return PaymentEvent.Outcome.REFUSED
+            # A replay reads a missing status as captured, so only a captured
+            # entity may wait for its order.
+            if payment.get("status") != PAYMENT_CAPTURED:
+                return PaymentEvent.Outcome.REFUSED
+            return PaymentEvent.Outcome.RECORDED
 
         if (
             order.razorpay_payment_id
@@ -937,7 +949,29 @@ def _apply_event(event, body):
     return handler(event, body)
 
 
-def replay_recorded_event(event):
+def _refunded_on_record(event, payload):
+    """Whether an order still to be sold has a refund already delivered for this
+    payment; takes the order lock. A cancelled order can only be held for refund,
+    which books those refunds."""
+    order = (
+        Order.objects.select_for_update()
+        .filter(razorpay_order_id=_entity(payload, "payment").get("order_id"))
+        .exclude(status="cancelled")
+        .first()
+    )
+    if (
+        order is None
+        or not PaymentEvent.objects.filter(
+            gateway_payment_id=event.gateway_payment_id,
+            event_type__in=WEBHOOK_REFUND_EVENTS,
+        ).exists()
+    ):
+        return False
+    event.order = order
+    return True
+
+
+def replay_recorded_event(event, *, gateway_checked=False):
     """Apply one durably recorded delivery; return its outcome.
 
     The queue-and-reconcile counterpart of the maintenance gate: a capture
@@ -946,6 +980,10 @@ def replay_recorded_event(event):
     event row so two reconcilers cannot drain one delivery twice; an event
     already applied or refused is left as it is. The stored payload is the
     authority, so the caller supplies none.
+
+    A capture still unlinked arrived before its order, and its money may have
+    gone back since: only a caller that has just read the payment at the gateway
+    (``gateway_checked``) applies it.
     """
     heal_payment_id = ""
     with transaction.atomic():
@@ -957,6 +995,12 @@ def replay_recorded_event(event):
             # below, after this event row lock is released.
             if locked.event_type == WEBHOOK_EVENT_CAPTURED:
                 heal_payment_id = locked.gateway_payment_id
+        elif (
+            locked.event_type == WEBHOOK_EVENT_CAPTURED
+            and locked.order_id is None
+            and not gateway_checked
+        ):
+            pass
         else:
             payload = locked.payload
             if locked.event_type == WEBHOOK_EVENT_CAPTURED:
@@ -978,13 +1022,41 @@ def replay_recorded_event(event):
                             },
                         },
                     }
-            locked.outcome = _apply_event(locked, payload)
+            if gateway_checked and _refunded_on_record(locked, payload):
+                locked.outcome = PaymentEvent.Outcome.REFUSED
+            else:
+                locked.outcome = _apply_event(locked, payload)
             locked.save(
                 update_fields=["outcome", "order", "amount", "gateway_payment_id"]
             )
     if heal_payment_id:
         _reconcile_bound_refunds(heal_payment_id)
     return locked.outcome
+
+
+def _retry_unknown_order(event, body):
+    """503 for a young capture still waiting for its order, else ``None``."""
+    if (
+        event.event_type != WEBHOOK_EVENT_CAPTURED
+        or event.outcome != PaymentEvent.Outcome.RECORDED
+        or event.order_id is not None
+    ):
+        return None
+    created_at = body.get("created_at")
+    if type(created_at) is not int:
+        return None
+    age = int(timezone.now().timestamp()) - created_at
+    if abs(age) >= UNKNOWN_ORDER_RETRY_WINDOW_SECONDS:
+        return None
+    return Response(
+        {
+            "error": "The order for this payment is not ready; retry shortly",
+            "code": "server_error",
+            "details": {},
+        },
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        headers={"Retry-After": str(UNKNOWN_ORDER_RETRY_AFTER_SECONDS)},
+    )
 
 
 _RAZORPAY_WEBHOOK_REQUEST = inline_serializer(
@@ -1055,7 +1127,8 @@ def razorpay_webhook(request):
 
     Answers 200 for every delivery recorded (applied, refused, recorded only or
     a replay) so the provider stops retrying; 400 for one it will never accept;
-    503 while no webhook secret is configured.
+    503 while no webhook secret is configured, or (with Retry-After) for a
+    recent capture whose order is not yet known.
     """
     # The RAW body, before anything parses it: DRF marks request.data access as
     # having consumed the stream, and the signature covers the exact bytes.
@@ -1172,7 +1245,7 @@ def razorpay_webhook(request):
                         event.event_type,
                     ),
                 )
-                return Response(
+                return _retry_unknown_order(event, body) or Response(
                     {
                         "status": "ok",
                         "event_id": event.event_id,
@@ -1197,7 +1270,8 @@ def razorpay_webhook(request):
                     event_id,
                     outcome,
                 )
-                return Response(
+                existing.refresh_from_db()
+                return _retry_unknown_order(existing, body) or Response(
                     {"status": "duplicate", "event_id": event_id},
                     status=status.HTTP_200_OK,
                 )
