@@ -2,10 +2,11 @@
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import models
-from django.db.models.functions import Trim
+from django.db import connection, models
 
-from .policy import TAX_KIND_MAX_LENGTH
+from common.money import is_supported_currency
+
+from .policy import TAX_KIND_MAX_LENGTH, normalise_jurisdiction
 from .regimes import get_regime, is_registered
 
 
@@ -77,8 +78,17 @@ class TaxPolicy(models.Model):
         default=False,
         help_text="B2B reverse-charge hook; off until a B2B channel needs it.",
     )
-    effective_from = models.DateField()
-    effective_to = models.DateField(null=True, blank=True)
+    effective_from = models.DateField(
+        help_text=(
+            "First day charged. A day starts at 00:00 in the server's TIME_ZONE "
+            "(default UTC, which is 05:30 IST)."
+        ),
+    )
+    effective_to = models.DateField(
+        null=True,
+        blank=True,
+        help_text="Last day charged, on the same clock; blank = open-ended.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -111,26 +121,52 @@ class TaxPolicy(models.Model):
                     )
                 }
             )
+        regime = get_regime(self.regime)
+        place = regime.normalise_place(self.place_of_supply)
+        if place is None:
+            raise ValidationError(
+                {
+                    "place_of_supply": (
+                        f"{self.place_of_supply!r} is not a place {self.regime} "
+                        "knows; use blank, a country (IN) or country-region (IN-KA)."
+                    )
+                }
+            )
+        self.place_of_supply = place
+        self.currency = normalise_jurisdiction(self.currency)
+        if not is_supported_currency(self.currency):
+            raise ValidationError(
+                {"currency": f"{self.currency!r} is not a currency checkout can charge"}
+            )
         self._refuse_overlap()
+
+    def _scope(self):
+        return (
+            normalise_jurisdiction(self.currency),
+            normalise_jurisdiction(self.place_of_supply),
+        )
 
     def _refuse_overlap(self):
         if self.effective_from is None:
             return
-        others = (
-            TaxPolicy.objects.alias(place=Trim("place_of_supply"))
-            .filter(
-                currency__iexact=self.currency,
-                place__iexact=self.place_of_supply.strip(),
-            )
-            .exclude(pk=self.pk)
-        )
+        if connection.vendor == "postgresql":
+            # Held to commit, so a second save sees the first one's row and gets
+            # a form error rather than the exclusion constraint's IntegrityError.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
+                    ["tax_policy_overlap"],
+                )
+        others = TaxPolicy.objects.exclude(pk=self.pk)
         others = others.filter(
             models.Q(effective_to__isnull=True)
             | models.Q(effective_to__gte=self.effective_from)
         )
         if self.effective_to is not None:
             others = others.filter(effective_from__lte=self.effective_to)
-        other = others.first()
+        # Compared as checkout compares, which also covers rows stored unnormalised.
+        scope = self._scope()
+        other = next((row for row in others if row._scope() == scope), None)
         if other:
             raise ValidationError(
                 {

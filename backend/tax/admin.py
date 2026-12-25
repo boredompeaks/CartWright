@@ -43,6 +43,31 @@ class TaxRateFormSet(BaseInlineFormSet):
                     )
             seen.append((key, targets))
         self._refuse_partial_rate()
+        self._refuse_stacked_rate()
+
+    def _refuse_stacked_rate(self):
+        if not is_registered(self.instance.regime):
+            return
+        regime = get_regime(self.instance.regime)
+        rows: dict[tuple, list] = {}
+        for form in self.forms:
+            data = form.cleaned_data
+            if not data or data.get("DELETE"):
+                continue
+            row = (data.get("hsn_code"), str(data.get("tax_kind")).casefold())
+            for target in data.get("applies_to") or ():
+                rows.setdefault((data.get("tax_code"), target), []).append(row)
+        for (tax_code, target), group in sorted(rows.items()):
+            # A line takes the generic rows plus those whose prefix its HSN has.
+            for hsn in sorted({prefix for prefix, _ in group}):
+                clash = regime.conflicting_components(
+                    {kind for prefix, kind in group if hsn.startswith(prefix)}
+                )
+                if clash:
+                    raise ValidationError(
+                        f"{tax_code} {target}: {', '.join(clash)} together charge "
+                        "the same tax twice."
+                    )
 
     def _refuse_partial_rate(self):
         if not is_registered(self.instance.regime):

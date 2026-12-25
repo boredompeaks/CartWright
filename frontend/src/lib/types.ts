@@ -73,6 +73,13 @@ export type OrderStatus =
   | "delivered"
   | "cancelled";
 
+export type TaxComponent = {
+  tax_kind: string;
+  /** Percent, as the server spells it ("9", "2.5"). */
+  rate: string;
+  amount: string;
+};
+
 export type Order = {
   id: number;
   /** Customer-facing reference; tracking keys on this. */
@@ -88,6 +95,10 @@ export type Order = {
   coupon: string | null;
   discount_amount: string;
   total_amount: string;
+  tax_inclusive?: boolean;
+  /** Present only when the order carries tax. */
+  tax_components?: TaxComponent[];
+  currency?: string;
   items: OrderItem[];
   created_at: string;
   updated_at: string;

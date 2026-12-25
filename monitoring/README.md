@@ -26,6 +26,82 @@ Grafana logs sit on a 32MB tmpfs. Monitoring therefore cannot fill the disk
 or starve the app into OOM -- it can only be OOM-killed itself, which is the
 point of the caps. Host memory/disk alerts below guard the app allowance.
 
+## Where monitoring runs
+
+Two different questions, two different places. Set up the first one always.
+
+| | Is the shop up? (liveness) | Is it choking? (saturation) |
+|---|---|---|
+| Watches | downtime, TLS expiry, 5xx on probes | shedding, breakers, lock and statement timeouts, database connections, queue age |
+| Runs | **outside** this host and its provider | the `full` profile, or one central Prometheus for several shops |
+| Reads | `https://<api>/health/` and `https://<storefront>/` | `:9808` on `backend` and `worker` |
+| Cannot see | why it is slow | its own host dying: it dies too |
+
+Outside checker: alert on any answer other than 200, on a timeout, and on a
+certificate with under 14 days left. Poll at most once a minute. Load shedding
+never refuses `/health/`, so shedding alone leaves it at 200; a 503 means the
+database, the media mount or the notification pipeline is unhealthy, which
+heavy load can also cause. Its `load` field is a hint for people, not something
+to page on. Uptime Kuma in `core` runs on this host, so it does not replace the
+outside checker.
+
+Choose where saturation is watched:
+
+| Host | Use |
+|---|---|
+| Small (1-2 GB), one shop | outside checker only, or the agent below |
+| 4 GB or more, one shop | `core` and `full` here, plus the outside checker |
+| Several shops | one central server, an agent on each host, plus outside checkers |
+
+### Getting `:9808` to a central server
+
+`:9808` has **no login and no TLS**. Never publish it on `0.0.0.0`, proxy it
+through nginx or put it behind a public hostname. A bare `9808:9808` port
+mapping does exactly that, and Docker's own firewall rules bypass `ufw`.
+
+**Default: an agent on each host.** It joins the app network, scrapes locally
+and pushes out over HTTPS, so no inbound port is opened. Any agent that speaks
+Prometheus remote write works; with the Prometheus image already pinned here,
+start it with `--enable-feature=agent`, `--config.file=/etc/prometheus/agent.yml`
+and `--storage.agent.path=/tmp/agent`:
+
+```yaml
+global:
+  scrape_interval: 30s
+  external_labels: {store: shop-one}   # different on every host
+scrape_configs:
+  - job_name: backend
+    static_configs: [{targets: ["backend:9808"]}]
+  - job_name: worker
+    static_configs: [{targets: ["worker:9808"]}]
+remote_write:
+  - url: https://metrics.example.com/api/v1/write
+    basic_auth: {username: shop-one, password_file: /run/secrets/metrics_password}
+```
+
+The receiving side must require a login and TLS.
+
+**If the central server has to pull:** use a private network (WireGuard,
+another VPN, or VPC peering) and bind the port to that private address only.
+`backend` and `worker` need different host ports. The address must exist when
+Docker starts (order Docker after the VPN), or neither container starts:
+
+```yaml
+services:
+  backend: {ports: ["10.8.0.2:9808:9808"]}
+  worker: {ports: ["10.8.0.2:9809:9808"]}
+```
+
+Allow only the central server's address on that network, with VPN or cloud
+firewall rules (`ufw` does not filter published ports). From any machine
+outside it, `curl -m 5 http://<public-ip>:9808/metrics` must fail for both
+ports.
+
+**Alert rules:** an agent evaluates none, so the central server must. The rules
+in `alerts.yml` assume one shop: `sum`, `max` and `absent` would mix shops and
+can hide one that stopped reporting. Give each shop its own rules, with
+`store="..."` in every selector.
+
 ## Quick start
 
 ```bash
@@ -132,6 +208,8 @@ roll forward onto a mutable tag to "fix" it.
 
 ## Security notes
 
+- `:9808` has no login: see "Getting `:9808` to a central server" before
+  scraping it from another machine.
 - Only loopback ports are published; use SSH tunnels. Prometheus and
   Alertmanager publish nothing at all.
 - Monitoring network is `internal: true` (no egress). Documented egress
