@@ -569,7 +569,12 @@ class CollectTests(TestCase):
             created_at=timezone.now() - timedelta(hours=1)
         )
         PaymentEvent.objects.create(
-            event_id="e1", event_type=WEBHOOK_EVENT_CAPTURED, payload={}
+            event_id="e1",
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            payload={},
+            order=Order.objects.create(
+                user=User.objects.create_user("queued"), total_amount=10
+            ),
         )
         collect_load()
 
