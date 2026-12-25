@@ -157,6 +157,34 @@ describe("guest checkout", () => {
     expect(q("payment-method-cod")).not.toBeNull();
   });
 
+  it("COD: sends the shown total", async () => {
+    mocks.checkout.mockResolvedValue(placed({ payment_method: "cod" }));
+    await mount();
+    await click("continue-details");
+    await click("payment-method-cod");
+    await click("create-order");
+    expect(mocks.checkout.mock.calls[0][0].expected_total).toBe("1050.00");
+  });
+
+  it("a resumed order can be left to change details, with the warning kept", async () => {
+    setGuestToken("tok-1");
+    mocks.fetchGuestOrder.mockResolvedValue(placed());
+    await mount();
+    await click("change-details");
+    expect(q("continue-details")).not.toBeNull();
+    expect(q("payment-launcher")).toBeNull();
+    expect(container.textContent).toContain("is still waiting for payment");
+    expect(mocks.checkout).not.toHaveBeenCalled();
+  });
+
+  it("offers no way back from an order just placed", async () => {
+    mocks.checkout.mockResolvedValue(placed());
+    await mount();
+    await click("continue-details");
+    await click("create-order");
+    expect(q("change-details")).toBeNull();
+  });
+
   it("flag off: replaces to the register door and paints no flow", async () => {
     (templateConfig.featureFlags as { guestCheckout: boolean }).guestCheckout = false;
     await mount();

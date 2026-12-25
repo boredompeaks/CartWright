@@ -143,6 +143,10 @@ describe("guest order page", () => {
     await press("Email me a code");
     expect(mocks.requestClaimCode).toHaveBeenCalledWith("asha@example.com", "ORD-2026-000007");
     expect(container.textContent).toContain("If that order exists, sent.");
+    expect(document.activeElement?.id).toBe("recover-code");
+    container.querySelector<HTMLInputElement>("#recover-email")!.focus();
+    await press("Send another code");
+    expect(document.activeElement?.id).toBe("recover-code");
     await type("recover-code", "c0de");
     await press("Open my order");
     expect(mocks.claimGuestOrder).toHaveBeenCalledWith("ORD-2026-000007", "c0de");

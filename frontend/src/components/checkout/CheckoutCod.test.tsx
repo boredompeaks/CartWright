@@ -313,3 +313,27 @@ describe("a throttled COD quote", () => {
     expect(container.textContent).not.toContain("couldn't check");
   });
 });
+
+describe("after a placement that did not go through", () => {
+  it("moves focus to the refusal", async () => {
+    mocks.checkout.mockRejectedValueOnce(new ApiError(400, "Not available"));
+    await toReview();
+    await click("payment-method-cod");
+    await click("create-order");
+    expect(document.activeElement?.textContent).toBe("Not available");
+  });
+
+  it("offers no switch to online while a COD reply is missing", async () => {
+    mocks.checkout.mockImplementationOnce(async () => {
+      mocks.cartItems = [];
+      throw new TypeError("Failed to fetch");
+    });
+    await toReview();
+    await click("payment-method-cod");
+    await click("create-order");
+    expect(find("switch-to-online")).toBeNull();
+    expect((find("payment-method-online") as HTMLInputElement).disabled).toBe(true);
+    await click("create-order");
+    expect(key(1)).toBe(key(0));
+  });
+});

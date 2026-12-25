@@ -1908,7 +1908,7 @@ def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
 
 
 def _record_order_trail(user, order, cart_items, coupon, shipping):
-    """The ORDER_CREATED business-event row, the atomic block's last writer.
+    """The ORDER_CREATED business-event row.
 
     [R-7.20] Business-event trail: the order's creation is recorded in
     the same transaction as the order rows, so a rolled-back checkout

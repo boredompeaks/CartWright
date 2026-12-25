@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api";
 import { claimGuestOrder, requestClaimCode } from "@/lib/orders-api";
 import { inputClass } from "@/lib/ui";
@@ -27,6 +27,12 @@ export default function GuestOrderRecovery({
   const [sent, setSent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  // The disabled submit button drops focus, so send it on to the code field.
+  const [sends, setSends] = useState(0);
+  const codeInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (sends > 0) codeInput.current?.focus();
+  }, [sends]);
 
   const run = (work: () => Promise<void>) => async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,6 +55,7 @@ export default function GuestOrderRecovery({
     value: string,
     set: (value: string) => void,
     type = "text",
+    ref?: React.Ref<HTMLInputElement>,
   ) => (
     <div>
       <label htmlFor={id} className="mb-2 block text-label-sm uppercase text-ink-secondary">
@@ -56,6 +63,7 @@ export default function GuestOrderRecovery({
       </label>
       <input
         id={id}
+        ref={ref}
         type={type}
         value={value}
         onChange={(e) => set(e.target.value)}
@@ -78,6 +86,7 @@ export default function GuestOrderRecovery({
         onSubmit={run(async () => {
           const res = await requestClaimCode(address.trim(), number.trim());
           setSent(res.message);
+          setSends((count) => count + 1);
         })}
       >
         {!orderNumber && field("recover-number", "Order number", number, setNumber)}
@@ -101,7 +110,7 @@ export default function GuestOrderRecovery({
             onRecovered();
           })}
         >
-          {field("recover-code", "Code from the email", code, setCode)}
+          {field("recover-code", "Code from the email", code, setCode, "text", codeInput)}
           <button type="submit" disabled={pending || !code.trim()} className={buttonClass}>
             Open my order
           </button>

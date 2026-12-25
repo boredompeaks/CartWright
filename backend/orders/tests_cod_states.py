@@ -312,6 +312,22 @@ class CodCheckoutTests(ApiTestCase):
         self.assertEqual(mail.outbox[0].to, ["guest@example.com"])
         self.assertIn(res.data["order_number"], mail.outbox[0].body)
         self.assertNotIn(res.data["guest_token"], mail.outbox[0].body)
+        self.assertIn(
+            "Cash on delivery: please pay 500.00 in cash when your order arrives.",
+            mail.outbox[0].body,
+        )
+
+    def test_the_paid_order_mail_says_nothing_about_cash(self):
+        guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=guest)
+        res = self.checkout(client=guest, guest_email="guest@example.com")
+        order = Order.objects.get(pk=res.data["id"])
+        with self.captureOnCommitCallbacks(execute=True):
+            notifications.enqueue_durable("order.paid", {"order": order})
+        notifications.drain_notifications()
+        body = mail.outbox[0].body
+        self.assertIn("Total: 500.00\n\nTrack your order", body)
+        self.assertNotIn("cash", body.lower())
 
     def test_account_cod_placement_sends_no_new_mail(self):
         with self.captureOnCommitCallbacks(execute=True):
