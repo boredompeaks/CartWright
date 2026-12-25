@@ -806,11 +806,12 @@ class Order(models.Model):
         """A capture webhook recorded but not yet applied (#166)."""
         if self.pk is None:
             return False
-        mine = Q(order=self)
-        if self.razorpay_order_id:
-            # Arrived before the bind, so not linked until replayed. A null id
-            # must not reach this lookup: SQLite raises on it.
-            mine |= Q(order__isnull=True, claimed_order_id=self.razorpay_order_id)
+        # The second arm: arrived before the bind, not linked until replayed.
+        # Compared column to column: SQLite cannot bind a value to a KT lookup.
+        bound_here = Order.objects.filter(
+            pk=self.pk, razorpay_order_id=OuterRef("claimed_order_id")
+        )
+        mine = Q(order=self) | Q(Exists(bound_here), order__isnull=True)
         return PaymentEvent.replayable_captures().filter(mine).exists()
 
     @property
