@@ -482,10 +482,15 @@ def _generate_order_number():
 
 
 def _mint_order_reservations(order, lines, user):
-    """Mint one time-limited hold per order line inside the caller's atomic
-    block, so a rollback leaves no hold. The caller has already locked the
-    products and enforced available-to-sell, so the mint itself is the
-    serialization point's write, not another check."""
+    """Mint one hold per order line inside the caller's atomic block, so a
+    rollback leaves no hold. The caller has already locked the products and
+    enforced available-to-sell, so the mint itself is the serialization
+    point's write, not another check."""
+    expires_at = (
+        StockReservation.ORDER_LIFETIME_EXPIRY
+        if order.payment_method == PAYMENT_METHOD_COD
+        else StockReservation.expiry_from_now()
+    )
     for line in lines:
         if line.variant_id is not None:
             # A stale NULL-variant survivor is this line's hold under its
@@ -498,7 +503,7 @@ def _mint_order_reservations(order, lines, user):
             if stale is not None:
                 stale.variant = line.variant
                 stale.quantity = line.quantity
-                stale.expires_at = StockReservation.expiry_from_now()
+                stale.expires_at = expires_at
                 stale.status = StockReservation.Status.ACTIVE
                 stale.save(
                     update_fields=["variant", "quantity", "expires_at", "status"]
@@ -516,7 +521,7 @@ def _mint_order_reservations(order, lines, user):
                     order=order,
                     owner=user,
                     quantity=line.quantity,
-                    expires_at=StockReservation.expiry_from_now(),
+                    expires_at=expires_at,
                 )
         except IntegrityError:
             # The (order, product, variant) unique constraint is the
@@ -526,7 +531,7 @@ def _mint_order_reservations(order, lines, user):
             )
             reservation.variant = line.variant
             reservation.quantity = line.quantity
-            reservation.expires_at = StockReservation.expiry_from_now()
+            reservation.expires_at = expires_at
             reservation.status = StockReservation.Status.ACTIVE
             reservation.save(
                 update_fields=["variant", "quantity", "expires_at", "status"]

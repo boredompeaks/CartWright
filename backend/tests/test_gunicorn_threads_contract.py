@@ -14,11 +14,11 @@ SCRIPT_REF = "scripts/gunicorn-web.sh"
 
 # Issue #64: workers/threads are env-tunable (no rebuild/redeploy of code).
 # Unset they come from common/connection_budget.py; with no database to ask it
-# is 2 workers x 4 threads = 8 slots: two Python
+# is 2 workers x 6 threads = 12 threads: two Python
 # processes for a 2-vCPU box (more workers than cores mostly buys context
-# switching) with four threads each to hide DB round trips. Each web
+# switching) with six threads each to hide DB round trips. Each web
 # thread can hold one pooled DB connection (DB_CONN_MAX_AGE=60 default), so
-# 2 x 4 = 8 is also the web tier's max DB-connection demand
+# 2 x 6 = 12 is also the web tier's max DB-connection demand
 # against Postgres' default 100 max_connections (97 non-superuser), leaving
 # headroom for the Celery worker/beat and one-off admin/migrate sessions.
 # Hand-written literals: changing a default here must be a deliberate edit
@@ -30,12 +30,12 @@ SCRIPT_REF = "scripts/gunicorn-web.sh"
 # and normalizes them, so accepted forms (+2, " 2", 1_0) keep working.
 WORKERS = "${GUNICORN_WORKERS:-${auto% *}}"
 THREADS = "${GUNICORN_THREADS:-${auto#* }}"
-FALLBACK = 'auto="2 4"'
+FALLBACK = 'auto="2 6"'
 WORKER_CLASS = "gthread"
 WORKERS_FRAGMENT = '--workers "$workers"'
 THREADS_FRAGMENT = '--threads "$threads"'
 DEFAULT_WORKERS = 2
-DEFAULT_THREADS = 4
+DEFAULT_THREADS = 6
 POSTGRES_DEFAULT_MAX_CONNECTIONS = 100
 
 
@@ -151,8 +151,8 @@ class GunicornThreadsContractTests(SimpleTestCase):
         self.assertEqual(workers, DEFAULT_WORKERS)
         self.assertEqual(threads, DEFAULT_THREADS)
         web_connections = workers * threads
-        self.assertEqual(web_connections, 8)
-        # 8 web + Celery/admin headroom must fit the default budget; the
+        self.assertEqual(web_connections, 12)
+        # 12 web + Celery/admin headroom must fit the default budget; the
         # runbook keeps web at under half of it on a default Postgres.
         self.assertLessEqual(web_connections, POSTGRES_DEFAULT_MAX_CONNECTIONS // 2)
 
@@ -310,4 +310,4 @@ class GunicornThreadsContractTests(SimpleTestCase):
                     result = self.run_entrypoint(argv, cwd, overrides)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("--workers 2", result.stdout)
-                    self.assertIn("--threads 4", result.stdout)
+                    self.assertIn("--threads 6", result.stdout)

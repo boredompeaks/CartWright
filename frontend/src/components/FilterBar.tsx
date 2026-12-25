@@ -5,6 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useTransition,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
@@ -217,6 +218,7 @@ function clampSearch(value: string): string {
  */
 export default function FilterBar() {
   const router = useRouter();
+  const [pending, startTransition] = useTransition();
   const searchParams = useSearchParams();
 
   const urlSearch = searchParams.get("search") ?? "";
@@ -235,7 +237,9 @@ export default function FilterBar() {
     }
     params.delete("page");
     const qs = params.toString();
-    router.push(qs ? `/products?${qs}` : "/products", { scroll: false });
+    startTransition(() =>
+      router.push(qs ? `/products?${qs}` : "/products", { scroll: false }),
+    );
   };
 
   // Debounced search — never fires on mount (term === urlSearch initially).
@@ -258,7 +262,10 @@ export default function FilterBar() {
   const ordering = (searchParams.get("ordering") as Ordering) ?? DEFAULT_ORDERING;
 
   return (
-    <div className="mt-8 border-t border-hairline pt-4">
+    <div
+      className="mt-8 border-t border-hairline pt-4"
+      data-pending={pending || undefined}
+    >
       {/* Screen arrangement: one row at md+, wrapping at xs. */}
       <div className="flex flex-wrap items-center gap-3 md:flex-nowrap">
         <div className="w-full min-w-0 md:w-80 lg:w-96">
