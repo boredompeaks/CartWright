@@ -1,0 +1,4 @@
+{% if last_backup_at %}The last successful database backup was at {{ last_backup_at|date:"Y-m-d H:i T" }}, more than {{ max_age_hours }} hours ago.{% else %}No successful database backup has ever been recorded for this store.{% endif %}
+
+Check the backup schedule and its log, then run scripts/backup.sh.
+See docs/deploy-runbook.md, "Backup age alert".
