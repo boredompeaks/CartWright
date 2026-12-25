@@ -6,8 +6,8 @@ and a bounded lease, and waiters are bounded, priority-ordered, LIFO within a
 priority. Deadlocks and slow queries are downstream problems this gate never
 uses as a shed trigger.
 
-Search is shed first: it never takes the last general slot, so a cart request
-always has one that searches do not hold.
+Search is shed first: it never takes the last general slot unless that is the
+only one, and no waiting request takes the last free thread.
 """
 
 import logging
@@ -325,22 +325,28 @@ class AdmissionController:
         )
 
     def _general_room(self, cls):
-        """General slots ``cls`` may fill; search leaves one for cart and above."""
+        """General slots ``cls`` may fill; search leaves one, unless only one."""
         room = self.ordinary_limit - self.diagnostic_reserve
-        return room - 1 if cls == CATALOGUE_SEARCH else room
+        return max(room - 1, 1) if cls == CATALOGUE_SEARCH else room
 
     def _can_grant_locked(self, cls):
-        if self._inflight >= self.global_limit:
+        # With one general slot there is none for search to leave, so what ranks
+        # above search runs beside it, on a spare thread.
+        unseen = 0
+        above_search = CLASS_RANKS[cls] > CLASS_RANKS[CATALOGUE_SEARCH]
+        if above_search and self._general_room(CART) == 1:
+            unseen = self._by_class[CATALOGUE_SEARCH]
+        if self._inflight - unseen >= self.global_limit:
             return False
         if self._by_class[cls] >= self._class_limit(cls):
             return False
         if cls in PROTECTED_CLASSES:
             return True
-        if self._ordinary_inflight_locked() >= self.ordinary_limit:
+        if self._ordinary_inflight_locked() - unseen >= self.ordinary_limit:
             return False
         if cls in DIAGNOSTIC_CLASSES:
             return True
-        return self._general_inflight_locked() < self._general_room(cls)
+        return self._general_inflight_locked() - unseen < self._general_room(cls)
 
     def _grant_locked(self, cls):
         self._inflight += 1
@@ -380,12 +386,10 @@ class AdmissionController:
         victim.event.set()
         self._publish_locked()
 
-    def _eviction_victim_locked(self, incoming_cls, spare=None):
+    def _eviction_victim_locked(self, incoming_cls):
         """The lowest-priority, oldest queued non-protected waiter, if any."""
         candidates = [
-            waiter
-            for waiter in self._waiters
-            if waiter.cls not in PROTECTED_CLASSES and waiter.cls != spare
+            waiter for waiter in self._waiters if waiter.cls not in PROTECTED_CLASSES
         ]
         if not candidates:
             return None
@@ -410,21 +414,18 @@ class AdmissionController:
             self._reap_locked()
             if self._can_grant_locked(cls):
                 permit = self._grant_locked(cls)
-                # A grant may use the last thread: take one back from a waiter
-                # that must leave it free.
+                # A grant may use the last thread: take one back from a waiter.
                 if (
                     self.thread_limit is not None
                     and self._inflight + len(self._waiters) >= self.thread_limit
                 ):
-                    victim = self._eviction_victim_locked(MONEY, spare=CART)
+                    victim = self._eviction_victim_locked(MONEY)
                     if victim is not None:
                         self._evict_locked(victim)
                 return permit
-            if self._wait_seconds_for(cls) <= 0 or (
-                cls == CATALOGUE_SEARCH and self._general_room(cls) <= 0
-            ):
+            if self._wait_seconds_for(cls) <= 0:
                 return self._reject_locked(cls, "pool_full")
-            no_thread = self._no_thread_left_locked(cls)
+            no_thread = self._no_thread_left_locked()
             if no_thread or len(self._waiters) >= self.max_waiters:
                 victim = self._eviction_victim_locked(cls)
                 if victim is None:
@@ -457,17 +458,15 @@ class AdmissionController:
             self._publish_locked()
             return self._reject_locked(cls, "wait_timeout")
 
-    def _no_thread_left_locked(self, cls):
-        """True when ``cls`` may not park without taking the last free thread.
+    def _no_thread_left_locked(self):
+        """True when waiting would take the last free thread.
 
-        Only enforced when the pool size is known. A cart may wait in that
-        thread for its short bounded wait, so running work alone never refuses
-        it; every other class leaves it for health and shedding.
+        Only enforced when the pool size is known. That thread stays free to
+        classify the next request, so money never queues behind waiters.
         """
         if self.thread_limit is None:
             return False
-        kept = 0 if cls == CART else 1
-        return self._inflight + len(self._waiters) >= self.thread_limit - kept
+        return self._inflight + len(self._waiters) >= self.thread_limit - 1
 
     def release(self, permit, elapsed_seconds=None):
         """Return a Permit, or one live permit of a class name (legacy callers).

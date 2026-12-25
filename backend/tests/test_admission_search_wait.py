@@ -45,7 +45,8 @@ CART_PATH = "/api/v1/store/cart/"
 # Shipped budgets per thread count, written out: threads -> (slots, money
 # reserve, search limit, searches admitted on an idle gate, cart limit).
 SHIPPED = {
-    2: (1, 0, 1, 0, 1),
+    2: (1, 0, 1, 1, 1),
+    3: (2, 1, 1, 1, 2),
     4: (3, 1, 1, 1, 3),
     5: (4, 1, 1, 1, 4),
     6: (5, 1, 2, 2, 5),
@@ -181,19 +182,32 @@ class OrderingTests(GateTestCase):
         gate.release(listing.result(timeout=2))
         self.assert_drained(gate)
 
-    def test_a_cart_waits_in_the_last_thread_when_running_work_fills_the_rest(self):
+    def test_a_cart_never_waits_in_the_last_free_thread(self):
         gate = shipped_gate(6)
         held = self.fill(gate, CATALOGUE_SEARCH) + self.fill(gate, CART)
         held += [gate.acquire(MONEY), gate.acquire(MONEY)]
         self.assertEqual(len(held), 5)
-        self.assertFalse(gate.acquire(CATALOGUE_LIST))
+        started = time.monotonic()
+        self.assertFalse(gate.acquire(CART))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(gate.snapshot()["rejected"][CART], 1)
+        for permit in held:
+            gate.release(permit)
+        self.assert_drained(gate)
+
+    def test_a_grant_on_the_last_thread_evicts_a_cart_before_a_sign_in(self):
+        gate = shipped_gate(6)
+        held = self.fill(gate, CATALOGUE_SEARCH) + self.fill(gate, CART)
+        self.assertEqual(len(held), 3)
+        sign_in = self.park(gate, AUTH)
         cart = self.park(gate, CART)
-        gate.release(held.pop(0))
-        gate.release(held.pop(0))
-        permit = cart.result(timeout=2)
-        self.assertTrue(permit)
-        for held_permit in [*held, permit]:
-            gate.release(held_permit)
+        money = gate.acquire(MONEY)
+        self.assertTrue(money)
+        self.assertFalse(cart.result(timeout=2))
+        self.assertFalse(sign_in.done())
+        for permit in [*held, money]:
+            gate.release(permit)
+        gate.release(sign_in.result(timeout=2))
         self.assert_drained(gate)
 
     def test_a_grant_on_the_last_thread_evicts_a_waiting_sign_in(self):
@@ -236,13 +250,35 @@ class OrderingTests(GateTestCase):
                 )
                 self.assert_drained(gate)
 
-    def test_a_two_thread_worker_turns_search_away_and_serves_the_cart(self):
-        gate = shipped_gate(2)
-        self.assertFalse(gate.acquire(CATALOGUE_SEARCH))
-        cart = gate.acquire(CART)
-        self.assertTrue(cart)
-        gate.release(cart)
+    def test_an_idle_small_pool_serves_one_search_that_holds_nobody_back(self):
+        for threads in (2, 3):
+            for cls in (CATALOGUE_LIST, CART, AUTH, MONEY):
+                with self.subTest(threads=threads, cls=cls):
+                    gate = shipped_gate(threads)
+                    search = gate.acquire(CATALOGUE_SEARCH)
+                    self.assertTrue(search)
+                    other = gate.acquire(cls)
+                    self.assertTrue(other)
+                    gate.release(search)
+                    gate.release(other)
+                    self.assert_drained(gate)
+
+    def test_money_runs_beside_a_search_and_a_cart_on_three_threads(self):
+        gate = shipped_gate(3)
+        held = [gate.acquire(cls) for cls in (CATALOGUE_SEARCH, CART, MONEY)]
+        self.assertTrue(all(held))
+        for permit in held:
+            gate.release(permit)
         self.assert_drained(gate)
+
+    def test_a_small_pool_running_a_cart_turns_search_away(self):
+        for threads in (2, 3):
+            with self.subTest(threads=threads):
+                gate = shipped_gate(threads, search_wait_seconds=0.01)
+                cart = gate.acquire(CART)
+                self.assertFalse(gate.acquire(CATALOGUE_SEARCH))
+                gate.release(cart)
+                self.assert_drained(gate)
 
     def test_the_search_wait_is_bounded_and_zero_turns_only_it_off(self):
         for wait in (0.05, 0):
@@ -288,21 +324,29 @@ class OrderingTests(GateTestCase):
 class StormTests(SimpleTestCase):
     """Real threads, one per gunicorn thread, under a search flood."""
 
-    def test_no_cart_or_money_refusal_lost_wakeup_or_leak(self):
-        for threads in (2, 4, 5, 6, 8):
+    def test_no_money_refusal_lost_wakeup_or_leak(self):
+        flood = [CATALOGUE_SEARCH] * 6 + [CATALOGUE_LIST, ADMIN, CART, MONEY]
+        for threads in (2, 3, 4, 5, 6, 8):
             with self.subTest(threads=threads):
-                self.run_storm(threads)
+                refused = self.run_storm(threads, flood)
+                # A two-thread worker has no thread a payment may wait in.
+                if threads > 2:
+                    self.assertNotIn(MONEY, refused)
 
-    def run_storm(self, threads):
+    def test_a_search_flood_never_refuses_a_cart(self):
+        for threads in (2, 3, 4, 5, 6, 8):
+            with self.subTest(threads=threads):
+                flood = [CATALOGUE_SEARCH] * 6 + [CART]
+                self.assertEqual(self.run_storm(threads, flood), [])
+
+    def run_storm(self, threads, flood):
         gate = shipped_gate(threads, wait_seconds=0.002, search_wait_seconds=0.002)
         # One shopper at a time per lane, the other threads flood.
         lanes = {CART: threading.Lock(), MONEY: threading.Lock()}
         refused = []
 
         def request(seed):
-            cls = random.Random(seed).choice(
-                [CATALOGUE_SEARCH] * 6 + [CATALOGUE_LIST, ADMIN, CART, MONEY]
-            )
+            cls = random.Random(seed).choice(flood)
             lane = lanes.get(cls)
             if lane and not lane.acquire(blocking=False):
                 cls, lane = CATALOGUE_SEARCH, None
@@ -320,14 +364,11 @@ class StormTests(SimpleTestCase):
         with ThreadPoolExecutor(max_workers=threads) as pool:
             list(pool.map(request, range(1500), timeout=60))
         snapshot = gate.snapshot()
-        self.assertNotIn(CART, refused)
-        # A two-thread worker has no thread a payment may wait in.
-        if threads > 2:
-            self.assertEqual(refused, [])
         self.assertEqual((snapshot["inflight"], snapshot["waiters"]), (0, 0))
         self.assertEqual(set(snapshot["by_class"].values()), {0})
         for cls in CLASSES:
             self.assertEqual(snapshot["admitted"][cls], snapshot["completed"][cls])
+        return refused
 
 
 class SettingsTests(SimpleTestCase):

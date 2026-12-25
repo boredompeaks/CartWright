@@ -57,6 +57,15 @@ describe("product listing", () => {
     expect(props.keep).toBe(false);
   });
 
+  it("shows the server's reason when a shed leaves nothing to show", async () => {
+    fetchPage.mockImplementation(async () => {
+      throw shed("overloaded");
+    });
+    const props = await listing();
+    const failed = props.children as Element;
+    expect(failed.props.message).toBe("busy");
+  });
+
   it("keeps a page that loaded", async () => {
     fetchPage.mockResolvedValue({
       count: 0,

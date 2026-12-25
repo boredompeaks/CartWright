@@ -198,6 +198,18 @@ def compute_budget(env=None):
         detect_memory_mb(),
         env,
     )
+    if (
+        budget.available is not None
+        and budget.web_threads < WEB_THREADS_MIN
+        and not _override(env, "GUNICORN_THREADS")
+    ):
+        logger.warning(
+            "connection budget: only %s web threads because too few database "
+            "connections are free (%s); search and cart share one slot. Raise "
+            "max_connections or the role/database limit.",
+            budget.web_threads,
+            budget.available,
+        )
     if not budget.fits:
         logger.error(
             "connection budget does not fit: %s connections needed, %s available "

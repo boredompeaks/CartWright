@@ -81,6 +81,30 @@ class PlanTests(SimpleTestCase):
         self.assertIsNone(budget.available)
         self.assertNotIn("s3cret", "".join(logs.output))
 
+    def test_thread_count_too_small_for_search_and_cart_is_warned_once(self):
+        # 13 free slots leave web three threads, 12 leave it two.
+        for available, threads in ((13, 3), (12, 2)):
+            with self.subTest(available=available):
+                with patch.object(
+                    budget_module, "read_available", return_value=available
+                ):
+                    with self.assertLogs(budget_module.logger, "WARNING") as logs:
+                        budget_module.compute_budget({})
+                (line,) = [
+                    out for out in logs.output if out.startswith("WARNING")
+                ]
+                self.assertIn(f"only {threads} web threads", line)
+                self.assertIn("too few database connections are free", line)
+
+    def test_no_small_pool_warning_for_an_ample_or_chosen_thread_count(self):
+        for available, env in ((97, {}), (13, {"GUNICORN_THREADS": "2"})):
+            with self.subTest(available=available, env=env):
+                with patch.object(
+                    budget_module, "read_available", return_value=available
+                ):
+                    with self.assertNoLogs(budget_module.logger, "WARNING"):
+                        budget_module.compute_budget(env)
+
     def test_budget_below_the_minimum_is_said_out_loud(self):
         with patch.object(budget_module, "read_available", return_value=6):
             with self.assertLogs(budget_module.logger, "ERROR") as logs:

@@ -91,8 +91,12 @@ threads or more; a smaller pool cannot spare it).
 
 Under load, search is shed first. A freed slot goes to money, then auth, cart,
 listing and search; search never takes the last general slot, and a request
-that needs a thread takes it from the lowest-ranked waiter. A worker with three
-threads or fewer has no slot to spare and turns every search away.
+that needs a thread takes it from the lowest-ranked waiter. No waiting request
+holds the last free thread, a cart included: a cart that cannot run and cannot
+wait is shed. With three threads or fewer there is one general slot: an idle
+worker serves one search in it, and requests ranked above search run beside
+that search on a spare thread. Such a worker logs a warning at boot, because
+too few database connections are free.
 
 ### Connection budget (`common/connection_budget.py`)
 
