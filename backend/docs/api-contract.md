@@ -115,8 +115,11 @@ they read `"0.00"` and `true`. An order that carries tax also has
 `tax_components` (`tax_kind`, `rate` percent, `amount`), summed from its frozen
 snapshot; other orders omit the key. The account export adds these keys, item
 and refund `tax_amount` to taxed orders only. Rules and refusals: [tax.md](tax.md).
-No endpoint previews tax: an API client placing a cash-on-delivery order learns
-the exclusive tax only from the order response.
+`GET /api/v1/store/shipping/estimate/?state=&pincode=&cod=1` (optional
+`shipping_method`) prices the caller's cart as a cash-on-delivery checkout,
+tax included: `cod` is `{"total"}`, or `null` when checkout would refuse it
+(over `COD_MAX_ORDER_TOTAL`, no cart, unserviceable). It reserves nothing;
+checkout decides.
 
 ## Staff health detail: connection budget
 

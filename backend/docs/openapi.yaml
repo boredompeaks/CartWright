@@ -3237,10 +3237,20 @@ paths:
         destination unserviceable.
       parameters:
       - in: query
+        name: cod
+        schema:
+          type: string
+        description: 'Present: also quote cash on delivery for the caller''s cart.'
+      - in: query
         name: pincode
         schema:
           type: string
         required: true
+      - in: query
+        name: shipping_method
+        schema:
+          type: string
+        description: The delivery option the COD quote prices.
       - in: query
         name: state
         schema:
@@ -3866,6 +3876,13 @@ components:
       description: |-
         * `prepaid` - prepaid
         * `cod` - cod
+    CodQuote:
+      type: object
+      properties:
+        total:
+          type: string
+      required:
+      - total
     CouponPreview:
       type: object
       description: |-
@@ -5212,6 +5229,10 @@ components:
           items:
             $ref: '#/components/schemas/ShippingOption'
           readOnly: true
+        cod:
+          allOf:
+          - $ref: '#/components/schemas/CodQuote'
+          nullable: true
       required:
       - currency
       - options

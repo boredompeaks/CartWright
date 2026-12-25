@@ -1429,6 +1429,7 @@ def _price_delivery(
     merchandise_total,
     line_variants=None,
     adapter_amount=_ADAPTER_NOT_RESOLVED,
+    lock=True,
 ):
     """Price the delivery inside the caller's atomic block.
 
@@ -1463,7 +1464,7 @@ def _price_delivery(
         postal_code=body.get("pincode"),
         merchandise_total=merchandise_total,
         method_code=_requested_shipping_code(body),
-        lock=True,
+        lock=lock,
     )
 
     # A quote of None means the store has configured no shipping at
@@ -1512,7 +1513,7 @@ def _price_delivery(
     shipping_method_code = (
         shipping_quote.method_code if shipping_quote is not None else ""
     )
-    if shipping_quote is None:
+    if shipping_quote is None and lock:
         # The silent zero, made audible (SPEC-1-B05): this order is
         # being accepted with no delivery charge because the store has
         # no active shipping method, and nothing else in the request
@@ -1539,6 +1540,155 @@ def _price_delivery(
         shipping_method_code,
         total_amount,
     )
+
+
+def _resolve_tax(body, cart_items, unit_prices, line_variants):
+    """``(policy, lines, error)`` for the submission; all None with tax off."""
+    # Resolved pre-lock; the pure quote runs inside the transaction. A failure
+    # is raised there too, so a keyed replay is answered first.
+    tax_policy = None
+    tax_lines = None
+    tax_error = None
+    if tax_enabled():
+        try:
+            regime = regime_for()
+            tax_lines = taxable_lines(
+                cart_items=cart_items,
+                unit_prices=unit_prices,
+                line_variants=line_variants,
+                regime=regime,
+            )
+            tax_policy = resolve_policy(
+                body=body,
+                lines=tax_lines,
+                currency=settings.DEFAULT_CURRENCY,
+                as_of=timezone.localdate(),
+                regime=regime,
+            )
+            if tax_policy.regime and tax_policy.regime != regime.code:
+                tax_lines = taxable_lines(
+                    cart_items=cart_items,
+                    unit_prices=unit_prices,
+                    line_variants=line_variants,
+                    regime=regime_for(tax_policy.regime),
+                )
+        except (TaxRateUnavailable, TaxUnavailable, InvalidTaxInput) as exc:
+            tax_error = exc
+
+    return tax_policy, tax_lines, tax_error
+
+
+def _price_order(
+    user,
+    body,
+    cart_items,
+    coupon,
+    discount_amount,
+    merchandise_total,
+    line_variants,
+    adapter_amount,
+    payment_method,
+    tax_policy,
+    tax_lines,
+    tax_error,
+    lock=True,
+):
+    """``(delivery, tax_quote)``, the one place an order total is computed.
+
+    ``delivery`` is ``_price_delivery``'s tuple with tax in the total. Raises
+    every pricing refusal, the COD cap included.
+    """
+    shipping = _price_delivery(
+        user,
+        body,
+        cart_items,
+        coupon,
+        merchandise_total,
+        line_variants,
+        adapter_amount=adapter_amount,
+        lock=lock,
+    )
+
+    # Before any order row exists, so a refusal rolls back whole.
+    tax_quote = None
+    if tax_error is not None:
+        raise tax_error
+    if tax_policy is not None:
+        tax_quote = quote_order_tax(
+            policy=tax_policy,
+            lines=tax_lines,
+            discount_amount=discount_amount,
+            shipping_amount=shipping[1],
+        )
+        shipping = shipping[:4] + (quantize_money(shipping[4] + tax_quote.tax_payable),)
+
+    # F3 cap: judged on the priced total (shipping[4]) inside the block, so a
+    # refusal rolls back whole like a shipping refusal. At the cap is allowed;
+    # above it is a 400, never a partial row.
+    if payment_method == PAYMENT_METHOD_COD:
+        cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
+        if shipping[4] > cap:
+            raise _CodTotalOverCap
+
+    return shipping, tax_quote
+
+
+def quote_cod_total(request, body):
+    """What a COD checkout of the caller's cart would charge now, or None when it
+    would be refused. Read only; checkout stays the authority."""
+    if not PINCODE_PATTERN.fullmatch(body["pincode"]):
+        return None
+    cart, cart_items, rejection = _resolve_checkout_cart(request)
+    if rejection is not None:
+        return None
+    (
+        delisted,
+        unavailable,
+        subtotal_amount,
+        unit_prices,
+        line_variants,
+        shape_rejection,
+    ) = _scan_cart_lines(cart_items)
+    if _cart_line_rejection(delisted, unavailable, shape_rejection) is not None:
+        return None
+    coupon, discount_amount, rejection = _resolve_checkout_coupon(
+        body, cart, subtotal_amount
+    )
+    if rejection is not None:
+        return None
+
+    body = {**body, "payment_method": PAYMENT_METHOD_COD}
+    merchandise_total = subtotal_amount - discount_amount
+    tax_policy, tax_lines, tax_error = _resolve_tax(
+        body, cart_items, unit_prices, line_variants
+    )
+    try:
+        shipping, _tax_quote = _price_order(
+            request.user if request.user.is_authenticated else None,
+            body,
+            cart_items,
+            coupon,
+            discount_amount,
+            merchandise_total,
+            line_variants,
+            _resolve_adapter_amount(body, cart_items, merchandise_total, line_variants),
+            PAYMENT_METHOD_COD,
+            tax_policy,
+            tax_lines,
+            tax_error,
+            lock=False,
+        )
+    except (
+        _CodTotalOverCap,
+        ShippingUnavailable,
+        UnknownRegion,
+        NoMatchingTaxRule,
+        InvalidTaxInput,
+        TaxRateUnavailable,
+        TaxUnavailable,
+    ):
+        return None
+    return shipping[4]
 
 
 def _create_order_row(
@@ -1925,36 +2075,9 @@ def _place_order(request, idempotency_key, _stale_retried=False):
 
     merchandise_total = subtotal_amount - discount_amount
 
-    # Resolved pre-lock; the pure quote runs inside the transaction. A failure
-    # is raised there too, so a keyed replay is answered first.
-    tax_policy = None
-    tax_lines = None
-    tax_error = None
-    if tax_enabled():
-        try:
-            regime = regime_for()
-            tax_lines = taxable_lines(
-                cart_items=cart_items,
-                unit_prices=unit_prices,
-                line_variants=line_variants,
-                regime=regime,
-            )
-            tax_policy = resolve_policy(
-                body=body,
-                lines=tax_lines,
-                currency=settings.DEFAULT_CURRENCY,
-                as_of=timezone.localdate(),
-                regime=regime,
-            )
-            if tax_policy.regime and tax_policy.regime != regime.code:
-                tax_lines = taxable_lines(
-                    cart_items=cart_items,
-                    unit_prices=unit_prices,
-                    line_variants=line_variants,
-                    regime=regime_for(tax_policy.regime),
-                )
-        except (TaxRateUnavailable, TaxUnavailable, InvalidTaxInput) as exc:
-            tax_error = exc
+    tax_policy, tax_lines, tax_error = _resolve_tax(
+        body, cart_items, unit_prices, line_variants
+    )
 
     # PR215-delta1: carrier HTTP (login+serviceability) resolves HERE, before
     # the cart-row lock; inputs are this same pre-lock scan the order snapshots.
@@ -2144,38 +2267,20 @@ def _create_order_atomically(
                 # the same row, earlier.
                 Coupon.objects.select_for_update().get(pk=coupon.pk)
 
-            shipping = _price_delivery(
+            shipping, tax_quote = _price_order(
                 user,
                 body,
                 cart_items,
                 coupon,
+                discount_amount,
                 merchandise_total,
                 line_variants,
-                adapter_amount=adapter_amount,
+                adapter_amount,
+                payment_method,
+                tax_policy,
+                tax_lines,
+                tax_error,
             )
-
-            # Before any order row exists, so a refusal rolls back whole.
-            tax_quote = None
-            if tax_error is not None:
-                raise tax_error
-            if tax_policy is not None:
-                tax_quote = quote_order_tax(
-                    policy=tax_policy,
-                    lines=tax_lines,
-                    discount_amount=discount_amount,
-                    shipping_amount=shipping[1],
-                )
-                shipping = shipping[:4] + (
-                    quantize_money(shipping[4] + tax_quote.tax_payable),
-                )
-
-            # F3 cap: judged on the priced total (shipping[4]) inside the
-            # block, so a refusal rolls back whole like a shipping refusal.
-            # At the cap is allowed; above it is a 400, never a partial row.
-            if payment_method == PAYMENT_METHOD_COD:
-                cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
-                if shipping[4] > cap:
-                    raise _CodTotalOverCap
 
             order = _create_order_row(
                 user,

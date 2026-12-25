@@ -134,6 +134,20 @@ export default function OrderDetailView({
         </h1>
       </header>
 
+      {order.payment_status === "cod_pending" &&
+        order.status !== "cancelled" && (
+          <div
+            data-testid="cod-due-banner"
+            className="mt-8 border border-hairline bg-surface p-6"
+            role="status"
+          >
+            <h2 className="font-display text-h2">Cash on delivery</h2>
+            <p className="mt-2 text-sm text-ink-secondary">
+              {money(order.total_amount)} is due in cash on delivery.
+            </p>
+          </div>
+        )}
+
       {paymentSuccess && order.status === "confirmed" && (
         <div
           data-testid="payment-success-banner"
