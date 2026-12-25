@@ -4,6 +4,7 @@ Reads the source only, writes into BACKUP_DIR, never echoes the connection ident
 """
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -16,7 +17,11 @@ from pathlib import Path
 from django.conf import settings
 from django.core.management import BaseCommand, CommandError
 
+from common.models import AuditEvent
 from ops import backup_artifact as artifact
+from ops.alerts import BACKUP_SUCCEEDED_EVENT
+
+logger = logging.getLogger("ops.backup")
 
 # Fixed-width UTC stamps sort lexicographically, which is what makes "keep the
 # newest N" a name sort rather than a filesystem-metadata sort.
@@ -304,6 +309,9 @@ class Command(BaseCommand):
                 f"Pruned {len(removed)} older dump(s), keeping the newest "
                 f"{keep}: {', '.join(removed)}"
             )
+        # The age alert watches the store's own database, not other aliases.
+        if alias == "default":
+            self._record_success(destination.name)
         self.stdout.write(
             self.style.SUCCESS(
                 "Backup complete. To restore, follow "
@@ -312,6 +320,17 @@ class Command(BaseCommand):
                 "and verified with manage.py restore_drill."
             )
         )
+
+    def _record_success(self, name):
+        try:
+            AuditEvent.record(BACKUP_SUCCEEDED_EVENT, detail={"artifact": name})
+        except Exception:
+            # The dump is good either way; the age alert covers a lost record.
+            logger.exception("backup succeeded but could not be recorded")
+            self.stderr.write(
+                "Backup kept, but its success could not be recorded: the "
+                "backup age alert may fire."
+            )
 
     def _connection(self, alias):
         """The configured connection entry for ``alias``, read from `settings.DATABASES` so it cannot disagree with the parser the app connects with."""

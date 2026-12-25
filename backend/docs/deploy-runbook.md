@@ -1117,14 +1117,47 @@ backup for backups you intend to verify with the drill. Until then, restore
 these dumps manually per `runbook-incident-recovery.md` §3a and verify the row
 counts yourself; do not treat them as drill-verified.
 
+### Backup age alert
+
+Each successful `backup_db` of the default database writes a
+`staff.backup_succeeded` audit event. The worker's notification drain mails
+`ALERT_RECIPIENTS` "Database backup is out of date" when the newest one is older
+than 26 hours, or when there is none and the first order is older than that.
+It repeats at most every 6 hours (longer if `ALERT_COOLDOWN_SECONDS` is) until
+a backup succeeds. Staff see `backup_age_hours` on `/api/v1/admin/health/`;
+`/health/` is unaffected.
+
+- When it fires, read the cron log and run `scripts/backup.sh` by hand.
+- After restoring a dump it can fire until the next backup runs.
+- Only `backup_db` records. The `pg_dump` fallback above does not.
+- `BACKUP_ALERT_MAX_AGE_HOURS` changes the age. `0` turns the alert off, for a
+  store backed up elsewhere (e.g. managed PostgreSQL). Set it in `.env` and
+  recreate the worker.
+- It does **not** show that an off-server copy exists.
+
+### Copy to another server
+
+The product does not do this. Schedule it yourself after `backup.sh`, for
+example with [rclone](https://rclone.org/) and a remote of your own:
+
+```cron
+# 03:30 daily, after the 02:30 backup.
+30 3 * * * rclone copy /srv/cartwright-store/backups offsite:cartwright-backups >> /var/log/cartwright-store-backup.log 2>&1
+```
+
+Dumps hold customer data: encrypt them (an rclone `crypt` remote, or `gpg`
+before upload) and keep the key off this host. `rclone copy` does not delete,
+so set retention on the far side. Regularly fetch a copy back and run
+`restore_drill --from-backup` on it.
+
 ### What this does and does not cover
 
 - **Volume.** The dumps live on the deploy host's disk (or a mounted volume).
   A host loss loses them. Copy them off-host on the same cadence - object
   storage, a second region, a NAS - and treat that copy as the backup of
   record. Nothing in this repository automates the off-host copy, because a
-  bucket name and credentials are deployment facts; this section does not
-  claim otherwise.
+  bucket name and credentials are deployment facts: the product does not make
+  an off-server copy, see "Copy to another server" below.
 - **Verification.** A backup that has never been restored is an assumption.
   `manage.py restore_drill --from-backup <dump>` restores the actual artifact
   with `pg_restore` into an ephemeral database and verifies every table and
