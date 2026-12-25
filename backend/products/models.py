@@ -1,6 +1,6 @@
 import logging
 import os
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -1355,6 +1355,9 @@ class StockReservation(models.Model):
         CONVERTED = "converted", "Converted"
         RELEASED = "released", "Released"
         EXPIRED = "expired", "Expired"
+
+    # COD cash lands days later: its hold ends with the order, never by TTL.
+    ORDER_LIFETIME_EXPIRY = datetime(9999, 1, 1, tzinfo=UTC)
 
     product = models.ForeignKey(
         Product,
