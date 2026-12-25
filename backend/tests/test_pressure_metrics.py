@@ -29,6 +29,7 @@ from common import db_metrics, metrics, metrics_store, pressure
 from common.admission import AdmissionController
 from common.breaker import CircuitBreaker
 from common.connection_budget import Budget
+from common.metrics_http import MetricsMiddleware
 from common.models import NotificationOutbox
 from config import gunicorn_conf
 from ops import pressure_collect
@@ -445,6 +446,16 @@ class AdmissionCounterTests(SimpleTestCase):
         self.assertEqual(count() - before, 1)
         gate.release(money[0])
         payer.join(5)
+
+
+class PagedSeriesTests(SimpleTestCase):
+    def test_admitted_money_requests_exist_at_zero_from_the_start(self):
+        metrics.ADMITTED.clear()
+        MetricsMiddleware(lambda request: None)
+        value = metrics.REGISTRY.get_sample_value(
+            "cartwright_admission_admitted_total", {"class": "money"}
+        )
+        self.assertEqual(value, 0)
 
 
 class DbCounterTests(SimpleTestCase):
