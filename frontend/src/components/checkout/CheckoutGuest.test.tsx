@@ -4,7 +4,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api";
-import { loadAttempt, saveAttempt, setGuestToken } from "@/lib/guest-token";
+import {
+  loadAttempt,
+  markPaymentOpened,
+  saveAttempt,
+  setGuestToken,
+} from "@/lib/guest-token";
 import { templateConfig } from "@/lib/template.config";
 import CheckoutView from "./CheckoutView";
 
@@ -16,9 +21,15 @@ const mocks = vi.hoisted(() => ({
   fetchGuestOrder: vi.fn(),
   replace: vi.fn(),
   launcher: vi.fn(),
+  apiFetch: vi.fn(),
   items: [] as unknown[],
+  cartCoupon: null as string | null,
 }));
 
+vi.mock("@/lib/api", async (original) => ({
+  ...(await original<typeof import("@/lib/api")>()),
+  apiFetch: mocks.apiFetch,
+}));
 vi.mock("@/lib/orders-api", () => ({
   checkout: mocks.checkout,
   fetchCodQuote: mocks.fetchCodQuote,
@@ -27,7 +38,7 @@ vi.mock("@/lib/orders-api", () => ({
 vi.mock("@/lib/auth", () => ({ useAuth: () => ({ status: "anonymous" }) }));
 vi.mock("@/lib/use-cart", () => ({
   useCart: () => ({
-    data: { id: 1, items: mocks.items, coupon_code: null },
+    data: { id: 1, items: mocks.items, coupon_code: mocks.cartCoupon },
     isPending: false,
     isError: false,
   }),
@@ -49,8 +60,20 @@ const DETAILS = {
   pincode: "400001",
 };
 vi.mock("./AddressForm", () => ({
-  default: ({ onSubmit }: { onSubmit: (d: unknown) => void }) => (
-    <button data-testid="continue-details" onClick={() => onSubmit(DETAILS)} />
+  default: ({
+    onSubmit,
+    onDestinationBlur,
+  }: {
+    onSubmit: (d: unknown) => void;
+    onDestinationBlur: (d: unknown) => void;
+  }) => (
+    <button
+      data-testid="continue-details"
+      onClick={() => {
+        onDestinationBlur(DETAILS);
+        onSubmit(DETAILS);
+      }}
+    />
   ),
 }));
 vi.mock("../cart/CouponForm", () => ({
@@ -135,6 +158,8 @@ beforeEach(() => {
   sessionStorage.clear();
   (templateConfig.featureFlags as { guestCheckout: boolean }).guestCheckout = true;
   mocks.items = [LINE];
+  mocks.cartCoupon = null;
+  mocks.apiFetch.mockRejectedValue(new TypeError("offline"));
   mocks.fetchCodQuote.mockResolvedValue({ total: "1050.00", currency: "INR" });
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   container = document.createElement("div");
@@ -143,6 +168,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   act(() => root.unmount());
   container.remove();
 });
@@ -175,6 +201,44 @@ describe("guest checkout", () => {
     expect(q("payment-launcher")).toBeNull();
     expect(container.textContent).toContain("is still waiting for payment");
     expect(mocks.checkout).not.toHaveBeenCalled();
+  });
+
+  it("offers no way back once a payment window opened, even after a reload", async () => {
+    setGuestToken("tok-1");
+    markPaymentOpened("ORD-2026-000007");
+    mocks.fetchGuestOrder.mockResolvedValue(placed());
+    await mount();
+    expect(q("payment-launcher")).not.toBeNull();
+    expect(q("change-details")).toBeNull();
+  });
+
+  it("withdraws the way back as the payment window opens", async () => {
+    setGuestToken("tok-1");
+    mocks.fetchGuestOrder.mockResolvedValue(placed());
+    await mount();
+    expect(q("change-details")).not.toBeNull();
+    await act(async () => {
+      mocks.launcher.mock.lastCall![0].onWindowOpen();
+    });
+    expect(q("change-details")).toBeNull();
+  });
+
+  it.each([
+    ["holds garbage", () => sessionStorage.setItem("aurel.payment-opened", "{")],
+    [
+      "refuses writes",
+      () =>
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+          throw new DOMException("full", "QuotaExceededError");
+        }),
+    ],
+  ])("offers no way back when storage %s", async (_, breakStorage) => {
+    setGuestToken("tok-1");
+    mocks.fetchGuestOrder.mockResolvedValue(placed());
+    breakStorage();
+    await mount();
+    expect(q("payment-launcher")).not.toBeNull();
+    expect(q("change-details")).toBeNull();
   });
 
   it("offers no way back from an order just placed", async () => {
@@ -285,5 +349,71 @@ describe("guest checkout", () => {
     await mount();
     expect(container.querySelector('a[href="/orders/guest"]')).not.toBeNull();
     expect(container.querySelector('a[href="/orders"]')).toBeNull();
+  });
+});
+
+describe("the estimated total", () => {
+  const total = () =>
+    container.querySelector("aside")!.textContent!.match(
+      /Estimated Total(₹[\d,.]+)/,
+    )?.[1];
+  const note = () => q("estimate-note")?.textContent ?? "";
+  const options = (...amounts: [string, boolean?][]) =>
+    mocks.apiFetch.mockResolvedValue({
+      options: amounts.map(([amount, free = false], i) => ({
+        method: `m${i}`,
+        name: `M${i}`,
+        amount,
+        free_shipping: free,
+      })),
+    });
+  const review = async () => {
+    await mount();
+    await click("continue-details");
+  };
+
+  it("adds the quoted delivery to the items, exactly", async () => {
+    mocks.items = [
+      { ...LINE, quantity: 3, product: { ...LINE.product, price: "0.10" } },
+    ];
+    options(["0.20"]);
+    await review();
+    expect(total()).toBe("₹0.50");
+    expect(note()).not.toContain("Delivery is not included");
+    expect(note()).toContain("with any tax or offer");
+  });
+
+  it.each([
+    ["free delivery", () => options(["49.00", true])],
+    ["pickup at no charge", () => options(["0.00"])],
+    ["no delivery configured", () => options()],
+  ])("adds nothing for %s", async (_, arrange) => {
+    arrange();
+    await review();
+    expect(total()).toBe("₹1,000.00");
+    expect(note()).not.toContain("Delivery is not included");
+  });
+
+  it("says delivery is missing until it is quoted", async () => {
+    await review();
+    expect(total()).toBe("₹1,000.00");
+    expect(note()).toContain("Delivery is not included yet.");
+  });
+
+  it("says a coupon is not in the figure", async () => {
+    options(["49.00"]);
+    mocks.cartCoupon = "SAVE10";
+    await review();
+    expect(total()).toBe("₹1,049.00");
+    expect(note()).toContain("Your coupon is not included");
+  });
+
+  it("shows the server's COD total alone, without adding delivery again", async () => {
+    options(["49.00"]);
+    mocks.fetchCodQuote.mockResolvedValue({ total: "1099.00", currency: "INR" });
+    await review();
+    await click("payment-method-cod");
+    expect(total()).toBe("₹1,099.00");
+    expect(q("estimate-note")).toBeNull();
   });
 });

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { ApiError } from "@/lib/api";
+import { markPaymentOpened } from "@/lib/guest-token";
 import { createPayment, verifyPayment } from "@/lib/orders-api";
 import { loadRazorpay } from "@/lib/razorpay";
 import { site } from "@/lib/site";
@@ -34,12 +35,14 @@ export default function PaymentLauncher({
   contact,
   buttonLabel,
   guest = false,
+  onWindowOpen,
 }: {
   order: Order;
   contact: PaymentContact;
   buttonLabel?: string;
   /** Pays with the held guest order token; links avoid account pages. */
   guest?: boolean;
+  onWindowOpen?: () => void;
 }) {
   const orderHref = guest ? "/orders/guest" : `/orders/${order.id}`;
   const router = useRouter();
@@ -99,6 +102,8 @@ export default function PaymentLauncher({
           kind: "working",
           label: "Complete the payment in the secure window.",
         });
+        markPaymentOpened(order.order_number);
+        onWindowOpen?.();
         rzp.open();
       })
       .catch((err: unknown) => {
