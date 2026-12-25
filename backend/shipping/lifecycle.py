@@ -410,7 +410,7 @@ def _rto_terminal(shipment):
 
 def _decrement_cod_sale_stock(
     order,
-    reference,
+    shipment,
     *,
     actor=None,
     reason=StockMovement.Reason.SALE,
@@ -426,6 +426,8 @@ def _decrement_cod_sale_stock(
     probes before any second decrement. Returns the names of the lines
     whose stock could not be taken.
     """
+    # Staff can deliver an order that has no parcel.
+    reference = shipment.tracking_number if shipment else f"order-{order.pk}"
     note = f"{prefix}:{reference}"
     short: list[str] = []
     names: dict[tuple[int, int | None], str] = {}
@@ -495,7 +497,7 @@ def _end_cod_holds(order, status):
     )
 
 
-def _record_cod_collection_side_effects(order, reference, actor):
+def _record_cod_collection_side_effects(order, shipment, actor):
     """The sale-commit bookkeeping collection owes and capture normally pays.
 
     ``commit_order_sale`` cannot run here: its stock/coupon refusals would roll
@@ -503,7 +505,7 @@ def _record_cod_collection_side_effects(order, reference, actor):
     cod_pending->cod_collected transition, so replays cannot repeat it.
     """
     consume_sold_lines(order)
-    short = _decrement_cod_sale_stock(order, reference, actor=actor)
+    short = _decrement_cod_sale_stock(order, shipment, actor=actor)
     _end_cod_holds(order, StockReservation.Status.CONVERTED)
     if order.coupon_id is not None:
         coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
@@ -552,7 +554,7 @@ def lock_for_cod_delivery(orders):
     list(Coupon.objects.select_for_update().filter(pk__in=coupon_ids).order_by("pk"))
 
 
-def collect_cod_on_delivery(order, *, actor=None, reference=None):
+def collect_cod_on_delivery(order, *, actor=None, shipment=None):
     """Record the cash of a delivered COD order as received, exactly once.
 
     The caller holds the order lock and passes the row read under it. Returns
@@ -561,9 +563,7 @@ def collect_cod_on_delivery(order, *, actor=None, reference=None):
     if order.payment_status != "cod_pending":
         return []
     _set_cod_payment_status(order, "cod_collected")
-    return _record_cod_collection_side_effects(
-        order, reference or f"order-{order.pk}", actor
-    )
+    return _record_cod_collection_side_effects(order, shipment, actor)
 
 
 def collect_cod_for_parcel(shipment, *, actor):
@@ -624,9 +624,7 @@ def _apply_cod_scan_outcome(shipment, carrier_status, *, actor=None):
             _park_cod_multi_parcel(order, shipment, carrier_status, collectables)
             return
     if carrier_status == "delivered":
-        return collect_cod_on_delivery(
-            order, actor=actor, reference=shipment.tracking_number
-        )
+        return collect_cod_on_delivery(order, actor=actor, shipment=shipment)
     if carrier_status == "exception":
         _flag_cod_qc_hold(shipment)
         return
@@ -651,10 +649,7 @@ def _apply_cod_scan_outcome(shipment, carrier_status, *, actor=None):
             order=order, reason=StockMovement.Reason.SALE
         ).exists():
             _decrement_cod_sale_stock(
-                order,
-                shipment.tracking_number,
-                reason=StockMovement.Reason.CORRECTION,
-                prefix="cod-qc",
+                order, shipment, reason=StockMovement.Reason.CORRECTION, prefix="cod-qc"
             )
         _end_cod_holds(order, StockReservation.Status.CONVERTED)
 
