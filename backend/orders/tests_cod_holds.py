@@ -3,6 +3,7 @@
 import threading
 import time
 from datetime import timedelta
+from io import StringIO
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -13,7 +14,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from common.testing import ApiSettings, ApiTestCase
-from orders.models import Order
+from orders.models import Order, OrderItem
+from orders.views.checkout import _mint_order_reservations
 from products.models import (
     Product,
     ProductVariant,
@@ -132,6 +134,7 @@ class CodHoldTests(_Shop, ApiTestCase):
 
     def test_delivery_takes_the_stock_once_and_converts_the_hold(self):
         order = self._cod_order()
+        self.make_variant(product=self.product, name="Other", stock=5)
         parcel = self._parcel(order)
         with later():
             self._scan(parcel, "delivered", "delivered", "rto")
@@ -144,6 +147,22 @@ class CodHoldTests(_Shop, ApiTestCase):
             ).count(),
             1,
         )
+
+    def test_two_variants_of_one_product_are_each_taken_once(self):
+        order = self._cod_order()
+        other = self.make_variant(product=self.product, name="Other", stock=5)
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            variant=other,
+            product_name=self.product.name,
+            price=self.product.price,
+            quantity=2,
+            subtotal=self.product.price * 2,
+        )
+        self._scan(self._parcel(order), "delivered")
+        other.refresh_from_db()
+        self.assertEqual((self._stock(), other.stock), (0, 3))
 
     def test_cancel_frees_the_unit_once(self):
         order = self._cod_order()
@@ -192,6 +211,55 @@ class CodHoldTests(_Shop, ApiTestCase):
             [(StockMovement.Reason.CORRECTION, -1, "cod-qc:COD-HOLD-1")],
         )
 
+    def test_another_orders_sale_does_not_cancel_the_qc_write_off(self):
+        self.variant.stock = 2
+        self.variant.save(update_fields=["stock"])
+        delivered = self._cod_order()
+        self._scan(self._parcel(delivered, "COD-SOLD"), "delivered")
+        refused = self._cod_order()
+        self._scan(self._parcel(refused), "exception", "rto")
+        self.assertEqual(self._stock(), 0)
+
+    def test_a_qc_write_off_with_no_stock_logs_it_and_ends_the_hold(self):
+        order = self._cod_order()
+        parcel = self._parcel(order)
+        self.variant.stock = 0
+        self.variant.save(update_fields=["stock"])
+        with self.assertLogs("shipping.lifecycle", level="ERROR") as logs:
+            self._scan(parcel, "exception", "rto")
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            [
+                f"COD stock decrement failed for order {order.pk} (shipment "
+                f"COD-HOLD-1, product {self.product.pk} variant {self.variant.pk}); "
+                "the scan stands, stock needs review"
+            ],
+        )
+        self.assertEqual(self._holds(order), [CONVERTED])
+
+    def test_a_retried_mint_keeps_the_cod_expiry_and_the_hold(self):
+        order = self._cod_order()
+        lines = list(order.items.all())
+        buyer = self.make_user("retry-buyer")
+        for variant in (None, self.variant):
+            with self.subTest(stored_variant=variant):
+                order.stock_reservations.update(
+                    variant=variant, status=EXPIRED, expires_at=timezone.now()
+                )
+                _mint_order_reservations(order, lines, buyer)
+                hold = order.stock_reservations.get()
+                self.assertEqual(
+                    (hold.variant, hold.quantity, hold.status, hold.expires_at),
+                    (self.variant, 1, HELD, StockReservation.ORDER_LIFETIME_EXPIRY),
+                )
+        order.stock_reservations.all().delete()
+        _mint_order_reservations(order, lines, buyer)
+        hold = order.stock_reservations.get()
+        self.assertEqual(
+            (hold.owner, hold.variant, hold.quantity, hold.expires_at),
+            (buyer, self.variant, 1, StockReservation.ORDER_LIFETIME_EXPIRY),
+        )
+
     def _old_order(self, *, hold=HELD):
         """A COD order as placed before this rule: a TTL hold, long lapsed."""
         order = self._cod_order()
@@ -208,12 +276,34 @@ class CodHoldTests(_Shop, ApiTestCase):
                 Order.objects.all().delete()
                 order = self._old_order(hold=state)
                 self.assertEqual(self._available(), 1)
+                out = StringIO()
                 with self.assertNoLogs("orders.inventory", level="ERROR"):
+                    call_command("expire_reservations", stdout=out)
                     sweep()
-                    sweep()
+                self.assertIn(
+                    "expire_reservations: restored 1 COD hold(s).\n", out.getvalue()
+                )
                 self.assertEqual(self._holds(order), [HELD])
                 with later(minutes=60 * 24 * 365):
                     self.assertEqual(self._available(), 0)
+
+    def test_the_sweep_restores_a_hold_on_a_product_without_variants(self):
+        order = self._old_order()
+        order.stock_reservations.update(variant=None)
+        order.items.update(variant=None)
+        ProductVariant.objects.filter(pk=self.variant.pk).delete()
+        sweep()
+        self.assertEqual(self._holds(order), [HELD])
+
+    def test_the_sweep_does_not_revive_an_ended_hold(self):
+        order = self._cod_order()
+        for state in (RELEASED, CONVERTED):
+            with self.subTest(state=state):
+                order.stock_reservations.update(
+                    status=state, expires_at=timezone.now() - timedelta(days=2)
+                )
+                sweep()
+                self.assertEqual(self._holds(order), [state])
 
     def test_the_sweep_leaves_ended_cod_orders_alone(self):
         order = self._old_order(hold=EXPIRED)
@@ -222,6 +312,7 @@ class CodHoldTests(_Shop, ApiTestCase):
             {"payment_status": "cod_collected"},
             {"payment_status": "cod_refused"},
             {"payment_method": "prepaid", "payment_status": "pending"},
+            {"payment_method": "prepaid"},
         ):
             with self.subTest(**changes):
                 models.QuerySet(Order).filter(pk=order.pk).update(
@@ -240,9 +331,16 @@ class CodHoldTests(_Shop, ApiTestCase):
         second = self._old_order()
         with self.assertLogs("orders.inventory", level="ERROR") as logs:
             sweep()
-        self.assertEqual(len(logs.output), 1, logs.output)
-        self.assertIn(f"order {second.pk} ", logs.output[0])
-        self.assertIn("short by 1", logs.output[0])
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            [
+                f"COD order {second.pk} has no stock left for product "
+                f"{self.product.pk} variant {self.variant.pk}: short by 1 "
+                "(operator review)"
+            ],
+        )
+        with self.assertNoLogs("orders.inventory", level="ERROR"):
+            sweep()
         self.assertEqual(self._holds(first) + self._holds(second), [HELD, HELD])
 
 
@@ -299,8 +397,11 @@ class CodHoldRaceTests(_Shop, TransactionTestCase):
         self.assertEqual(Order.objects.count(), 1)
 
     def test_the_restore_waits_for_a_cancel_and_leaves_its_order_alone(self):
+        self.variant.stock = 2
+        self.variant.save(update_fields=["stock"])
         order = self._cod_order()
-        order.stock_reservations.update(
+        untouched = self._cod_order()
+        StockReservation.objects.update(
             status=EXPIRED, expires_at=timezone.now() - timedelta(days=2)
         )
         with transaction.atomic():
@@ -312,6 +413,7 @@ class CodHoldRaceTests(_Shop, TransactionTestCase):
         threads[0].join(timeout=30)
         self.assertEqual(errors, [])
         self.assertEqual(self._holds(order), [EXPIRED])
+        self.assertEqual(self._holds(untouched), [HELD])
 
     def test_the_restore_waits_for_a_checkout_holding_the_product(self):
         order = self._cod_order()

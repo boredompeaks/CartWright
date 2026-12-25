@@ -5,6 +5,7 @@ from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import JsonResponse
 from django.shortcuts import render
+from django.utils import timezone
 from django.utils.dateparse import parse_date
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
@@ -18,7 +19,7 @@ from config.openapi import ERROR_ENVELOPE_REF
 from orders.models import Order
 from products.models import StockMovement
 
-from .alerts import check_payment_failure_spike
+from .alerts import check_payment_failure_spike, last_backup_at
 from .models import SiteSettings
 from .services import (
     check_stock_alerts,
@@ -154,9 +155,15 @@ _HEALTH_DETAIL_SCHEMA = {
 @permission_classes([HasReportsRead])
 def health_detail(request):
     """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""
+    health = get_health()
+    # Staff only and never part of ``status``; absent until a first backup.
+    last = last_backup_at() if health["checks"]["database"] else None
+    if last is not None:
+        age = timezone.now() - last
+        health["checks"]["backup_age_hours"] = int(age.total_seconds() // 3600)
     return Response(
         {
-            **get_health(),
+            **health,
             "admission": admission_snapshot(),
             "pressure": pressure.current(),
             "connection_budget": connection_budget_detail(),

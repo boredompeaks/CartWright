@@ -967,6 +967,9 @@ ACCOUNT_CHALLENGE_MAX_AGE = _env_int("ACCOUNT_CHALLENGE_MAX_AGE", 300)
 # Comma-separated admin mailboxes; empty disables alerts.
 ALERT_RECIPIENTS = os.getenv("ALERT_RECIPIENTS", "")
 
+# Alert when the last recorded backup_db success is older than this; 0 disables.
+BACKUP_ALERT_MAX_AGE_HOURS = _env_int("BACKUP_ALERT_MAX_AGE_HOURS", 26)
+
 # DRF throttles keep history on the default alias, and LocMemCache is
 # per-process, so N workers kept N windows. A declared REDIS_URL switches the
 # alias to Redis; the alerts alias keeps a shared file cache either way. Under
