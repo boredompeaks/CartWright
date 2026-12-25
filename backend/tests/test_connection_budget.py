@@ -90,9 +90,7 @@ class PlanTests(SimpleTestCase):
                 ):
                     with self.assertLogs(budget_module.logger, "WARNING") as logs:
                         budget_module.compute_budget({})
-                (line,) = [
-                    out for out in logs.output if out.startswith("WARNING")
-                ]
+                (line,) = [out for out in logs.output if out.startswith("WARNING")]
                 self.assertIn(f"only {threads} web threads", line)
                 self.assertIn("too few database connections are free", line)
 
