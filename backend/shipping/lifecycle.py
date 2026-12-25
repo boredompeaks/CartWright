@@ -584,9 +584,12 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
     else:
         # Goods awaiting inspection leave sellable stock; staff add back what
         # passes with a stock adjustment.
-        _decrement_cod_sale_stock(
-            order, shipment, reason=StockMovement.Reason.CORRECTION, prefix="cod-qc"
-        )
+        if not StockMovement.objects.filter(
+            order=order, reason=StockMovement.Reason.SALE
+        ).exists():
+            _decrement_cod_sale_stock(
+                order, shipment, reason=StockMovement.Reason.CORRECTION, prefix="cod-qc"
+            )
         _end_cod_holds(order, StockReservation.Status.CONVERTED)
 
 
