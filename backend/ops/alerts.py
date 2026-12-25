@@ -13,7 +13,7 @@ from django.utils import timezone
 
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
-from orders.models import PaymentEvent
+from orders.models import Order, PaymentEvent
 from orders.state import WEBHOOK_EVENT_CAPTURED
 
 # Dedicated channel so deployments can route alert output independently.
@@ -38,6 +38,13 @@ NOTIFICATION_INTENT_PERSIST_FAILURE = "notification_intent_persist_failure"
 # bounded sample so one huge backlog cannot build an unbounded mail body.
 NOTIFICATION_BACKLOG_LINE_LIMIT = 20
 STRANDED_CAPTURE = "stranded_capture"
+BACKUP_STALE = "backup_stale"
+
+# The audit trail is the record: every container reads it, and a restored dump
+# holds only successes older than itself. "staff." gives it an audit category.
+BACKUP_SUCCEEDED_EVENT = "staff.backup_succeeded"
+# The check runs every drain tick; the default cooldown would mail all day.
+BACKUP_STALE_COOLDOWN_SECONDS = 6 * 60 * 60
 
 
 def _recipients():
@@ -80,7 +87,7 @@ def _in_cooldown(alert_key):
     return False
 
 
-def _send(alert_key, context, subject, cooldown_key=None):
+def _send(alert_key, context, subject, cooldown_key=None, cooldown_seconds=None):
     """One cooldown-checked send through the single email path.
 
     Returns True when a mail actually left (test/observability seam);
@@ -111,6 +118,11 @@ def _send(alert_key, context, subject, cooldown_key=None):
                 sent = True
             except Exception:
                 logger.exception("alert %s send to %s failed", alert_key, recipient)
+        # Only a delivered mail earns the longer window; a failed send retries.
+        if sent and cooldown_seconds:
+            caches["alerts"].set(
+                f"alerts:cooldown:{effective_key}", True, timeout=cooldown_seconds
+            )
     except Exception:
         # Log-only: the alert must never break the flow that detected the problem.
         logger.exception("alert %s dispatch failed", alert_key)
@@ -535,6 +547,47 @@ def check_notification_backlog(now=None):
         dead_outbox=dead_outbox_count,
         dead_intents=dead_intent_count,
         dead_lines=dead_lines,
+    )
+
+
+def last_backup_at():
+    """When backup_db last succeeded, or None if it never has."""
+    return (
+        AuditEvent.objects.filter(event_type=BACKUP_SUCCEEDED_EVENT)
+        .order_by("-created_at")
+        .values_list("created_at", flat=True)
+        .first()
+    )
+
+
+def check_backup_age(now=None):
+    """Alert when the last good backup is too old; True when a mail left.
+
+    With none recorded, the oldest order says how long the store has been live,
+    so a new install stays quiet.
+    """
+    hours = settings.BACKUP_ALERT_MAX_AGE_HOURS
+    if hours <= 0 or settings.DEBUG or not _recipients():
+        return False
+    cutoff = (now or timezone.now()) - timedelta(hours=hours)
+    last = last_backup_at()
+    if last is None:
+        live_since = (
+            Order.objects.order_by("created_at")
+            .values_list("created_at", flat=True)
+            .first()
+        )
+        if live_since is None or live_since >= cutoff:
+            return False
+    elif last >= cutoff:
+        return False
+    return _send(
+        BACKUP_STALE,
+        {"last_backup_at": last, "max_age_hours": hours},
+        "Database backup is out of date",
+        cooldown_seconds=max(
+            BACKUP_STALE_COOLDOWN_SECONDS, settings.ALERT_COOLDOWN_SECONDS
+        ),
     )
 
 

@@ -16,7 +16,12 @@ from django.core.checks import Error, register
 
 from common import notifications
 
-from .alerts import _recipients, check_notification_backlog, dead_letter_alert
+from .alerts import (
+    _recipients,
+    check_backup_age,
+    check_notification_backlog,
+    dead_letter_alert,
+)
 from .services import check_integration_health
 from .tasks import queue_notification_persist_failure_alert
 
@@ -32,6 +37,7 @@ notifications.register_persist_failure_hook(queue_notification_persist_failure_a
 # stays side-effect-free. Registration lives here, not in common.
 notifications.register_post_drain_hook(check_notification_backlog)
 notifications.register_post_drain_hook(check_integration_health)
+notifications.register_post_drain_hook(check_backup_age)
 
 # The app's two non-deployed environment names (the same allowlist seed_demo
 # refuses outside of). Kept local: importing a management command from an app
