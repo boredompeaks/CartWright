@@ -49,12 +49,13 @@ Rules every change is held to. Much of the tree predates them: when you touch a 
 
 Money-path writers acquire row locks left to right, never a left row while holding a right one:
 
-`User -> Cart -> Order -> cart items -> Product -> ProductVariant -> Coupon -> ShippingRate -> ShippingMethod`
+`User -> Cart -> Order -> Product -> ProductVariant -> cart items -> Coupon -> ShippingRate -> ShippingMethod`
 
 Order-owned children follow their order: `Order -> Refund / ReturnRequest`. The `Shipment` pair runs the other way: every parcel writer locks `Shipment` before `Order` (`shipping.lifecycle.sync_order_status`, `shipping.admin`), because a carrier scan is driven by the parcel and only then syncs its order - never take `Order` and then wait for a `Shipment` row.
 
 - Tax policy saves serialise on the advisory lock in `TaxPolicy.clean`, taken before any policy or rate row is written.
 - A newly inserted row is not an existing-row lock, but every row its foreign keys reference is locked before the insert. PostgreSQL runs Django's deferred FK checks at COMMIT and takes KEY SHARE on the parent, so an unheld parent becomes a lock acquired after every row lock the transaction already took.
+- Cart items come after products because a product or variant delete cascades into them; the sign-in merge and cart cleanup lock products and variants `FOR KEY SHARE`, so a sale does not block them. A sale takes no cart lock: its cleanup runs after commit (`cart.services.run_sale_cleanup`). Sign-in and that cleanup wait at most `CART_LOCK_WAIT_MS`, below `deadlock_timeout`, then leave the work for later, so they give way to any writer. A guest cart's advisory lock is taken just before its row, by every write and by the sign-in that reserves the cart for an account (`cart.services.locked_cart`).
 - Lock product sets by ascending pk, products before variants (`orders.inventory.lock_product_rows`).
 - A joined `select_for_update()` locks every joined table; pass `of=("self",)` when only the driving row is protected (`shipping.pricing`).
 - The user row is outermost when a transaction locks it (`orders.locking.lock_user`), because idempotency writers hold it while they probe orders and captures check their audit rows' user FK at COMMIT.

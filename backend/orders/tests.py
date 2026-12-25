@@ -27,7 +27,7 @@ from rest_framework.settings import api_settings
 from rest_framework.test import APIClient
 from rest_framework.throttling import ScopedRateThrottle
 
-from cart.models import Cart, CartItem
+from cart.models import Cart, CartClaim, CartItem
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.money import to_minor_units
@@ -1437,9 +1437,10 @@ class VerifyPaymentTests(OrderTestBase):
             "razorpay_payment_id": "pay_OK123",
             "razorpay_signature": "sig",
         }
-        res = self.client.post(
-            "/api/v1/store/orders/payment/verify/", payload, format="json"
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/v1/store/orders/payment/verify/", payload, format="json"
+            )
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["status"], "confirmed")
@@ -1468,9 +1469,11 @@ class VerifyPaymentTests(OrderTestBase):
         self.auth(self.token)
 
         _client_mock, order, payload = self._prepare_paid_setup()
-        res = self.client.post(
-            "/api/v1/store/orders/payment/verify/", payload, format="json"
-        )
+        CartClaim.objects.filter(order=order).delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/v1/store/orders/payment/verify/", payload, format="json"
+            )
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(legacy.items.count(), 0)
@@ -1555,9 +1558,10 @@ class VerifyPaymentTests(OrderTestBase):
         }
         no_cookie = self.fresh_client()
         no_cookie.credentials(HTTP_AUTHORIZATION=f"Bearer {self.token}")
-        res = no_cookie.post(
-            "/api/v1/store/orders/payment/verify/", payload, format="json"
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = no_cookie.post(
+                "/api/v1/store/orders/payment/verify/", payload, format="json"
+            )
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
@@ -5121,7 +5125,8 @@ class CartOrderCaptureClearTests(OrderTestBase):
         cart = self._account_cart()
         self.assertEqual(cart.items.count(), 1)
 
-        commit_order_sale(order)
+        with self.captureOnCommitCallbacks(execute=True):
+            commit_order_sale(order)
 
         cart.refresh_from_db()
         self.assertEqual(cart.items.count(), 0)
@@ -5134,7 +5139,8 @@ class CartOrderCaptureClearTests(OrderTestBase):
     def test_a_replayed_capture_does_not_reclear_the_cart(self):
         order = self.create_order()
         cart = self._account_cart()
-        commit_order_sale(order)
+        with self.captureOnCommitCallbacks(execute=True):
+            commit_order_sale(order)
         order.payment_status = "captured"
         order.save(update_fields=["payment_status"])
         extra = self.make_product(name="Post-buy Extra", price="10.00", stock=3)
@@ -5209,7 +5215,10 @@ class CartOrderCaptureClearTests(OrderTestBase):
             subtotal=Decimal("1000.00"),
         )
         cart = Cart.objects.create(session_id="session-webhook-cart-clear")
-        CartItem.objects.create(cart=cart, product=product, quantity=2)
+        # Placed before cart claims were recorded: its lines predate it.
+        CartItem.objects.create(
+            cart=cart, product=product, quantity=2, created_at=order.created_at
+        )
         cart.order = order
         cart.save(update_fields=["order"])
 
@@ -5238,13 +5247,14 @@ class CartOrderCaptureClearTests(OrderTestBase):
         ).hexdigest()
 
         with override_settings(RAZORPAY_WEBHOOK_SECRET=self.WEBHOOK_SECRET):
-            res = self.client.post(
-                "/api/v1/webhooks/razorpay/",
-                data=payload,
-                content_type="application/json",
-                HTTP_X_RAZORPAY_EVENT_ID="evt_CARTCLEAR",
-                HTTP_X_RAZORPAY_SIGNATURE=signature,
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.client.post(
+                    "/api/v1/webhooks/razorpay/",
+                    data=payload,
+                    content_type="application/json",
+                    HTTP_X_RAZORPAY_EVENT_ID="evt_CARTCLEAR",
+                    HTTP_X_RAZORPAY_SIGNATURE=signature,
+                )
 
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -5283,7 +5293,8 @@ class CartOrderCaptureClearTests(OrderTestBase):
         # Checkout still does not clear: cleanup is capture's job.
         self.assertEqual(cart.items.count(), 1)
 
-        commit_order_sale(order)
+        with self.captureOnCommitCallbacks(execute=True):
+            commit_order_sale(order)
 
         cart.refresh_from_db()
         self.assertEqual(cart.items.count(), 0)

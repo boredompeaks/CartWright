@@ -477,7 +477,6 @@ def _record_cod_collection_side_effects(order, shipment):
     back a scan that already happened at the door. Runs only on the
     cod_pending->cod_collected transition, so replays cannot repeat it.
     """
-    # Cart lines first: docs/conventions.md, "Lock order".
     consume_sold_lines(order)
     _decrement_cod_sale_stock(order, shipment)
     if order.coupon_id is not None:

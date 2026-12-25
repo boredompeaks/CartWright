@@ -769,6 +769,10 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
         "task": "orders.tasks.heal_stranded_captures",
         "schedule": _interval_schedule(CELERY_BEAT_STRAND_HEAL_SECONDS),
     },
+    "drain_sale_cleanups": {
+        "task": "cart.tasks.drain_sale_cleanups",
+        "schedule": _interval_schedule(60),
+    },
     # Read-only detector only (#86/#115 residual): no compensation writer is
     # scheduled or implied; divergences alert via ops.alerts as before.
     "reconcile_payments": {
@@ -1098,6 +1102,11 @@ CATALOGUE_FACETS_DEADLINE_MS = _env_positive_int("CATALOGUE_FACETS_DEADLINE_MS",
 # Duplicate checkout submissions collapse onto the still-payable pending order
 # with the identical payload inside this window.
 CHECKOUT_DEDUP_WINDOW_SECONDS = _env_int("CHECKOUT_DEDUP_WINDOW_SECONDS", 300)
+
+# How long sign-in and after-capture cart work waits for a row before leaving it
+# to a later request or the beat drain. Keep below Postgres' deadlock_timeout,
+# so these always give way instead of picking a deadlock victim.
+CART_LOCK_WAIT_MS = _env_positive_int("CART_LOCK_WAIT_MS", 150)
 
 # Rows per page and the ceiling a ?page_size caller may request; deployment
 # config, not hardcoded.

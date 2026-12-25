@@ -46,6 +46,7 @@ EXPECTED_EXTRA_KEYS = {
     "purge_payment_events",
     # D2 (#348): the healer for captured money on a pending order.
     "heal_stranded_captures",
+    "drain_sale_cleanups",
     # Load gauges behind the connection, backlog and drift alerts.
     "collect_load_metrics",
     "collect_drift_metrics",
@@ -60,6 +61,7 @@ EXPECTED_EXTRA_TASKS = {
     "sweep_refund_reservations": "orders.tasks.sweep_refund_reservations",
     "purge_payment_events": "orders.tasks.purge_payment_events",
     "heal_stranded_captures": "orders.tasks.heal_stranded_captures",
+    "drain_sale_cleanups": "cart.tasks.drain_sale_cleanups",
 }
 
 

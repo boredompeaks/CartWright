@@ -86,6 +86,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
         # The TLA trace step: the TTL lapsed, the order did not.
         self.assertEqual(valid_coupon_hold_count(coupon), 1)
 
+        self.seed_session_cart([(self.product, 1)])
         second = self.checkout(payment_method="cod", coupon_code="CODONCE")
         self.assertEqual(second.status_code, 400, second.data)
         self.assertEqual(second.data["error"], LIMIT_ERROR)
@@ -122,6 +123,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
         self.assertEqual(cancel.status_code, 200, cancel.data)
         self.assertEqual(valid_coupon_hold_count(coupon), 0)
 
+        self.seed_session_cart([(self.product, 1)])
         second = self.checkout(payment_method="cod", coupon_code="CODCANC")
         self.assertEqual(second.status_code, 201, second.data)
         self.assertNotEqual(second.data["id"], first.data["id"])
@@ -149,6 +151,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
         self.assertEqual(valid_coupon_hold_count(coupon), 0)
 
         _age_past_ttl(order)
+        self.seed_session_cart([(self.product, 1)])
         second = self.checkout(payment_method="cod", coupon_code="CODRTO")
         self.assertEqual(second.status_code, 201, second.data)
         self.assertNotEqual(second.data["id"], first.data["id"])

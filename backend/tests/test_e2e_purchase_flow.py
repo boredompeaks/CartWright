@@ -61,16 +61,17 @@ class FullPurchaseHappyPathTests(ApiTestCase):
         self.assertEqual(res.data["razorpay_order_id"], "order_HAPPY")
         self.assertEqual(res.data["amount"], 90000)
 
-        res = self.client.post(
-            "/api/v1/store/orders/payment/verify/",
-            {
-                "order_id": order_id,
-                "razorpay_order_id": "order_HAPPY",
-                "razorpay_payment_id": "pay_HAPPY",
-                "razorpay_signature": "sig",
-            },
-            format="json",
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/v1/store/orders/payment/verify/",
+                {
+                    "order_id": order_id,
+                    "razorpay_order_id": "order_HAPPY",
+                    "razorpay_payment_id": "pay_HAPPY",
+                    "razorpay_signature": "sig",
+                },
+                format="json",
+            )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["status"], "confirmed")
 
@@ -115,16 +116,17 @@ class CartPersistenceTests(ApiTestCase):
         self.client.post(
             "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
         )
-        res = self.client.post(
-            "/api/v1/store/orders/payment/verify/",
-            {
-                "order_id": order_id,
-                "razorpay_order_id": "order_PERSIST",
-                "razorpay_payment_id": "pay_PERSIST",
-                "razorpay_signature": "sig",
-            },
-            format="json",
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/v1/store/orders/payment/verify/",
+                {
+                    "order_id": order_id,
+                    "razorpay_order_id": "order_PERSIST",
+                    "razorpay_payment_id": "pay_PERSIST",
+                    "razorpay_signature": "sig",
+                },
+                format="json",
+            )
         self.assertEqual(res.status_code, 200, res.data)
 
         res = self.client.get("/api/v1/store/cart/")

@@ -203,7 +203,7 @@ class IndiaPostBeatTests(SimpleTestCase):
             out.stdout.strip().splitlines()[-1],
             "['collect_drift_metrics', 'collect_load_metrics', "
             "'drain_recorded_captures', 'drain_recorded_refunds', "
-            "'heal_stranded_captures', 'purge_payment_events', "
+            "'drain_sale_cleanups', 'heal_stranded_captures', 'purge_payment_events', "
             "'reconcile_held_capture_refunds', 'reconcile_payments', "
             "'sweep_refund_reservations']",
         )
