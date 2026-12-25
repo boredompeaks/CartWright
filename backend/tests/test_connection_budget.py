@@ -27,10 +27,10 @@ class PlanTests(SimpleTestCase):
     def test_small_normal_and_huge(self):
         # (slots free, cores, MB) -> (web workers, threads, celery), per release
         cases = (
-            ((22, 1, 1024), (1, 4, 2), 8),
-            ((97, 2, 4096), (2, 4, 2), 44),
-            ((97, 4, 8192), (4, 4, 4), 44),
-            ((4997, 64, 262144), (16, 4, 8), 2249),
+            ((22, 1, 1024), (1, 6, 2), 8),
+            ((97, 2, 4096), (2, 6, 2), 44),
+            ((97, 4, 8192), (4, 6, 4), 44),
+            ((4997, 64, 262144), (16, 6, 8), 2249),
         )
         for args, expected, per_release in cases:
             with self.subTest(args=args):
@@ -43,8 +43,24 @@ class PlanTests(SimpleTestCase):
         budget = budget_module.plan(15, 8, 16384, {})
         self.assertEqual(sizes(budget), (1, 4, 1))
 
+    def test_scarce_connections_thin_threads_to_four_before_dropping_workers(self):
+        # slots free -> (web workers, threads, celery) on two cores
+        cases = (
+            (21, (1, 6, 2)),
+            (27, (2, 4, 2)),
+            (31, (2, 5, 2)),
+            (35, (2, 6, 2)),
+            (17, (1, 5, 1)),
+            (13, (1, 3, 1)),
+        )
+        for available, expected in cases:
+            with self.subTest(available=available):
+                budget = budget_module.plan(available, 2, 4096, {})
+                self.assertEqual(sizes(budget), expected)
+                self.assertTrue(budget.fits)
+
     def test_memory_bounds_a_many_core_box(self):
-        self.assertEqual(sizes(budget_module.plan(497, 32, 1024, {})), (2, 4, 3))
+        self.assertEqual(sizes(budget_module.plan(497, 32, 1024, {})), (2, 6, 3))
 
     def test_override_wins(self):
         env = {
@@ -61,9 +77,31 @@ class PlanTests(SimpleTestCase):
         env = {"DATABASE_URL": "postgres://u:s3cret@127.0.0.1:1/db"}
         with self.assertLogs(budget_module.logger, "WARNING") as logs:
             budget = budget_module.compute_budget(env)
-        self.assertEqual(sizes(budget), (2, 4, 2))
+        self.assertEqual(sizes(budget), (2, 6, 2))
         self.assertIsNone(budget.available)
         self.assertNotIn("s3cret", "".join(logs.output))
+
+    def test_thread_count_too_small_for_search_and_cart_is_warned_once(self):
+        # 13 free slots leave web three threads, 12 leave it two.
+        for available, threads in ((13, 3), (12, 2)):
+            with self.subTest(available=available):
+                with patch.object(
+                    budget_module, "read_available", return_value=available
+                ):
+                    with self.assertLogs(budget_module.logger, "WARNING") as logs:
+                        budget_module.compute_budget({})
+                (line,) = [out for out in logs.output if out.startswith("WARNING")]
+                self.assertIn(f"only {threads} web threads", line)
+                self.assertIn("too few database connections are free", line)
+
+    def test_no_small_pool_warning_for_an_ample_or_chosen_thread_count(self):
+        for available, env in ((97, {}), (13, {"GUNICORN_THREADS": "2"})):
+            with self.subTest(available=available, env=env):
+                with patch.object(
+                    budget_module, "read_available", return_value=available
+                ):
+                    with self.assertNoLogs(budget_module.logger, "WARNING"):
+                        budget_module.compute_budget(env)
 
     def test_budget_below_the_minimum_is_said_out_loud(self):
         with patch.object(budget_module, "read_available", return_value=6):

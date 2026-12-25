@@ -53,7 +53,7 @@ without a code edit or an image rebuild:
 | Key | Unset | Meaning |
 | --- | --- | --- |
 | `GUNICORN_WORKERS` | computed | worker **processes** (`--workers`) |
-| `GUNICORN_THREADS` | computed, `4` unless slots are scarce | threads per worker (`--threads`, gthread) |
+| `GUNICORN_THREADS` | computed, `6` unless slots are scarce | threads per worker (`--threads`, gthread) |
 | `CELERY_WORKER_CONCURRENCY` | computed | Celery pool size |
 
 Set them in the repo-root `.env` for a compose deployment (the backend
@@ -86,7 +86,18 @@ ordinary pool are bounded as well (`ADMISSION_CLASS_LIMITS`, a JSON object
 merged over the shipped budgets: positive integers only, anything else is
 ignored with a warning, and a budget above the adaptive ceiling is clamped),
 so one class's burst cannot hold every
-ordinary slot and the staff health detail keeps one slot of its own.
+ordinary slot and the staff health detail keeps one slot of its own (on five
+threads or more; a smaller pool cannot spare it).
+
+Under load, search is shed first. A freed slot goes to money, then auth, cart,
+listing and search; search never takes the last general slot, and a request
+that needs a thread takes it from the lowest-ranked waiter. No waiting request
+holds the last free thread, a cart included: a cart that cannot run and cannot
+wait is shed. With three threads or fewer there is one general slot: an idle
+worker serves one search in it, and requests ranked above search run beside
+that search on a spare thread, so `/health/` can wait until one of them ends.
+Such a worker logs a warning at boot, because
+too few database connections are free.
 
 ### Connection budget (`common/connection_budget.py`)
 
@@ -101,19 +112,20 @@ Both are computed at boot; nothing needs configuring.
    halve the rest so a new release can start beside the old one.
 3. Celery gets `min(cores, 8)` (at least 2), never more than a quarter of that
    share, so background work shrinks before checkout and webhooks do.
-4. Web gets what is left: `min(cores, 16)` workers (at least 2) of 4 threads.
+4. Web gets what is left: `min(cores, 16)` workers (at least 2) of 6 threads.
+   Scarce connections drop the threads to 4 before they drop workers.
 5. Each tier plans on at most half the memory quota (200 MB a web worker,
    150 MB a Celery child, estimates).
 
 | max_connections | cores, memory | web | Celery | connections per release |
 | --- | --- | --- | --- | --- |
-| 25 | 1, 1 GB | 1 x 4 | 2 | 6 |
-| 100 | 2, 4 GB | 2 x 4 | 2 | 10 |
-| 100 | 4, 8 GB | 4 x 4 | 4 | 20 |
-| 5000 | 64, 256 GB | 16 x 4 | 8 | 72 |
+| 25 | 1, 1 GB | 1 x 6 | 2 | 8 |
+| 100 | 2, 4 GB | 2 x 6 | 2 | 14 |
+| 100 | 4, 8 GB | 4 x 6 | 4 | 28 |
+| 5000 | 64, 256 GB | 16 x 6 | 8 | 104 |
 
 The log line `connection budget: ...` shows the result at each boot. If the
-database cannot be asked (the lookup is abandoned after 5 s), web is 2 x 4 and
+database cannot be asked (the lookup is abandoned after 5 s), web is 2 x 6 and
 Celery 2.
 
 The smallest release is one worker of two threads and one Celery child, three

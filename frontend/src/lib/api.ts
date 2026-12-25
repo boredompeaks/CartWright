@@ -9,6 +9,8 @@ export class ApiError extends Error {
     message: string,
     public fieldErrors?: FieldErrors,
     public extras?: Record<string, unknown>,
+    /** The server's Retry-After, when it sent one. */
+    public retryAfterMs?: number,
   ) {
     super(message);
     this.name = "ApiError";
@@ -173,7 +175,14 @@ export async function apiFetch<T>(
       body,
       `Request failed (${res.status})`,
     );
-    throw new ApiError(res.status, message, fieldErrors, extras);
+    const retryAfter = Number(res.headers.get("Retry-After"));
+    throw new ApiError(
+      res.status,
+      message,
+      fieldErrors,
+      extras,
+      retryAfter > 0 ? retryAfter * 1000 : undefined,
+    );
   }
 
   opts.onStatus?.(res.status);

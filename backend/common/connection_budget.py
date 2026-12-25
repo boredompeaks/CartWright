@@ -19,7 +19,9 @@ from common.capacity import detect_cpu_cores, detect_memory_mb
 
 logger = logging.getLogger(__name__)
 
-WEB_THREADS = 4
+WEB_THREADS = 6
+# The fewest threads at which search and cart each have a general slot.
+WEB_THREADS_MIN = 4
 WEB_WORKERS_MAX = 16
 CELERY_MAX = 8
 WEB_WORKER_MB = 200
@@ -125,18 +127,18 @@ def plan(available, cores, memory_mb, env):
             ),
         )
     web_share = per_release - celery
+    wanted = workers or max(
+        1, min(max(2, cores), WEB_WORKERS_MAX, half_mb // WEB_WORKER_MB)
+    )
     if threads is None:
-        threads = max(2, min(WEB_THREADS, web_share))
+        # Scarce connections thin the threads to the floor before the workers.
+        threads = max(2, min(WEB_THREADS, max(WEB_THREADS_MIN, web_share // wanted)))
+        threads = max(2, min(threads, web_share))
     if workers is None:
-        workers = max(
-            1,
-            min(
-                max(2, cores),
-                WEB_WORKERS_MAX,
-                half_mb // WEB_WORKER_MB,
-                web_share // threads,
-            ),
-        )
+        workers = max(1, min(wanted, web_share // threads))
+        if not _override(env, "GUNICORN_THREADS"):
+            # Workers lost to the floor leave room for more threads each.
+            threads = max(threads, min(WEB_THREADS, web_share // workers))
     return Budget(workers, threads, celery, available, per_release)
 
 
@@ -196,6 +198,19 @@ def compute_budget(env=None):
         detect_memory_mb(),
         env,
     )
+    if (
+        budget.available is not None
+        and budget.web_threads < WEB_THREADS_MIN
+        and not _override(env, "GUNICORN_THREADS")
+    ):
+        logger.warning(
+            "connection budget: only %s web threads because too few database "
+            "connections are free (%s); there is one general slot, and higher "
+            "classes run beside a search. Raise max_connections or the "
+            "role/database limit.",
+            budget.web_threads,
+            budget.available,
+        )
     if not budget.fits:
         logger.error(
             "connection budget does not fit: %s connections needed, %s available "
