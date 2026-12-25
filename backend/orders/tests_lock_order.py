@@ -8,7 +8,7 @@ product rows: the ABBA cycle UAT commerce-capacity hit
 (deadlock-payment-investigation-20261217.md, D1).
 
 The canonical order is documented in ``docs/conventions.md`` ("Lock order"):
-User -> Cart -> Order -> cart items -> Product -> ProductVariant -> Coupon ->
+User -> Cart -> Order -> Product -> ProductVariant -> cart items -> Coupon ->
 Shipping. This pin drives the real checkout and payment verify views in two
 threads on one PostgreSQL database with the same buyer, and holds the capture
 transaction open briefly after its order lock so the checkout reaches the
@@ -555,8 +555,12 @@ class LockOrderDeadlockTests(TransactionTestCase):
             subtotal=Decimal("100.00"),
         )
         linked = Cart.objects.create(session_id="linked-session", order=order)
+        # An order with no cart record: only lines as old as it are taken.
         linked_line = CartItem.objects.create(
-            cart=linked, product=self.product, quantity=3
+            cart=linked,
+            product=self.product,
+            quantity=3,
+            created_at=order.created_at,
         )
         with transaction.atomic():
             consume_sold_lines(order, session_key="linked-session")
@@ -565,7 +569,10 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         other = Cart.objects.create(session_id="other-session")
         other_line = CartItem.objects.create(
-            cart=other, product=self.product, quantity=1
+            cart=other,
+            product=self.product,
+            quantity=1,
+            created_at=order.created_at,
         )
         with transaction.atomic():
             consume_sold_lines(order, session_key="other-session")

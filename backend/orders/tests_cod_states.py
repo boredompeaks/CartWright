@@ -277,7 +277,8 @@ class CodCheckoutTests(ApiTestCase):
             self.assertEqual(at_cap.data["payment_status"], "cod_pending")
 
         pricier = self.make_product(name="Dear Attar", price="4500.01", stock=10)
-        self.seed_session_cart([(pricier, 2)])
+        # The placed order took its lines: rebuild the cart one cent a unit over.
+        self.seed_session_cart([(self.product, 2), (pricier, 2)])
         with override_settings(COD_MAX_ORDER_TOTAL=Decimal("10000.00")):
             over = self.checkout(payment_method="cod")
             self.assertEqual(over.status_code, 400, over.data)
@@ -318,6 +319,7 @@ class CodCheckoutTests(ApiTestCase):
     def test_method_change_is_a_new_purchase_not_a_replay(self):
         cod = self.checkout(payment_method="cod")
         self.assertEqual(cod.status_code, 201, cod.data)
+        self.seed_session_cart([(self.product, 2)])
         prepaid = self.checkout(payment_method="prepaid")
         self.assertEqual(prepaid.status_code, 201, prepaid.data)
         self.assertNotEqual(prepaid.data["id"], cod.data["id"])
@@ -332,7 +334,7 @@ class CodCheckoutTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(id=res.data["id"])
         cart = Cart.objects.get(user=self.buyer)
-        self.assertEqual(cart.items.count(), 1)
+        self.assertEqual(cart.items.count(), 0)
 
         shipment = Shipment.objects.create(
             order=order,
@@ -341,7 +343,8 @@ class CodCheckoutTests(ApiTestCase):
             status=Shipment.Status.DISPATCHED,
         )
         append_carrier_scan(shipment, CarrierScan(status="picked_up"))
-        append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        with self.captureOnCommitCallbacks(execute=True):
+            append_carrier_scan(shipment, CarrierScan(status="delivered"))
         order.refresh_from_db()
         coupon.refresh_from_db()
         self.assertEqual(order.payment_status, "cod_collected")
@@ -582,12 +585,20 @@ class CodScanOutcomeTests(CodOrderFactory):
             name="Tester", price="50.00", stock=5, category="Floral"
         )
         cart = Cart.objects.create(user=self.buyer, order=order)
-        CartItem.objects.create(
-            cart=cart, product=self.product, variant=self.variant, quantity=2
-        )
-        CartItem.objects.create(cart=cart, product=tester, quantity=1)
+        for product, variant, quantity in (
+            (self.product, self.variant, 2),
+            (tester, None, 1),
+        ):
+            CartItem.objects.create(
+                cart=cart,
+                product=product,
+                variant=variant,
+                quantity=quantity,
+                created_at=order.created_at,
+            )
         shipment = self._shipment(order, "COD-CART-1")
-        append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        with self.captureOnCommitCallbacks(execute=True):
+            append_carrier_scan(shipment, CarrierScan(status="delivered"))
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "cod_collected")
         remaining = list(cart.items.values_list("product_id", "quantity"))

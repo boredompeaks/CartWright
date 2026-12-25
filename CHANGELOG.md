@@ -13,11 +13,13 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Changed
 
+- fix(ops): search is shed before cart and checkout. Waiting requests are served money, auth, cart, listing, then search; search never takes the last general slot unless it is the only one; no waiting request holds the last free thread; the default is 6 web threads; `ADMISSION_SEARCH_WAIT_MS` (0 to 600, default 250) is an optional override. The product listing retries one shed read and keeps the previous results meanwhile.
 - feat(ops): web and Celery concurrency size themselves from PostgreSQL's connection limits, cores and memory; `GUNICORN_*` and `CELERY_WORKER_CONCURRENCY` are optional overrides.
 - fix(ops): `migrate` waits at most 200 ms for a table lock and retries with backoff, so a release no longer stalls cart, checkout and catalogue behind a long query.
 - perf(products): bulk stock adjustments write in bulk and hold row locks briefly. The admin "Adjust stock" action now takes at most 100 products at a time.
 - fix(products): the catalogue refuses a `search` term over 100 characters with a 400.
 - perf(products): catalogue search uses one indexed branch per match, and slow or canceled searches open their own breaker instead of the browsing one. It no longer matches typos of words found only in descriptions, and descriptions no longer affect result order. One mistyped word of a long product name still finds the product, but only when the search otherwise matches nothing. A substring search for a word in most product names is slower than before when ordered by name or price. A null byte in a catalogue filter or a text value is a 400, not a 500 (JSON fields excepted).
+- fix(cart): sign-in no longer deadlocks with product deletes or SKU edits and no longer fails when the cart merge has to wait (the merge finishes on a later cart request or sign-in). A busy cart line no longer fails or slows a captured payment. Each order now records the cart units it took, so only those are removed. Cash-on-delivery items leave the cart when the order is placed, not at delivery. Run migrations before the new code; Celery beat retries pending cart cleanup.
 - chore(api): the legacy `/api/...` mount is gone, so its `Deprecation`/`Sunset` headers and migration census log are removed with it; the already-emailed restock-unsubscribe alias and the refresh cookie's `/api/` path stay (#79).
 
 ## [0.1.0] - 2026-12-13

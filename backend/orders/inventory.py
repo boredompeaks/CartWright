@@ -5,7 +5,7 @@ disagree about what committing a sale means.
 It re-locks the order and products (ascending pk, for deadlock avoidance), is
 idempotent on the order's captured-payment state, raises StockUnavailable or
 CouponUsageExceeded having written nothing, and takes only the purchased units
-out of the cart."""
+out of the cart, after commit."""
 
 import logging
 from datetime import timedelta
@@ -44,6 +44,7 @@ from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     COD_SETTLED_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
+    PAYMENT_METHOD_COD,
 )
 
 logger = logging.getLogger(__name__)
@@ -394,6 +395,54 @@ def lock_available_products(lines, *, exclude_order=None):
     return locked_products, resolved_variants
 
 
+def restore_cod_holds():
+    """Re-arm lapsed holds of COD orders that are still open.
+
+    An order placed under the prepaid TTL may have been resold since: its hold
+    comes back anyway, so nothing more sells, and the shortfall is logged.
+    """
+    lapsable = (StockReservation.Status.ACTIVE, StockReservation.Status.EXPIRED)
+    open_cod = Order.objects.filter(
+        payment_method=PAYMENT_METHOD_COD, payment_status="cod_pending"
+    ).exclude(status__in=("cancelled", "delivered"))
+    lapsing = StockReservation.objects.filter(
+        status__in=lapsable, expires_at__lt=StockReservation.ORDER_LIFETIME_EXPIRY
+    )
+    order_ids = sorted(
+        set(lapsing.filter(order__in=open_cod).values_list("order_id", flat=True))
+    )
+    restored = 0
+    for order_id in order_ids:
+        with transaction.atomic():
+            # Re-read under the order lock: a cancel or a scan may have ended it.
+            order = open_cod.select_for_update().filter(pk=order_id).first()
+            if order is None:
+                continue
+            owned = lapsing.filter(order=order)
+            products, variants_by_product = lock_product_rows(list(owned))
+            # Read again under the locks: a product delete cascades holds away.
+            holds = list(owned.all())
+            restored += lapsing.filter(pk__in=[hold.pk for hold in holds]).update(
+                status=StockReservation.Status.ACTIVE,
+                expires_at=StockReservation.ORDER_LIFETIME_EXPIRY,
+            )
+            for hold in holds:
+                available = products[hold.product_id].available_to_sell()
+                for variant in variants_by_product.get(hold.product_id, []):
+                    if variant.pk == hold.variant_id:
+                        available = min(available, variant.available_to_sell())
+                if available < 0:
+                    logger.error(
+                        "COD order %s has no stock left for product %s variant "
+                        "%s: short by %s (operator review)",
+                        order.pk,
+                        hold.product_id,
+                        hold.variant_id,
+                        min(-available, hold.quantity),
+                    )
+    return restored
+
+
 def commit_order_sale(order, *, actor=None, session_key=None):
     """Commit ``order``'s sale: convert holds, decrement stock, ledger the rows.
 
@@ -417,8 +466,6 @@ def commit_order_sale(order, *, actor=None, session_key=None):
             )
             return
 
-        # Cart lines before products: the sign-in merge holds lines while its
-        # deferred FK checks wait on them.
         consume_sold_lines(locked_order, session_key=session_key)
 
         # Re-read here, not taken from the caller, so the line set and the

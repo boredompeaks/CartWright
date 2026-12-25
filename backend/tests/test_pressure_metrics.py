@@ -457,6 +457,17 @@ class PagedSeriesTests(SimpleTestCase):
         )
         self.assertEqual(value, 0)
 
+    def test_every_money_shed_reason_exists_at_zero_from_the_start(self):
+        metrics.SHED.clear()
+        MetricsMiddleware(lambda request: None)
+        for reason in ("no_thread", "pool_full", "queue_full", "wait_timeout"):
+            with self.subTest(reason=reason):
+                value = metrics.REGISTRY.get_sample_value(
+                    "cartwright_admission_shed_total",
+                    {"class": "money", "reason": reason},
+                )
+                self.assertEqual(value, 0)
+
 
 class DbCounterTests(SimpleTestCase):
     def refused(self):
