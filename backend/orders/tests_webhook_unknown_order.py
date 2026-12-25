@@ -145,6 +145,13 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
         body = self._body(order, created_at=int(time.time()) - 3600)
         for _ in range(3):
             self.assertEqual(self.deliver(body).status_code, 200)
+        # A settled capture is not waiting for anything.
+        PaymentEvent.objects.create(
+            event_id="evt_SETTLED",
+            event_type="payment.captured",
+            payload={},
+            outcome=PaymentEvent.Outcome.REFUSED,
+        )
         PaymentEvent.objects.update(created_at=timezone.now() - timedelta(days=400))
 
         _drain()
