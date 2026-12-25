@@ -5,6 +5,9 @@ queue-delay inflection. Health and logout are exempt, money keeps a reserve
 and a bounded lease, and waiters are bounded, priority-ordered, LIFO within a
 priority. Deadlocks and slow queries are downstream problems this gate never
 uses as a shed trigger.
+
+Search is shed first: it never takes the last general slot unless that is the
+only one, and no waiting request takes the last free thread.
 """
 
 import logging
@@ -45,7 +48,7 @@ CLASSES = (
     HEALTH_DETAIL,
 )
 
-# Grant order when a slot frees: higher wins. Admin is shed first, money last.
+# One ordering for handover and eviction: higher wins, lowest is shed first.
 CLASS_RANKS = {
     ADMIN: 1,
     CATALOGUE_SEARCH: 2,
@@ -218,6 +221,7 @@ class AdmissionController:
         max_waiters=None,
         thread_limit=None,
         money_hold_seconds=30.0,
+        search_wait_seconds=None,
         minimum=None,
         maximum=None,
         target_latency_ms=250,
@@ -257,6 +261,11 @@ class AdmissionController:
         }
         self.wait_seconds = max(float(wait_seconds), 0.0)
         self.protected_wait_seconds = max(float(protected_wait_seconds), 0.0)
+        self.search_wait_seconds = (
+            self.wait_seconds
+            if search_wait_seconds is None
+            else max(float(search_wait_seconds), 0.0)
+        )
         self.max_waiters = (
             self.global_limit if max_waiters is None else max(int(max_waiters), 0)
         )
@@ -298,7 +307,7 @@ class AdmissionController:
     @property
     def diagnostic_reserve(self):
         """The staff detail's lane, derived from the current ordinary pool."""
-        return 1 if self.ordinary_limit >= 2 else 0
+        return 1 if self.ordinary_limit >= 3 else 0
 
     def _class_limit(self, cls):
         if cls in PROTECTED_CLASSES:
@@ -315,27 +324,29 @@ class AdmissionController:
             self._by_class[cls] for cls in DIAGNOSTIC_CLASSES
         )
 
-    def _pool_full_locked(self, cls, extra=0):
-        """The ordinary pool, or this class's lane in it, cannot fit another.
-
-        ``extra`` lets the waiter bound apply the same lanes, so a parked
-        ordinary waiter can never occupy the diagnostic slot.
-        """
-        if self._ordinary_inflight_locked() + extra >= self.ordinary_limit:
-            return True
-        if cls in DIAGNOSTIC_CLASSES:
-            return False
-        return (
-            self._general_inflight_locked() + extra
-            >= self.ordinary_limit - self.diagnostic_reserve
-        )
+    def _general_room(self, cls):
+        """General slots ``cls`` may fill; search leaves one, unless only one."""
+        room = self.ordinary_limit - self.diagnostic_reserve
+        return max(room - 1, 1) if cls == CATALOGUE_SEARCH else room
 
     def _can_grant_locked(self, cls):
-        if self._inflight >= self.global_limit:
+        # With one general slot there is none for search to leave, so what ranks
+        # above search runs beside it, on a spare thread.
+        unseen = 0
+        above_search = CLASS_RANKS[cls] > CLASS_RANKS[CATALOGUE_SEARCH]
+        if above_search and self._general_room(CART) == 1:
+            unseen = self._by_class[CATALOGUE_SEARCH]
+        if self._inflight - unseen >= self.global_limit:
             return False
         if self._by_class[cls] >= self._class_limit(cls):
             return False
-        return cls in PROTECTED_CLASSES or not self._pool_full_locked(cls)
+        if cls in PROTECTED_CLASSES:
+            return True
+        if self._ordinary_inflight_locked() - unseen >= self.ordinary_limit:
+            return False
+        if cls in DIAGNOSTIC_CLASSES:
+            return True
+        return self._general_inflight_locked() - unseen < self._general_room(cls)
 
     def _grant_locked(self, cls):
         self._inflight += 1
@@ -361,9 +372,19 @@ class AdmissionController:
         return False
 
     def _wait_seconds_for(self, cls):
-        if cls in PROTECTED_CLASSES:
+        if cls in PROTECTED_CLASSES or cls == CART:
             return self.protected_wait_seconds
+        if cls == CATALOGUE_SEARCH:
+            return self.search_wait_seconds
         return self.wait_seconds
+
+    def _evict_locked(self, victim):
+        self._waiters.remove(victim)
+        victim.evicted = True
+        self._shed[victim.cls] += 1
+        metrics.SHED.labels(victim.cls, "evicted").inc()
+        victim.event.set()
+        self._publish_locked()
 
     def _eviction_victim_locked(self, incoming_cls):
         """The lowest-priority, oldest queued non-protected waiter, if any."""
@@ -392,24 +413,25 @@ class AdmissionController:
         with self._lock:
             self._reap_locked()
             if self._can_grant_locked(cls):
-                return self._grant_locked(cls)
-            # Ordinary waiters never park in the threads reserved for
-            # protected classes and health entry, nor in the detail's slot.
-            if cls not in PROTECTED_CLASSES and self._pool_full_locked(
-                cls, len(self._waiters)
-            ):
+                permit = self._grant_locked(cls)
+                # A grant may use the last thread: take one back from a waiter.
+                if (
+                    self.thread_limit is not None
+                    and self._inflight + len(self._waiters) >= self.thread_limit
+                ):
+                    victim = self._eviction_victim_locked(MONEY)
+                    if victim is not None:
+                        self._evict_locked(victim)
+                return permit
+            if self._wait_seconds_for(cls) <= 0:
                 return self._reject_locked(cls, "pool_full")
-            if self._no_thread_left_locked():
-                return self._reject_locked(cls, "no_thread")
-            if len(self._waiters) >= self.max_waiters:
+            no_thread = self._no_thread_left_locked()
+            if no_thread or len(self._waiters) >= self.max_waiters:
                 victim = self._eviction_victim_locked(cls)
                 if victim is None:
-                    return self._reject_locked(cls, "queue_full")
-                self._waiters.remove(victim)
-                victim.evicted = True
-                self._shed[victim.cls] += 1
-                metrics.SHED.labels(victim.cls, "evicted").inc()
-                victim.event.set()
+                    reason = "no_thread" if no_thread else "queue_full"
+                    return self._reject_locked(cls, reason)
+                self._evict_locked(victim)
             self._seq += 1
             waiter = _Waiter(
                 cls, CLASS_RANKS[cls], self._seq, enqueued_at=time.monotonic()
@@ -437,15 +459,14 @@ class AdmissionController:
             return self._reject_locked(cls, "wait_timeout")
 
     def _no_thread_left_locked(self):
-        """True when parking another waiter could take the last free thread.
+        """True when waiting would take the last free thread.
 
-        Only enforced when the pool size is known; the shipped gate passes it
-        so one thread always remains outside the gate for health and shedding.
+        Only enforced when the pool size is known. That thread stays free to
+        classify the next request, so money never queues behind waiters.
         """
-        return (
-            self.thread_limit is not None
-            and self._inflight + len(self._waiters) >= self.thread_limit - 1
-        )
+        if self.thread_limit is None:
+            return False
+        return self._inflight + len(self._waiters) >= self.thread_limit - 1
 
     def release(self, permit, elapsed_seconds=None):
         """Return a Permit, or one live permit of a class name (legacy callers).
@@ -543,12 +564,15 @@ class AdmissionController:
         now = time.monotonic()
         alpha = self.ewma_alpha
         for waiter in granted:
-            wait_ms = max(now - waiter.enqueued_at, 0.0) * 1000.0
-            self._queue_ewma = (
-                wait_ms
-                if self._queue_ewma == 0
-                else alpha * wait_ms + (1 - alpha) * self._queue_ewma
-            )
+            # A search's long wait is chosen, not congestion: counting it
+            # would shrink every class's limit.
+            if waiter.cls != CATALOGUE_SEARCH:
+                wait_ms = max(now - waiter.enqueued_at, 0.0) * 1000.0
+                self._queue_ewma = (
+                    wait_ms
+                    if self._queue_ewma == 0
+                    else alpha * wait_ms + (1 - alpha) * self._queue_ewma
+                )
             waiter.event.set()
 
     def _reap_locked(self):
@@ -637,6 +661,7 @@ def get_admission_controller():
                         else None
                     ),
                     money_hold_seconds=settings.ADMISSION_MONEY_HOLD_MS / 1000,
+                    search_wait_seconds=settings.ADMISSION_SEARCH_WAIT_MS / 1000,
                     minimum=settings.ADMISSION_MIN_SLOTS,
                     maximum=settings.ADMISSION_MAX_SLOTS,
                     target_latency_ms=settings.ADMISSION_TARGET_LATENCY_MS,
@@ -697,6 +722,9 @@ class AdmissionControlMiddleware:
             return self.get_response(request)
         started = time.monotonic()
         permit = self.controller.acquire(cls)
+        if cls == CATALOGUE_SEARCH:
+            # Service time only; its chosen wait must not read as slow latency.
+            started = time.monotonic()
         if not permit:
             snapshot = self.controller.snapshot()
             logger.warning(
