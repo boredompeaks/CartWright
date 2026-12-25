@@ -1,5 +1,6 @@
 import copy
 import hashlib
+from collections import namedtuple
 from datetime import timedelta
 from decimal import Decimal
 
@@ -162,6 +163,9 @@ class OrderQuerySet(models.QuerySet):
                 "which checks the state machine."
             )
         return super().bulk_update(objs, fields, batch_size=batch_size)
+
+
+TaxComponent = namedtuple("TaxComponent", "tax_kind rate amount currency")
 
 
 class Order(models.Model):
@@ -414,6 +418,20 @@ class Order(models.Model):
                 ),
                 name="orders_account_xor_guest_ck",
             ),
+        ]
+
+    def tax_components(self):
+        """The frozen snapshot summed by component and rate; never re-quoted."""
+        if not self.tax_amount:
+            return []
+        totals: dict[tuple[str, str], Decimal] = {}
+        for line in self.tax_lines.all():
+            if line.tax_amount:
+                key = (line.tax_kind, f"{line.rate.normalize():f}")
+                totals[key] = totals.get(key, Decimal("0.00")) + line.tax_amount
+        return [
+            TaxComponent(kind, rate, amount, self.currency)
+            for (kind, rate), amount in totals.items()
         ]
 
     def __str__(self):

@@ -11,7 +11,7 @@ from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.core.signing import BadSignature, TimestampSigner
 from django.db import IntegrityError, transaction
-from django.db.models import Prefetch, Q
+from django.db.models import Prefetch, Q, prefetch_related_objects
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -331,9 +331,21 @@ class AccountEraseView(_SelfServiceAccountView):
         return Response({"message": "Account erased."})
 
 
+def _export_tax(order):
+    return {
+        "tax_amount": str(order.tax_amount),
+        "tax_inclusive": order.tax_inclusive,
+        "tax_components": [
+            {"tax_kind": c.tax_kind, "rate": c.rate, "amount": str(c.amount)}
+            for c in order.tax_components()
+        ],
+    }
+
+
 def _export_order(order):
     # Only customer-facing fields: no Order pk, gateway references, or staff
     # actor/decider ids; money stays a decimal string.
+    taxed = bool(order.tax_amount)
     return {
         "order_number": order.order_number,
         "status": order.status,
@@ -349,6 +361,7 @@ def _export_order(order):
         "discount_amount": str(order.discount_amount),
         "shipping_amount": str(order.shipping_amount),
         "total_amount": str(order.total_amount),
+        **(_export_tax(order) if taxed else {}),
         "created_at": order.created_at.isoformat(),
         "items": [
             {
@@ -359,6 +372,7 @@ def _export_order(order):
                 "quantity": item.quantity,
                 "subtotal": str(item.subtotal),
                 "currency": item.currency,
+                **({"tax_amount": str(item.tax_amount)} if taxed else {}),
             }
             for item in order.items.all()
         ],
@@ -368,6 +382,8 @@ def _export_order(order):
                 "kind": refund.kind,
                 "status": refund.status,
                 "created_at": refund.created_at.isoformat(),
+                # The share of ``amount`` that is returned tax.
+                **({"tax_amount": str(refund.tax_amount)} if refund.tax_amount else {}),
             }
             for refund in order.refunds.all()
         ],
@@ -450,6 +466,15 @@ class AccountExportView(_SelfServiceAccountView):
                                 "discount_amount": {"type": "string"},
                                 "shipping_amount": {"type": "string"},
                                 "total_amount": {"type": "string"},
+                                # The tax keys appear only on a taxed order.
+                                "tax_amount": {"type": "string"},
+                                "tax_inclusive": {"type": "boolean"},
+                                "tax_components": {
+                                    "type": "array",
+                                    "items": {
+                                        "$ref": "#/components/schemas/TaxComponent"
+                                    },
+                                },
                                 "created_at": {
                                     "type": "string",
                                     "format": "date-time",
@@ -466,6 +491,7 @@ class AccountExportView(_SelfServiceAccountView):
                                             "quantity": {"type": "integer"},
                                             "subtotal": {"type": "string"},
                                             "currency": {"type": "string"},
+                                            "tax_amount": {"type": "string"},
                                         },
                                     },
                                 },
@@ -475,6 +501,7 @@ class AccountExportView(_SelfServiceAccountView):
                                         "type": "object",
                                         "properties": {
                                             "amount": {"type": "string"},
+                                            "tax_amount": {"type": "string"},
                                             "kind": {
                                                 "allOf": [
                                                     {
@@ -532,9 +559,12 @@ class AccountExportView(_SelfServiceAccountView):
     )
     def get(self, request):
         user = request.user
-        orders = user.orders.prefetch_related(
-            "items", "refunds", "return_requests"
-        ).order_by("-created_at", "-id")
+        orders = list(
+            user.orders.prefetch_related(
+                "items", "refunds", "return_requests"
+            ).order_by("-created_at", "-id")
+        )
+        prefetch_related_objects([o for o in orders if o.tax_amount], "tax_lines")
         return Response(
             {
                 # After erasure these are tombstone values, never the old identity.
