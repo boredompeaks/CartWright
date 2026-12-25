@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PaginationNav from "./PaginationNav";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -47,7 +47,11 @@ describe("PaginationNav", () => {
   it("moves focus to the new current page when the focused link goes", async () => {
     await show(1);
     await act(async () => container.querySelector("a")!.focus());
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
     await show(2);
+    // Focusing must not undo the navigation's scroll to the top.
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    focus.mockRestore();
     expect(document.activeElement?.textContent).toBe("2");
     expect(document.activeElement?.getAttribute("aria-current")).toBe("page");
   });

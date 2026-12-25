@@ -378,11 +378,14 @@ class AdmissionController:
         self._shed[victim.cls] += 1
         metrics.SHED.labels(victim.cls, "evicted").inc()
         victim.event.set()
+        self._publish_locked()
 
-    def _eviction_victim_locked(self, incoming_cls):
+    def _eviction_victim_locked(self, incoming_cls, spare=None):
         """The lowest-priority, oldest queued non-protected waiter, if any."""
         candidates = [
-            waiter for waiter in self._waiters if waiter.cls not in PROTECTED_CLASSES
+            waiter
+            for waiter in self._waiters
+            if waiter.cls not in PROTECTED_CLASSES and waiter.cls != spare
         ]
         if not candidates:
             return None
@@ -413,8 +416,8 @@ class AdmissionController:
                     self.thread_limit is not None
                     and self._inflight + len(self._waiters) >= self.thread_limit
                 ):
-                    victim = self._eviction_victim_locked(MONEY)
-                    if victim is not None and victim.rank < CLASS_RANKS[CART]:
+                    victim = self._eviction_victim_locked(MONEY, spare=CART)
+                    if victim is not None:
                         self._evict_locked(victim)
                 return permit
             if self._wait_seconds_for(cls) <= 0 or (

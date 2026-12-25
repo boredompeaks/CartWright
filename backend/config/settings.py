@@ -1422,12 +1422,13 @@ ADMISSION_ENABLED = _env_bool(
 # Cores are detected, never hardcoded: the cgroup quota wins inside a
 # container, the host count otherwise; the env override is for a wrong probe.
 ADMISSION_CPU_CORES = _env_int("ADMISSION_CPU_CORES", 0) or detect_cpu_cores()
-# Never below three, so a shrunk limit still has a cart slot search cannot take.
+# Never below four where the pool allows: payment reserve, staff detail, cart
+# and search each keep a slot when the limit shrinks.
 ADMISSION_MIN_SLOTS = _env_positive_int(
     "ADMISSION_MIN_SLOTS",
-    # An explicit initial limit below three lowers the floor with it.
+    # An explicit initial limit below four lowers the floor with it.
     max(
-        2, ADMISSION_CPU_CORES, min(3, _env_positive_int("ADMISSION_INITIAL_SLOTS", 3))
+        2, ADMISSION_CPU_CORES, min(4, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4))
     ),
 )
 _default_max_slots = max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 16)

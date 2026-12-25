@@ -22,8 +22,10 @@ from django.test import (
     override_settings,
 )
 
+from common import metrics
 from common.admission import (
     ADMIN,
+    AUTH,
     CART,
     CATALOGUE_LIST,
     CATALOGUE_SEARCH,
@@ -194,6 +196,21 @@ class OrderingTests(GateTestCase):
             gate.release(held_permit)
         self.assert_drained(gate)
 
+    def test_a_grant_on_the_last_thread_evicts_a_waiting_sign_in(self):
+        gate = shipped_gate(6)
+        held = self.fill(gate, CATALOGUE_SEARCH) + self.fill(gate, CART)
+        held.append(gate.acquire(MONEY))
+        self.assertEqual(len(held), 4)
+        sign_in = self.park(gate, AUTH)
+        money = gate.acquire(MONEY)
+        self.assertTrue(money)
+        # Five permits: the sixth thread stays free for /health/.
+        self.assertFalse(sign_in.result(timeout=2))
+        self.assertEqual(metrics.WAITERS._value.get(), 0)
+        for permit in [*held, money]:
+            gate.release(permit)
+        self.assert_drained(gate)
+
     def test_money_takes_a_waiting_search_thread_at_every_size(self):
         for threads in (4, 5, 6, 8):
             with self.subTest(threads=threads):
@@ -350,8 +367,8 @@ class SettingsTests(SimpleTestCase):
                     [slots, reserved, search, cart],
                 )
 
-    def test_a_shrunk_limit_keeps_at_least_three_slots(self):
-        self.assertEqual(self.boot(GUNICORN_THREADS="8")[4], "3")
+    def test_a_shrunk_limit_keeps_a_slot_for_payment_staff_cart_and_search(self):
+        self.assertEqual(self.boot(GUNICORN_THREADS="8")[4], "4")
 
     def test_the_search_wait_override(self):
         cases = (({}, "0.25"), ({"ADMISSION_SEARCH_WAIT_MS": "0"}, "0.0"),

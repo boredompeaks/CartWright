@@ -18,7 +18,9 @@ export default function PaginationNav({
 
   useEffect(() => {
     if (!hadFocus.current || document.activeElement !== document.body) return;
-    ref.current?.querySelector<HTMLElement>('[aria-current="page"]')?.focus();
+    ref.current
+      ?.querySelector<HTMLElement>('[aria-current="page"]')
+      ?.focus({ preventScroll: true });
   }, [page]);
 
   return (
