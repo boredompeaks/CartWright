@@ -94,6 +94,9 @@ selected by `PAYMENT_PROVIDER_ADAPTER` and validated at boot by
   provider by HMAC over the raw body, records every signed delivery in
   `PaymentEvent` (unique `event_id` is the replay defence), and reconciles
   captures idempotently. An unconfigured webhook secret fails closed (503).
+  A capture that arrives before its order is bound stays `recorded`, asks for
+  redelivery (503) for 15 minutes; once bound only the strand healer applies it,
+  after reading the payment at the gateway (the drain never does).
 - A capture can be *held* (maintenance mode or a late capture): it is recorded
   without being applied, and the scheduled `drain_recorded_captures` command
   replays it through the same idempotent handler. The manual equivalent is

@@ -3,12 +3,13 @@
 from datetime import timedelta
 from io import StringIO
 
+from django.contrib.auth.models import User
 from django.core.management import call_command, get_commands
 from django.core.management.base import CommandError
 from django.test import TestCase
 from django.utils import timezone
 
-from orders.models import PaymentEvent
+from orders.models import Order, PaymentEvent
 
 
 class PurgePaymentEventsTests(TestCase):
@@ -81,6 +82,11 @@ class PurgePaymentEventsTests(TestCase):
             timedelta(days=31),
             outcome=PaymentEvent.Outcome.RECORDED,
         )
+        # A deferred capture is linked to its order.
+        order = Order.objects.create(
+            user=User.objects.create_user("purge"), total_amount=10
+        )
+        PaymentEvent.objects.filter(pk=capture.pk).update(order=order)
         refund = self._refund("evt_PURGE_PENDING2", timedelta(days=31))
         incomplete = self._refund("evt_PURGE_PENDING3", timedelta(days=31), amount=None)
 

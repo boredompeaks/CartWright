@@ -130,13 +130,14 @@ class HotPathIndexPlanTests(ApiTestCase):
 
     def test_replay_queues_use_event_type_outcome_index(self):
         self._seed_payment_events()
-        for queryset in (recorded_capture_events(), recorded_refund_events()):
+        for queryset, index in (
+            # Unlinked captures (the seed's) are not in the capture queue's index.
+            (recorded_capture_events(), "orders_pe_queued_idx"),
+            (recorded_refund_events(), "orders_pe_replay_idx"),
+        ):
             with self.subTest(queryset=str(queryset.query)):
                 _assert_index_plan(
-                    self,
-                    queryset.explain(),
-                    PaymentEvent._meta.db_table,
-                    "orders_pe_replay_idx",
+                    self, queryset.explain(), PaymentEvent._meta.db_table, index
                 )
 
     def test_recorded_refund_lookup_uses_gateway_index(self):
@@ -164,11 +165,12 @@ class HotPathIndexPlanTests(ApiTestCase):
             PaymentEvent.objects.filter(
                 event_type=WEBHOOK_EVENT_CAPTURED,
                 outcome=PaymentEvent.Outcome.RECORDED,
+                order__isnull=False,
                 created_at__lt=timezone.now() - timedelta(hours=1),
             )
             .order_by("created_at", "id")
             .explain()
         )
         _assert_index_plan(
-            self, plan, PaymentEvent._meta.db_table, "orders_pe_replay_idx"
+            self, plan, PaymentEvent._meta.db_table, "orders_pe_queued_idx"
         )
