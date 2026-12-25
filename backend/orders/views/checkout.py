@@ -23,8 +23,8 @@ from rest_framework.decorators import api_view, permission_classes, throttle_sco
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
-from cart.models import Cart, CartItem
-from cart.services import claim_cart_lines, has_cart_claims, resolve_cart
+from cart.models import CartItem
+from cart.services import claim_cart_lines, locked_cart, resolve_cart
 from common.models import AuditEvent
 from common.money import quantize_money
 from config.openapi import ERROR_ENVELOPE_REF
@@ -394,16 +394,6 @@ def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
         if _same_purchase(candidate, cart_items, coupon, payload):
             return candidate
     return None
-
-
-def _placed_from_this_cart(order, cart):
-    """Whether ``order`` is a COD order that already took its lines out of
-    ``cart``: what the cart holds now was added since, and is a new purchase."""
-    return (
-        order.payment_method == PAYMENT_METHOD_COD
-        and cart.order_id == order.pk
-        and has_cart_claims(order)
-    )
 
 
 def _replay_placed_cod(request, user, owner, idempotency_key, cart):
@@ -1149,9 +1139,7 @@ def _replay_stale_cart(
         return None
     with transaction.atomic():
         lock_user(user)
-        locked_cart = cart
-        if cart is not None:
-            locked_cart = Cart.objects.select_for_update().filter(pk=cart.pk).first()
+        current = None if cart is None else locked_cart(cart)
         replay = _replay_by_key(
             user,
             owner,
@@ -1160,11 +1148,11 @@ def _replay_stale_cart(
             coupon,
             body,
             request=request,
-            cart=locked_cart,
+            cart=current,
         )
         if replay is not None:
             return replay
-        if locked_cart is None:
+        if current is None:
             return Response(
                 {"error": "Cart is empty"}, status=status.HTTP_400_BAD_REQUEST
             )
@@ -2038,8 +2026,8 @@ def _create_order_atomically(
             # the ordinary empty-cart refusal - never a DoesNotExist 500
             # (_replay_stale_cart documents the same answer).
             snapshot_coupon_id = cart.coupon_id
-            locked_cart = Cart.objects.select_for_update().filter(pk=cart.pk).first()
-            if locked_cart is None:
+            current = locked_cart(cart)
+            if current is None:
                 replay = _replay_stale_cart(
                     request,
                     user,
@@ -2056,7 +2044,7 @@ def _create_order_atomically(
                     {"error": "Cart is empty"},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            cart = locked_cart
+            cart = current
 
             # The lines were read before this transaction and a capture may
             # have cleared them while this request waited. The locked cart is
@@ -2085,7 +2073,7 @@ def _create_order_atomically(
 
             duplicate = _find_duplicate_pending_order(owner, cart_items, coupon, body)
 
-            if duplicate is not None and not _placed_from_this_cart(duplicate, cart):
+            if duplicate is not None:
                 rejection = _collapse_onto_duplicate(
                     duplicate, idempotency_key, user, owner, request, cart
                 )

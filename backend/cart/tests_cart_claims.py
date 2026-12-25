@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from django.contrib.auth.models import Group, User
-from django.db import connection, transaction
+from django.db import OperationalError, connection, transaction
 from django.test import TransactionTestCase, override_settings, tag
 from rest_framework.test import APIClient
 
@@ -17,7 +17,7 @@ from cart.tests_sale_cleanup import (
     SECRET,
     SaleCleanupTests,
 )
-from cart.tests_write_races import _spawn
+from cart.tests_write_races import _settle, _spawn, paused_at_sql
 from common.roles import ROLE_ADMIN
 from orders.models import Order
 
@@ -73,6 +73,45 @@ class CartHelpers(TransactionTestCase):
 @override_settings(ADMISSION_ENABLED=False, RAZORPAY_WEBHOOK_SECRET=SECRET)
 @unittest.skipUnless(connection.vendor == "postgresql", "real row locks")
 class CartClaimTests(CartHelpers):
+    def test_cleanup_locks_the_cart_a_merge_moved_its_lines_to(self):
+        user, _, account = self._shopper((self.rose, self.a, 1))
+        guest, _ = self._guest(self.rose, self.a, 2)
+        order, _ = self._checkout(guest, guest_email="g@example.com")
+        self._delayed(self._webhook(order))
+        outcome, pids = {}, []
+        login = paused_at_sql(r'^DELETE FROM "cart_cart"')
+        write = paused_at_sql(r'^UPDATE "cart_cartitem"', name="second")
+
+        with login as (merged, commit), write as (writing, finish):
+            first = _spawn("first", lambda: self._sign_in(guest, user), outcome)
+            self.assertTrue(merged.wait(timeout=20), outcome)
+            second = _spawn("second", services.drain_sale_cleanups, outcome, pids)
+            _settle(second, pids)
+            commit.set()
+            first.join(timeout=30)
+            self.assertTrue(writing.wait(timeout=20), outcome)
+            try:
+                with self.assertRaises(OperationalError), transaction.atomic():
+                    Cart.objects.select_for_update(nowait=True).get(pk=account.pk)
+            finally:
+                finish.set()
+                second.join(timeout=30)
+
+        self.assertEqual(self._lines(account), [(self.a.id, 1)])
+
+    def test_a_job_for_a_missing_order_does_not_starve_later_jobs(self):
+        SaleCleanup.objects.create(order_id=10**9)
+        user, client, account = self._shopper((self.rose, self.a, 2))
+        order, _ = self._checkout(client)
+        self._delayed(self._webhook(order))
+
+        with self.assertLogs("cart.services", "WARNING") as logs:
+            services.drain_sale_cleanups()
+
+        self.assertIn(str(10**9), logs.output[0])
+        self.assertEqual(SaleCleanup.objects.count(), 0)
+        self.assertEqual(self._lines(account), [])
+
     def test_delayed_cleanup_follows_paid_units_merged_into_a_newer_line(self):
         user, _, account = self._shopper()
         guest, _ = self._guest(self.rose, self.a, 2)

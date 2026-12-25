@@ -4,7 +4,8 @@ This is the single place that decides which cart a request owns: an
 authenticated request owns the one account cart, an anonymous one owns the
 session-keyed cart; ``merge_session_cart_into_user_cart`` is the only bridge
 between the two. It runs at sign-in and, when a lock kept it from finishing
-there, on the account's next cart request.
+there, on the account's next cart request. Until then the cart is reserved
+(``PendingMerge``): no anonymous request or other account can use it.
 """
 
 import logging
@@ -21,7 +22,7 @@ from django.db import (
     connection,
     transaction,
 )
-from django.db.models import F, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.functions import Greatest, Least
 from django.utils.crypto import get_random_string
 from rest_framework.exceptions import NotFound
@@ -83,6 +84,8 @@ def resolve_cart(request, create=True):
     ``create=False`` is for every read path: the cart GET (the SPA's boot
     call) and validations whose "no cart" is a documented 404 must not mint
     rows; only a mutation takes the default.
+
+    A browser whose guest key names a reserved cart gets a new identity.
     """
     if request.user.is_authenticated:
         if not create:
@@ -92,6 +95,22 @@ def resolve_cart(request, create=True):
         cart, _created = Cart.objects.get_or_create(user=request.user)
         return cart
 
+    cart = _guest_cart(request, create)
+    if cart is not None and getattr(cart, "reserved", False):
+        request.session.flush()
+        request.COOKIES.pop(GUEST_ID_COOKIE, None)
+        cart = _guest_cart(request, create)
+    return cart
+
+
+def _reserved(**exclude):
+    """Annotation: the cart waits to be merged into an account."""
+    pending = PendingMerge.objects.filter(cart_id=OuterRef("pk"))
+    return Exists(pending.exclude(**exclude))
+
+
+def _guest_cart(request, create):
+    """The cart under this browser's guest key, annotated ``reserved``."""
     session = request.session
     session_key = session.session_key or guest_id(request)
     if session_key is None:
@@ -117,23 +136,46 @@ def resolve_cart(request, create=True):
         # The browser does not hold this key yet; the middleware must send it.
         session.modified = True
 
+    carts = Cart.objects.annotate(reserved=_reserved())
     if not create:
-        return Cart.objects.filter(session_id=session_key).first()
-    cart, _created = Cart.objects.get_or_create(session_id=session_key)
+        return carts.filter(session_id=session_key).first()
+    cart, _created = carts.get_or_create(session_id=session_key)
     return cart
 
 
+def _lock_guest_key(cart_id):
+    """Serialise reserving a guest cart with writing to it, until commit.
+
+    An advisory lock, because a reservation is made exactly when the cart's row
+    may be busy. Always taken before the row.
+    """
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
+                [f"guest-cart:{cart_id}"],
+            )
+
+
+def locked_cart(cart):
+    """Lock ``cart``'s row, or None if it changed owner or was reserved."""
+    carts = Cart.objects.select_for_update().filter(
+        pk=cart.pk, user_id=cart.user_id, session_id=cart.session_id
+    )
+    if cart.user_id is not None:
+        return carts.first()
+    _lock_guest_key(cart.pk)
+    locked = carts.annotate(reserved=_reserved()).first()
+    return None if locked is None or locked.reserved else locked
+
+
 def lock_cart(cart):
-    """Lock ``cart``'s row before its lines, or 404 if it changed owner.
+    """Lock ``cart``'s row before its lines, or 404 if it is no longer ours.
 
     Every line writer takes this lock, so none can interleave with the sign-in
     merge, which may adopt or delete a guest cart while the writer waits.
     """
-    locked = (
-        Cart.objects.select_for_update()
-        .filter(pk=cart.pk, user_id=cart.user_id, session_id=cart.session_id)
-        .first()
-    )
+    locked = locked_cart(cart)
     if locked is None:
         raise NotFound("Cart not found")
     return locked
@@ -182,10 +224,6 @@ def claim_cart_lines(order, lines, *, taken=False):
         CartClaim(order=order, line_id=line.pk, stop=0 if taken else line.quantity)
         for line in lines
     )
-
-
-def has_cart_claims(order):
-    return CartClaim.objects.filter(order=order).exists()
 
 
 def cap_claims(line_id, quantity):
@@ -328,7 +366,11 @@ def _consume_unrecorded(job):
     Takes only lines that already existed when it was placed, and nothing from
     an account cart for a guest order: a merge may have mixed in other units.
     """
-    order = job.order
+    try:
+        order = job.order
+    except Order.DoesNotExist:
+        logger.warning("Sale cleanup of missing order %s dropped", job.order_id)
+        return
     sold: Counter[tuple[int, int | None]] = Counter()
     for item in order.items.all().order_by("pk"):
         sold[(item.product_id, item.variant_id)] += item.quantity
@@ -480,8 +522,7 @@ def merge_session_cart_into_user_cart(request, user):
 
     Called immediately after login/registration and never fails it: when a lock
     is not free within ``CART_LOCK_WAIT_MS`` the guest cart stays as it is,
-    recorded as this account's, and the browser drops the session naming it so
-    no one else signing in there can receive it.
+    reserved for this account, and the browser drops the session naming it.
     """
     clear = complete_pending_merges(user)
     session_key = request.session.session_key
@@ -495,9 +536,24 @@ def merge_session_cart_into_user_cart(request, user):
         )
         # One wait per sign-in: behind a merge still waiting, do not try.
         if cart_id is not None and not (clear and _try_merge(cart_id, user)):
-            PendingMerge.objects.get_or_create(cart_id=cart_id, defaults={"user": user})
+            _reserve(cart_id, user)
             request.session.cycle_key()
     return Cart.objects.filter(user=user).first()
+
+
+def _reserve(cart_id, user):
+    """Keep a guest cart for ``user``; the first reservation stands."""
+    with transaction.atomic():
+        _bound_lock_wait(settings.CART_LOCK_WAIT_MS)
+        try:
+            with transaction.atomic():
+                _lock_guest_key(cart_id)
+        except OperationalError:
+            # A write that began before this sign-in is still running and counts
+            # as before the reservation, which must not be lost.
+            logger.warning("Cart %s reserved over a running write", cart_id)
+        if Cart.objects.filter(pk=cart_id, user__isnull=True).exists():
+            PendingMerge.objects.get_or_create(cart_id=cart_id, defaults={"user": user})
 
 
 def complete_pending_merges(user):
@@ -520,14 +576,18 @@ def _try_merge(cart_id, user):
     try:
         with transaction.atomic():
             _bound_lock_wait(settings.CART_LOCK_WAIT_MS)
+            _lock_guest_key(cart_id)
             source = (
                 Cart.objects.select_for_update()
+                .annotate(reserved=_reserved(user_id=user.pk))
                 .filter(pk=cart_id, user__isnull=True)
                 .first()
             )
             if source is not None:
+                if source.reserved:
+                    return True  # Another account's: nothing for us to wait for.
                 _merge_carts(source, user)
-            PendingMerge.objects.filter(cart_id=cart_id).delete()
+            PendingMerge.objects.filter(cart_id=cart_id, user=user).delete()
     except (OperationalError, IntegrityError) as exc:
         # A lock not free in time, or a row deleted under the merge. Any other
         # integrity error is a defect and must surface.

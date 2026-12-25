@@ -89,12 +89,16 @@ class CartClaim(models.Model):
 
 
 class PendingMerge(models.Model):
-    """A guest cart signed in to ``user`` whose merge has yet to complete."""
+    """A guest cart signed in to ``user`` whose merge has yet to complete.
+
+    While the row exists no one else can use the cart, so it outlives a deleted
+    account.
+    """
 
     cart_id = models.BigIntegerField(unique=True)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        on_delete=models.DO_NOTHING,
         related_name="+",
         db_constraint=False,
     )
