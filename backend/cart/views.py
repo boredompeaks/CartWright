@@ -30,6 +30,7 @@ from .services import (
     issue_guest_id,
     lock_cart,
     release_claims,
+    release_other_variant_claims,
     resolve_cart,
 )
 
@@ -186,6 +187,7 @@ def _adopt_locked_line(lines, cart_item, product, variant, quantity):
             )
         )
         if adopted:
+            release_other_variant_claims(locked.pk, variant)
             cart_item.quantity = locked.quantity + quantity
             cart_item.variant = variant
         return adopted
@@ -278,8 +280,11 @@ def _save_cart_line(cart_item, named_variant, quantity):
 
         if line.variant_id not in (None, getattr(variant, "pk", None)):
             release_claims(line.pk)
-        elif quantity < line.quantity:
-            cap_claims(line.pk, quantity)
+        else:
+            if quantity < line.quantity:
+                cap_claims(line.pk, quantity)
+            if line.variant_id is None and variant is not None:
+                release_other_variant_claims(line.pk, variant)
 
         line.quantity = quantity
         line.variant = variant

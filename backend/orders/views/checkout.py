@@ -306,6 +306,11 @@ def _same_purchase(order, cart_items, coupon, payload):
     if order.coupon_id != (coupon.pk if coupon else None):
         # a deliberate coupon difference is a new purchase, not a retry
         return False
+    return _same_delivery(order, payload)
+
+
+def _same_delivery(order, payload):
+    """Does the payload agree with ``order`` on payment and delivery?"""
     requested_method, _rejection = _requested_payment_method(payload)
     if requested_method is not None and requested_method != order.payment_method:
         # a deliberate payment-method difference is a new purchase too
@@ -396,7 +401,7 @@ def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
     return None
 
 
-def _replay_placed_cod(request, user, owner, idempotency_key, cart):
+def _replay_placed_cod(request, user, owner, idempotency_key, cart, body):
     """The keyed retry of a COD placement, which left the cart empty."""
     if idempotency_key is None:
         return None
@@ -413,6 +418,20 @@ def _replay_placed_cod(request, user, owner, idempotency_key, cart):
         )
         if order is None or _guest_replay_refused(user, request, order, cart):
             return None
+        # As in ``_replay_by_key``: a guest key names one submission. The lines
+        # have left the cart, so only what the body repeats can be compared.
+        if user is None:
+            code = body.get("coupon_code") or (
+                cart is not None and _checkout_coupon_code(body, cart)
+            )
+            used = order.coupon.code if order.coupon_id else ""
+            if not _same_delivery(order, body) or (
+                code and str(code).lower() != used.lower()
+            ):
+                return Response(
+                    {"error": "idempotency_key_conflict"},
+                    status=status.HTTP_409_CONFLICT,
+                )
         return _checkout_response(order, status.HTTP_200_OK)
 
 
@@ -1868,7 +1887,7 @@ def _place_order(request, idempotency_key, _stale_retried=False):
 
     cart, cart_items, rejection = _resolve_checkout_cart(request)
     if rejection is not None:
-        replay = _replay_placed_cod(request, user, owner, idempotency_key, cart)
+        replay = _replay_placed_cod(request, user, owner, idempotency_key, cart, body)
         return replay or rejection
 
     rejection = _validate_checkout_payload(body)

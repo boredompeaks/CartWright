@@ -99,6 +99,64 @@ class CartClaimTests(CartHelpers):
 
         self.assertEqual(self._lines(account), [(self.a.id, 1)])
 
+    def test_a_legacy_line_retargeted_keeps_what_the_order_did_not_buy(self):
+        for how in ("patch", "add", "sign_in"):
+            with self.subTest(how=how):
+                rose, a = self._product(f"Legacy {how}", f"LEG-{how}")
+                user, client, account = self._shopper()
+                line = CartItem.objects.create(cart=account, product=rose)
+                order, _ = self._checkout(client)
+                other = rose.variants.create(
+                    name="Other", sku=f"OTH-{how}", price="10.00", stock=5
+                )
+                if how == "patch":
+                    self._patch(client, line, quantity=1, variant_id=other.id)
+                    kept = 1
+                elif how == "add":
+                    self._add(client, rose, other, 2)
+                    kept = 3
+                else:
+                    guest, _ = self._guest(rose, other, 2)
+                    self._sign_in(guest, user)
+                    kept = 3
+
+                self._webhook(order)()
+
+                self.assertEqual(self._lines(account), [(other.id, kept)])
+
+    def test_a_guest_cod_retry_with_changed_details_is_a_conflict(self):
+        guest, _ = self._guest(self.rose, self.a, 1)
+        body = {
+            "full_name": "Sale Buyer",
+            "phone": "9876543210",
+            "address": "12 Rose Lane",
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "pincode": "400001",
+            "guest_email": "g@example.com",
+            "payment_method": "cod",
+        }
+
+        def place(**changes):
+            return guest.post(
+                CHECKOUT_URL,
+                {**body, **changes},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="cod-retry",
+            )
+
+        self.assertEqual(place().status_code, 201)
+        self.assertEqual(place().status_code, 200)
+        for changes in (
+            {"address": "99 Other Road"},
+            {"payment_method": "prepaid"},
+            {"shipping_method": "nope"},
+            {"coupon_code": "NOPE"},
+        ):
+            with self.subTest(changes=changes):
+                response = place(**changes)
+                self.assertEqual(response.status_code, 409, response.data)
+
     def test_a_job_for_a_missing_order_does_not_starve_later_jobs(self):
         SaleCleanup.objects.create(order_id=10**9)
         user, client, account = self._shopper((self.rose, self.a, 2))

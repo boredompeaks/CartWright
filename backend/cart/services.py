@@ -28,7 +28,7 @@ from django.utils.crypto import get_random_string
 from rest_framework.exceptions import NotFound
 
 from common.authentication import GUEST_ID_COOKIE
-from orders.models import Order
+from orders.models import Order, OrderItem
 from products.models import Product, ProductVariant
 
 from .models import Cart, CartClaim, CartItem, PendingMerge, SaleCleanup
@@ -236,6 +236,18 @@ def cap_claims(line_id, quantity):
 def release_claims(line_id):
     """The line now buys something else; no order's units are left in it."""
     cap_claims(line_id, 0)
+
+
+def release_other_variant_claims(line_id, variant):
+    """A legacy line now names ``variant``: orders that bought another let go."""
+    bought = OrderItem.objects.filter(
+        order_id=OuterRef("order_id"),
+        product_id=variant.product_id,
+        variant__isnull=False,
+    )
+    CartClaim.objects.filter(
+        Exists(bought), ~Exists(bought.filter(variant=variant)), line_id=line_id
+    ).update(start=0, stop=0)
 
 
 def _move_claims(source_line_id, line_id, base, quantity):
@@ -495,6 +507,10 @@ def _merge_items(source, target):
         if item.pk in claimed:
             _move_claims(item.pk, existing.pk, base, quantity)
             claimed.add(existing.pk)
+        if existing.pk in claimed and None in (existing.variant_id, item.variant_id):
+            named = existing.variant or item.variant
+            if named is not None:
+                release_other_variant_claims(existing.pk, named)
         fields = []
         if existing.variant_id is None and item.variant_id is not None:
             existing.variant = item.variant
