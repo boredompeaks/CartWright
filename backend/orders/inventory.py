@@ -418,8 +418,10 @@ def restore_cod_holds():
             order = open_cod.select_for_update().filter(pk=order_id).first()
             if order is None:
                 continue
-            holds = list(lapsing.filter(order=order))
-            products, variants_by_product = lock_product_rows(holds)
+            owned = lapsing.filter(order=order)
+            products, variants_by_product = lock_product_rows(list(owned))
+            # Read again under the locks: a product delete cascades holds away.
+            holds = list(owned.all())
             restored += lapsing.filter(pk__in=[hold.pk for hold in holds]).update(
                 status=StockReservation.Status.ACTIVE,
                 expires_at=StockReservation.ORDER_LIFETIME_EXPIRY,

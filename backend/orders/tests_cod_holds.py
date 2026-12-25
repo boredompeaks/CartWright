@@ -164,6 +164,34 @@ class CodHoldTests(_Shop, ApiTestCase):
         other.refresh_from_db()
         self.assertEqual((self._stock(), other.stock), (0, 3))
 
+    def test_two_products_without_variants_are_each_taken_once(self):
+        order = self._cod_order()
+        other = self.make_product(name="Second Attar", stock=5)
+        OrderItem.objects.create(
+            order=order,
+            product=other,
+            product_name=other.name,
+            price=other.price,
+            quantity=2,
+            subtotal=other.price * 2,
+        )
+        order.items.update(variant=None)
+        order.stock_reservations.update(variant=None)
+        ProductVariant.objects.all().delete()
+        self._scan(self._parcel(order), "delivered")
+        self.product.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual((self.product.stock, other.stock), (0, 3))
+
+    def test_a_delivery_marked_by_hand_keeps_the_unit_unsellable(self):
+        order = self._cod_order()
+        for status in ("confirmed", "shipped", "delivered"):
+            order.status = status
+            order.save(update_fields=["status"])
+        sweep()
+        self.assertEqual(self._holds(order), [HELD])
+        self.assertEqual((self._stock(), self._available()), (1, 0))
+
     def test_cancel_frees_the_unit_once(self):
         order = self._cod_order()
         staff = self.make_staff()
@@ -264,7 +292,9 @@ class CodHoldTests(_Shop, ApiTestCase):
         """A COD order as placed before this rule: a TTL hold, long lapsed."""
         order = self._cod_order()
         order.stock_reservations.update(
-            status=hold, expires_at=timezone.now() - timedelta(days=2)
+            id=models.F("id") + 1000,
+            status=hold,
+            expires_at=timezone.now() - timedelta(days=2),
         )
         return order
 
@@ -329,8 +359,12 @@ class CodHoldTests(_Shop, ApiTestCase):
     def test_restoring_an_oversold_hold_reports_the_later_order(self):
         first = self._old_order()
         second = self._old_order()
+        # Stock on another variant must not hide the shortfall on this one.
+        self.make_variant(product=self.product, name="Other", stock=5)
+        out = StringIO()
         with self.assertLogs("orders.inventory", level="ERROR") as logs:
-            sweep()
+            call_command("expire_reservations", stdout=out)
+        self.assertIn("restored 2 COD hold(s).", out.getvalue())
         self.assertEqual(
             [record.getMessage() for record in logs.records],
             [
@@ -415,6 +449,22 @@ class CodHoldRaceTests(_Shop, TransactionTestCase):
         self.assertEqual(self._holds(order), [EXPIRED])
         self.assertEqual(self._holds(untouched), [HELD])
 
+    def test_the_restore_survives_a_product_deleted_under_it(self):
+        order = self._cod_order()
+        order.items.update(variant=None)
+        order.stock_reservations.update(variant=None)
+        ProductVariant.objects.all().delete()
+        order.stock_reservations.update(
+            status=EXPIRED, expires_at=timezone.now() - timedelta(days=2)
+        )
+        with transaction.atomic():
+            Product.objects.get(pk=self.product.pk).delete()
+            threads, errors = self._run(sweep)
+            self._await_lock_waiter()
+        threads[0].join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual(self._holds(order), [])
+
     def test_the_restore_waits_for_a_checkout_holding_the_product(self):
         order = self._cod_order()
         order.stock_reservations.update(
@@ -437,4 +487,4 @@ class CodHoldRaceTests(_Shop, TransactionTestCase):
                 if cursor.fetchone()[0]:
                     return
             time.sleep(0.02)
-        self.fail("the sweep never waited for the order lock")
+        self.fail("the sweep never waited for a lock")
