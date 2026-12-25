@@ -5,6 +5,7 @@ import threading
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.contrib import messages
 from django.contrib.auth.models import User
 from django.contrib.messages import get_messages
 from django.db import connection, models
@@ -14,7 +15,7 @@ from rest_framework.test import APIClient
 
 from common.testing import ApiSettings, ApiTestCase
 from orders import admin as orders_admin
-from orders.models import Coupon, Order, OrderStatusEvent
+from orders.models import Coupon, Order, OrderItem, OrderStatusEvent
 from orders.tests_cod_holds import _Shop
 from products.models import (
     ProductVariant,
@@ -116,6 +117,14 @@ def _parcel_form(client, order, status="delivered", parcel=None, tracking="HAND-
 
 def _said(response):
     return " | ".join(str(m) for m in get_messages(response.wsgi_request))
+
+
+def _warnings(response):
+    return [
+        str(m)
+        for m in get_messages(response.wsgi_request)
+        if m.level == messages.WARNING
+    ]
 
 
 @tag("orders")
@@ -259,11 +268,55 @@ class CodHandDeliveryTests(_Shop, ApiTestCase):
                 self.variant.save(update_fields=["stock"])
                 with self.assertLogs("shipping.lifecycle", level="ERROR"):
                     response = route(order, parcel)
-                self.assertIn(f"Order #{order.pk}: {SHORT}", _said(response))
+                self.assertIn(
+                    f"Order #{order.pk}: {SHORT}. Count the shelf and adjust stock.",
+                    _warnings(response),
+                )
                 self.assertEqual(
                     self._state(order),
                     ("delivered", "cod_collected", 0, [CONVERTED]),
                 )
+
+    def test_the_warning_names_every_line_left_on_stock(self):
+        order = self._shipped()
+        other = self.make_product(name="Second Attar", stock=0)
+        OrderItem.objects.create(
+            order=order,
+            product=other,
+            product_name=other.name,
+            price=other.price,
+            quantity=1,
+            subtotal=other.price,
+        )
+        self.variant.stock = 0
+        self.variant.save(update_fields=["stock"])
+        with self.assertLogs("shipping.lifecycle", level="ERROR"):
+            response = _bulk(self.client, order)
+        self.assertIn("taken for Last Attar, Second Attar.", _said(response))
+
+    def test_a_parcel_moved_without_being_delivered_collects_nothing(self):
+        order = self._shipped()
+        parcel = self._parcel(order)
+        _parcel_form(self.client, order, parcel=parcel, status="exception")
+        _parcel_form(self.client, order, parcel=parcel, status="exception")
+        self.assertEqual(self._state(order), ("shipped", "cod_pending", 5, [HELD]))
+
+    def test_a_grid_save_locks_exactly_the_posted_orders(self):
+        order = self._shipped()
+        self._shipped()
+        with patch.object(
+            orders_admin.OrderAdmin,
+            "_locked_orders",
+            wraps=orders_admin.OrderAdmin._locked_orders,
+        ) as locked:
+            _grid(self.client, order)
+        self.assertEqual(list(locked.call_args.args[1]), [order.pk])
+
+    def test_a_bulk_action_is_not_treated_as_a_grid_save(self):
+        order = self._shipped()
+        with patch.object(orders_admin.OrderAdmin, "_lock_grid_deliveries") as lock:
+            _bulk(self.client, order)
+        lock.assert_not_called()
 
     def test_short_stock_through_the_api_is_written_to_the_audit_trail(self):
         order = self._shipped()
@@ -343,7 +396,15 @@ class CodHandDeliveryTests(_Shop, ApiTestCase):
             f"{CHANGELIST}{order.pk}/change/",
             f"/admin/shipping/shipment/{parcel.pk}/change/",
         ):
-            self.assertContains(self.client.get(url), NOTE)
+            fields = self.client.get(url).context["adminform"].form.fields
+            self.assertEqual(
+                [name for name in fields if NOTE in str(fields[name].help_text)],
+                ["status"],
+            )
+            self.assertEqual(
+                [name for name in fields if "title" in fields[name].widget.attrs],
+                ["status"] if url.startswith(CHANGELIST) else [],
+            )
 
 
 @tag("orders")
