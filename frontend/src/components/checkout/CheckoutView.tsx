@@ -10,7 +10,7 @@ import {
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useCart } from "@/lib/use-cart";
-import { formatINR, formatMoney } from "@/lib/money";
+import { formatINR, formatMoney, toHundredths } from "@/lib/money";
 import {
   checkout,
   fetchCodQuote,
@@ -18,7 +18,12 @@ import {
   type CheckoutPayload,
 } from "@/lib/orders-api";
 import { payable } from "@/lib/payable";
-import { getGuestToken, loadAttempt, saveAttempt } from "@/lib/guest-token";
+import {
+  getGuestToken,
+  loadAttempt,
+  paymentNeverOpened,
+  saveAttempt,
+} from "@/lib/guest-token";
 import { templateConfig } from "@/lib/template.config";
 import {
   loadShipping,
@@ -198,7 +203,8 @@ export default function CheckoutView() {
 
   // The shopper left the resumed order to change its details.
   const [declined, setDeclined] = useState(false);
-  const [resumed, setResumed] = useState(false);
+  // Only an order whose payment window never opened may be left.
+  const [canLeave, setCanLeave] = useState(false);
 
   // A reloaded guest resumes the unpaid order the token opens.
   const { data: held, isLoading: heldLoading } = useQuery({
@@ -221,7 +227,7 @@ export default function CheckoutView() {
     if (!resumable || !unpaid) return;
     setShipping({ ...unpaid, email: unpaid.guest_email ?? "" });
     setOrder(unpaid);
-    setResumed(true);
+    setCanLeave(paymentNeverOpened(unpaid.order_number));
     setStep("pay");
   }, [resumable, unpaid]);
 
@@ -321,10 +327,12 @@ export default function CheckoutView() {
   const codOrder = order?.payment_method === "cod";
   const cashOnDelivery = order ? codOrder : byCod;
 
-  const clientSubtotal = cart.items.reduce(
-    (sum, item) => sum + Number(item.product.price) * item.quantity,
+  // In hundredths, so the sums below are exact.
+  const subtotalHundredths = cart.items.reduce(
+    (sum, item) => sum + toHundredths(item.product.price) * item.quantity,
     0,
   );
+  const clientSubtotal = subtotalHundredths / 100;
   const itemCount = (order ?? cart).items.reduce(
     (total: number, item: { quantity: number }) => total + item.quantity,
     0,
@@ -338,6 +346,20 @@ export default function CheckoutView() {
 
   // Courier figure from server truth only; unknown renders no row rather than
   // inventing the screen's static ₹0/complimentary line.
+  // Null until quoted; an empty list is a store that charges no delivery.
+  const deliveryCharge = chosenOption
+    ? chosenOption.free_shipping
+      ? "0"
+      : chosenOption.amount
+    : estimate?.length === 0
+      ? "0"
+      : null;
+  const estimatedTotal =
+    (subtotalHundredths +
+      (cart.items.length > 0 ? toHundredths(deliveryCharge ?? "0") : 0)) /
+    100;
+  const hasCoupon = Boolean(couponCode ?? cart.coupon_code);
+
   const courierValue = order
     ? Number(order.shipping_amount) > 0
       ? money(order.shipping_amount)
@@ -915,15 +937,16 @@ export default function CheckoutView() {
                     phone: shipping.phone,
                   }}
                   guest={isGuest}
+                  onWindowOpen={() => setCanLeave(false)}
                 />
               )}
-              {resumed && !codOrder && (
+              {canLeave && !codOrder && (
                 <button
                   type="button"
                   data-testid="change-details"
                   onClick={() => {
                     setDeclined(true);
-                    setResumed(false);
+                    setCanLeave(false);
                     setOrder(null);
                     setStep("details");
                   }}
@@ -1029,9 +1052,19 @@ export default function CheckoutView() {
             {order ? "Confirmed Total" : "Estimated Total"}
           </span>
           <span className="font-display text-h3 tabular-nums">
-            {money(order?.total_amount ?? (byCod ? codQuote.total : clientSubtotal))}
+            {money(order?.total_amount ?? (byCod ? codQuote.total : estimatedTotal))}
           </span>
         </div>
+        {!order && !byCod && (
+          <p
+            className="mt-2 text-xs text-ink-secondary"
+            data-testid="estimate-note"
+          >
+            {deliveryCharge === null && "Delivery is not included yet. "}
+            {hasCoupon && "Your coupon is not included in this figure. "}
+            The confirmed total, with any tax or offer, is shown before you pay.
+          </p>
+        )}
         {order && <InclusiveTaxNote order={order} />}
         <p className="mt-4 border-t border-hairline pt-4 text-small text-ink-secondary">
           {cashOnDelivery

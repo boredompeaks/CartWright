@@ -27,7 +27,12 @@ from orders.state import (
     precondition_failures,
     transition_allowed,
 )
-from products.models import Product, ProductVariant, StockMovement
+from products.models import (
+    Product,
+    ProductVariant,
+    StockMovement,
+    StockReservation,
+)
 
 from .models import Shipment, ShipmentEvent, ShippingProvider
 from .parcel import build_parcel
@@ -403,8 +408,10 @@ def _rto_terminal(shipment):
     ).exists()
 
 
-def _decrement_cod_sale_stock(order, shipment):
-    """Decrement sold units at collection, once per shipment (note-probed).
+def _decrement_cod_sale_stock(
+    order, shipment, *, reason=StockMovement.Reason.SALE, prefix="cod-sale"
+):
+    """Take the order's units off stock, once per shipment (note-probed).
 
     Mirrors the prepaid sale ledger shape (one SALE row per
     product/variant group) without ``commit_order_sale``: its eligibility
@@ -413,7 +420,7 @@ def _decrement_cod_sale_stock(order, shipment):
     The deterministic note is the idempotency key a poll/webhook replay
     probes before any second decrement.
     """
-    note = f"cod-sale:{shipment.tracking_number}"
+    note = f"{prefix}:{shipment.tracking_number}"
     groups: dict[tuple[int, int | None], int] = {}
     for item in order.items.all().order_by("pk"):
         if item.product_id is None:
@@ -438,7 +445,7 @@ def _decrement_cod_sale_stock(order, shipment):
     ):
         if StockMovement.objects.filter(
             order=order,
-            reason=StockMovement.Reason.SALE,
+            reason=reason,
             note=note,
             product_id=product_id,
             variant_id=variant_id,
@@ -453,21 +460,28 @@ def _decrement_cod_sale_stock(order, shipment):
             Product.objects.get(pk=product_id).adjust_stock(
                 None,
                 -quantity,
-                StockMovement.Reason.SALE,
+                reason,
                 note,
                 variant=variant,
                 order=order,
             )
         except Exception:
             logger.exception(
-                "COD collection stock decrement failed for order %s "
-                "(shipment %s, product %s variant %s); collection stands, "
+                "COD stock decrement failed for order %s "
+                "(shipment %s, product %s variant %s); the scan stands, "
                 "stock needs review",
                 order.pk,
                 shipment.tracking_number,
                 product_id,
                 variant_id,
             )
+
+
+def _end_cod_holds(order, status):
+    """The order's stock story is over: stop its holds narrowing availability."""
+    order.stock_reservations.filter(status=StockReservation.Status.ACTIVE).update(
+        status=status
+    )
 
 
 def _record_cod_collection_side_effects(order, shipment):
@@ -479,6 +493,7 @@ def _record_cod_collection_side_effects(order, shipment):
     """
     consume_sold_lines(order)
     _decrement_cod_sale_stock(order, shipment)
+    _end_cod_holds(order, StockReservation.Status.CONVERTED)
     if order.coupon_id is not None:
         coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
         # Money never blocks on the coupon: an admitted order counts even after
@@ -565,6 +580,17 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
     )
     if COD_QC_HOLD_MARKER not in note:
         _restock_cod_rto_intact(shipment, order)
+        _end_cod_holds(order, StockReservation.Status.RELEASED)
+    else:
+        # Goods awaiting inspection leave sellable stock; staff add back what
+        # passes with a stock adjustment.
+        if not StockMovement.objects.filter(
+            order=order, reason=StockMovement.Reason.SALE
+        ).exists():
+            _decrement_cod_sale_stock(
+                order, shipment, reason=StockMovement.Reason.CORRECTION, prefix="cod-qc"
+            )
+        _end_cod_holds(order, StockReservation.Status.CONVERTED)
 
 
 def _provider_row_for_adapter(adapter):

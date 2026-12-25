@@ -59,6 +59,39 @@ export function saveAttempt(attempt: PendingAttempt | null): void {
   }
 }
 
+const OPENED_KEY = "aurel.payment-opened";
+
+function openedOrders(): string[] {
+  const value: unknown = JSON.parse(
+    window.sessionStorage.getItem(OPENED_KEY) ?? "[]",
+  );
+  if (!Array.isArray(value)) throw new TypeError(OPENED_KEY);
+  return value as string[];
+}
+
+/** Call before the payment window opens: a redirect can skip its callback. */
+export function markPaymentOpened(orderNumber: string): void {
+  try {
+    window.sessionStorage.setItem(
+      OPENED_KEY,
+      JSON.stringify([...openedOrders(), orderNumber]),
+    );
+  } catch {
+    // `paymentNeverOpened` answers false on the same broken storage.
+  }
+}
+
+/** False unless storage can prove it; the rewrite catches a refused write. */
+export function paymentNeverOpened(orderNumber: string): boolean {
+  try {
+    const opened = openedOrders();
+    window.sessionStorage.setItem(OPENED_KEY, JSON.stringify(opened));
+    return !opened.includes(orderNumber);
+  } catch {
+    return false;
+  }
+}
+
 /** Called on logout, and once the order has moved into an account. */
 export function clearGuestToken(): void {
   saveAttempt(null);
