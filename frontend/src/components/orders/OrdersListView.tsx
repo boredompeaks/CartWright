@@ -6,7 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { fetchOrderHistoryPage } from "@/lib/orders-api";
-import { formatINR } from "@/lib/money";
+import { formatMoney } from "@/lib/money";
 import OrderStatusBadge, { formatOrderDate } from "./OrderStatusBadge";
 
 /**
@@ -115,7 +115,7 @@ export default function OrdersListView() {
                       Total
                     </span>
                     <span className="text-money tabular-nums lining-nums">
-                      {formatINR(order.total_amount)}
+                      {formatMoney(order.total_amount, order.currency)}
                     </span>
                   </div>
                 </div>

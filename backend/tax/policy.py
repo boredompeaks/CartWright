@@ -235,7 +235,7 @@ def allocate_discount(lines, discount, *, currency):
     return shares
 
 
-def _normalise_jurisdiction(value):
+def normalise_jurisdiction(value):
     return str(value or "").strip().upper()
 
 
@@ -249,23 +249,23 @@ def resolve_place_of_supply(
 ):
     """Goods: ship-to. B2B services: the registration jurisdiction when known."""
     del seller_jurisdiction  # the policy table owns the rate split
-    country = _normalise_jurisdiction(destination.country)
-    region = _normalise_jurisdiction(destination.region)
+    country = normalise_jurisdiction(destination.country)
+    region = normalise_jurisdiction(destination.region)
     base = f"{country}-{region}" if country and region else (region or country)
     if not base:
         raise TaxRateUnavailable("no destination to resolve a place of supply from")
     lines = tuple(lines)
     goods = [line for line in lines if getattr(line, "kind", "goods") == "goods"]
     if customer_tax_id and len(goods) != len(lines):
-        registered = _normalise_jurisdiction(customer_jurisdiction)
+        registered = normalise_jurisdiction(customer_jurisdiction)
         if registered:
             return registered
     return base
 
 
 def _matches_place(policy_place, wanted):
-    policy_place = _normalise_jurisdiction(policy_place)
-    wanted = _normalise_jurisdiction(wanted)
+    policy_place = normalise_jurisdiction(policy_place)
+    wanted = normalise_jurisdiction(wanted)
     if not policy_place:
         return True
     return wanted == policy_place or wanted.startswith(policy_place + "-")
@@ -317,7 +317,7 @@ def select_policy(*, place_of_supply, currency, as_of, rates):
     """Choose by most specific place, then latest start, then highest version."""
     candidates = []
     for row in rates:
-        if _normalise_jurisdiction(row.currency) != _normalise_jurisdiction(currency):
+        if normalise_jurisdiction(row.currency) != normalise_jurisdiction(currency):
             continue
         starts = getattr(row, "effective_from", None)
         ends = getattr(row, "effective_to", None)
@@ -335,7 +335,7 @@ def select_policy(*, place_of_supply, currency, as_of, rates):
         )
 
     def specificity(row):
-        return len(_normalise_jurisdiction(getattr(row, "place_of_supply", "")))
+        return len(normalise_jurisdiction(getattr(row, "place_of_supply", "")))
 
     best = max(specificity(row) for row in candidates)
     winners = [row for row in candidates if specificity(row) == best]

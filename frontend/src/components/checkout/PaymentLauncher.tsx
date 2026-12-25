@@ -8,7 +8,7 @@ import { ApiError } from "@/lib/api";
 import { createPayment, verifyPayment } from "@/lib/orders-api";
 import { loadRazorpay } from "@/lib/razorpay";
 import { site } from "@/lib/site";
-import { formatINR } from "@/lib/money";
+import { formatMoney } from "@/lib/money";
 import type { Order, PaymentSession } from "@/lib/types";
 
 /**
@@ -278,7 +278,7 @@ export default function PaymentLauncher({
         onClick={startPayment}
         className="bg-ink px-8 py-3 text-sm text-paper transition-colors hover:bg-bronze"
       >
-        {buttonLabel ?? `Pay ${formatINR(order.total_amount)}`}
+        {buttonLabel ?? `Pay ${formatMoney(order.total_amount, order.currency)}`}
       </button>
       <p className="mt-3 text-xs text-ink-secondary">
         A secure Razorpay window will open. Complete the payment there.

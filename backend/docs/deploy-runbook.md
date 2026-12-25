@@ -760,7 +760,8 @@ to silence the guard.
 ### Uptime: `/health/` and the container healthcheck (SPEC-22-04, R-22.12)
 
 `/health/` is public, cheap, and answers **503** while the database is
-unreachable or the media mount is unwritable. Three things consume it:
+unreachable, the media mount is unwritable or the notification pipeline is
+unhealthy. Three things consume it:
 
 1. **The image's own `HEALTHCHECK`** (`backend/Dockerfile`): a loopback probe
    of `/health/` on `$PORT`. A 200 exits 0; anything else - including the
@@ -779,12 +780,14 @@ unreachable or the media mount is unwritable. Three things consume it:
    counters (pending orders, carts, stock) on every call - they left the wire,
    not the request path. Point it at the public URL through the TLS front door,
    not at `127.0.0.1` inside the container, or it measures nothing an outage
-   would break.
+   would break. Run it outside this host's provider and let it warn on TLS
+   expiry too. It answers "is the shop up"; overload is watched separately, see
+   "Where monitoring runs" in `monitoring/README.md`.
 
 **What the public body carries (Q-S2/F2).** Since the health split the
-anonymous body is exactly `{status, checks}`, with `checks` limited to the two
-keys that drive the status code (`database`, `media_writable`) plus the
-pre-launch marker `shipping_configured`. The business counters and
+anonymous body is exactly `{status, checks, load}`, with `checks` limited to the
+three keys that drive the status code (`database`, `media_writable`,
+`notification_outbox_healthy`) plus the pre-launch marker `shipping_configured`. The business counters and
 configuration modes (`pending_orders`, `carts`, the stock counters,
 `smtp_configured`, `razorpay_mode`) moved to a staff-only twin,
 `GET /api/v1/admin/health/`, gated by the `reports.read` capability that

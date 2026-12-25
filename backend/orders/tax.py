@@ -146,6 +146,9 @@ def _refuse_partial_rate(policy, quote):
         missing = regime.missing_components(present)
         if missing:
             raise TaxUnavailable(f"policy {policy.code} lacks " + ", ".join(missing))
+        clash = regime.conflicting_components(present)
+        if clash:
+            raise TaxUnavailable(f"policy {policy.code} stacks " + ", ".join(clash))
 
 
 def record_tax_snapshot(*, order, quote, items_by_key, customer_tax_id=""):
