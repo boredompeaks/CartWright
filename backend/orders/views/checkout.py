@@ -628,7 +628,25 @@ def _validate_checkout_payload(body):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    coupon_code = body.get("coupon_code")
+    if coupon_code is not None and not _is_coupon_code(coupon_code):
+        return Response(
+            {"error": "coupon_code must be a string without NUL bytes"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     return None
+
+
+def _is_coupon_code(value):
+    """Text the coupon lookup can bind: no NUL, no lone surrogate."""
+    if not isinstance(value, str) or "\x00" in value:
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _canonical_guest_email(body):
@@ -2516,6 +2534,9 @@ def validate_redeemable_coupon(code, cart):
     """Shared redeemable gate for the coupon surfaces that resolve against a
     session cart: the full rule set, one uniform body so validation state never
     leaks. Returns ``(coupon, subtotal, None)`` or ``(None, None, rejection)``."""
+    if not _is_coupon_code(code):
+        return None, None, _uniform_coupon_rejection()
+
     try:
         coupon = Coupon.objects.get(code__iexact=code)
 
