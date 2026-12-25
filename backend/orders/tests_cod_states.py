@@ -8,8 +8,10 @@ from decimal import Decimal
 from unittest import mock
 
 from django.contrib.auth.models import Group, User
+from django.core import mail
 from django.test import RequestFactory, tag
 
+from common import notifications
 from common.roles import ROLE_SUPPORT
 from common.testing import ApiTestCase
 from orders import state as order_state
@@ -297,6 +299,25 @@ class CodCheckoutTests(ApiTestCase):
         self.assertEqual(res.data["payment_method"], "cod")
         self.assertEqual(res.data["payment_status"], "cod_pending")
         self.assertIsNone(res.data["user"])
+
+    def test_guest_cod_placement_mails_the_order_number_once_and_no_token(self):
+        guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=guest)
+        args = {"guest_email": "guest@example.com", "payment_method": "cod"}
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.checkout(client=guest, idempotency_key="cod-mail", **args)
+            self.checkout(client=guest, idempotency_key="cod-mail", **args)
+        notifications.drain_notifications()
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["guest@example.com"])
+        self.assertIn(res.data["order_number"], mail.outbox[0].body)
+        self.assertNotIn(res.data["guest_token"], mail.outbox[0].body)
+
+    def test_account_cod_placement_sends_no_new_mail(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.checkout(payment_method="cod").status_code, 201)
+        notifications.drain_notifications()
+        self.assertEqual(mail.outbox, [])
 
     def test_identical_cod_replay_collapses_onto_the_first_order(self):
         first = self.checkout(

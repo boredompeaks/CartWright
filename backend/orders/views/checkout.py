@@ -25,6 +25,7 @@ from rest_framework.response import Response
 
 from cart.models import CartItem
 from cart.services import claim_cart_lines, locked_cart, resolve_cart
+from common import notifications
 from common.models import AuditEvent
 from common.money import quantize_money
 from config.openapi import ERROR_ENVELOPE_REF
@@ -2337,6 +2338,9 @@ def _create_order_atomically(
             _reserve_coupon(coupon, order)
 
             _record_order_trail(user, order, cart_items, coupon, shipping)
+
+            if user is None and payment_method == PAYMENT_METHOD_COD:
+                notifications.enqueue_durable("order.cod_placed", {"order": order})
 
     except IntegrityError:
         # #82: two cross-session guest checkouts carrying the same
