@@ -268,3 +268,48 @@ describe("placing a COD order", () => {
     expect(find("payment-launcher")).not.toBeNull();
   });
 });
+
+describe("a total that moved after the quote", () => {
+  const changed = new ApiError(409, "changed", undefined, {
+    code: "total_changed",
+    total: "1250.00",
+    currency: "INR",
+  });
+
+  it("shows the new total and places the order only on a second confirm", async () => {
+    mocks.checkout.mockRejectedValueOnce(changed);
+    await toReview();
+    await click("payment-method-cod");
+    mocks.fetchCodQuote.mockResolvedValue({ total: "1250.00", currency: "INR" });
+    await click("create-order");
+    expect(payload(0).expected_total).toBe("1050.00");
+    expect(container.querySelector('[role="alert"]')!.textContent).toBe(
+      "The total is now ₹1,250.00. Check it and place your order again.",
+    );
+    expect(find("cod-amount")!.textContent).toContain("₹1,250.00");
+    expect(mocks.checkout).toHaveBeenCalledTimes(1);
+    await click("create-order");
+    expect(payload(1).expected_total).toBe("1250.00");
+    expect(payload(1).address).toBe(DETAILS.address);
+    expect(mocks.replace).toHaveBeenCalledWith("/orders/7");
+  });
+
+  it("sends no total for an online order", async () => {
+    mocks.checkout.mockResolvedValue(placed({ payment_method: "prepaid" }));
+    await toReview();
+    await click("create-order");
+    expect(payload(0)).not.toHaveProperty("expected_total");
+  });
+});
+
+describe("a throttled COD quote", () => {
+  it("says so and offers COD again after a retry", async () => {
+    mocks.fetchCodQuote.mockRejectedValueOnce(new ApiError(429, "Slow down"));
+    await toReview();
+    expect(find("payment-method-cod")).toBeNull();
+    expect(container.textContent).toContain("couldn't check cash on delivery");
+    await click("retry-cod-quote");
+    expect(find("payment-method-cod")).not.toBeNull();
+    expect(container.textContent).not.toContain("couldn't check");
+  });
+});

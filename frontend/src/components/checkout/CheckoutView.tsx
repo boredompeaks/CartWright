@@ -214,6 +214,8 @@ export default function CheckoutView() {
   });
   const codQuote = codQuery.data ?? null;
   const codOffered = codQuote !== null;
+  const codThrottled =
+    codQuery.error instanceof ApiError && codQuery.error.status === 429;
   const byCod = payBy === "cod" && codOffered;
 
   // Anonymous visitors go to the register door before any guest branch paints.
@@ -384,7 +386,9 @@ export default function CheckoutView() {
       pincode: details.pincode,
       coupon_code: couponCode ?? cart.coupon_code ?? undefined,
       shipping_method: selectedMethod ?? undefined,
-      ...(byCod ? { payment_method: "cod" as const } : {}),
+      ...(byCod
+        ? { payment_method: "cod" as const, expected_total: codQuote.total }
+        : {}),
     };
     checkout(payload, attemptKey.current || undefined)
       .then((created) => {
@@ -409,7 +413,17 @@ export default function CheckoutView() {
         if (answered) {
           queryClient.invalidateQueries({ queryKey: ["cod-quote"] });
         }
-        if (err instanceof ApiError) {
+        if (err instanceof ApiError && err.extras?.code === "total_changed") {
+          queryClient.invalidateQueries({ queryKey: ["cart"] });
+          const total = formatMoney(
+            String(err.extras.total),
+            String(err.extras.currency),
+          );
+          setRefused(false);
+          setCreationError(
+            `The total is now ${total}. Check it and place your order again.`,
+          );
+        } else if (err instanceof ApiError) {
           // The backend's uniform guest 403 becomes a sign-in hand-off; its
           // own message is the copy.
           setRefused(rawAuthStatus === "anonymous" && err.status === 403);
@@ -623,10 +637,28 @@ export default function CheckoutView() {
                   in cash on delivery
                 </p>
               )}
-              {payBy === "cod" && !codOffered && !codQuery.isFetching && (
+              {payBy === "cod" &&
+                !codOffered &&
+                !codThrottled &&
+                !codQuery.isFetching && (
                 <p className="mt-4 text-sm text-danger">
                   Cash on delivery isn&apos;t available for this order. You can
                   pay online instead.
+                </p>
+              )}
+              {codThrottled && !codQuery.isFetching && (
+                <p className="mt-4 text-sm text-danger">
+                  We couldn&apos;t check cash on delivery just now. Wait a
+                  moment, then{" "}
+                  <button
+                    type="button"
+                    data-testid="retry-cod-quote"
+                    onClick={() => codQuery.refetch()}
+                    className="underline underline-offset-4"
+                  >
+                    try again
+                  </button>
+                  .
                 </p>
               )}
             </div>

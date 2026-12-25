@@ -63,6 +63,8 @@ export type CheckoutPayload = {
   shipping_method?: string;
   /** Absent means online. */
   payment_method?: "cod";
+  /** The total the shopper was shown; a different one answers 409. */
+  expected_total?: string;
 };
 
 /** What a COD checkout would charge now; null means COD is not on offer. */
