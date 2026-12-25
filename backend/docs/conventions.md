@@ -53,6 +53,7 @@ Money-path writers acquire row locks left to right, never a left row while holdi
 
 Order-owned children follow their order: `Order -> Refund / ReturnRequest`. The `Shipment` pair runs the other way: every parcel writer locks `Shipment` before `Order` (`shipping.lifecycle.sync_order_status`, `shipping.admin`), because a carrier scan is driven by the parcel and only then syncs its order - never take `Order` and then wait for a `Shipment` row.
 
+- Tax policy saves serialise on the advisory lock in `TaxPolicy.clean`, taken before any policy or rate row is written.
 - A newly inserted row is not an existing-row lock, but every row its foreign keys reference is locked before the insert. PostgreSQL runs Django's deferred FK checks at COMMIT and takes KEY SHARE on the parent, so an unheld parent becomes a lock acquired after every row lock the transaction already took.
 - Lock product sets by ascending pk, products before variants (`orders.inventory.lock_product_rows`).
 - A joined `select_for_update()` locks every joined table; pass `of=("self",)` when only the driving row is protected (`shipping.pricing`).
