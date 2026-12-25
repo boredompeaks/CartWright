@@ -153,6 +153,31 @@ class _CodTotalOverCap(Exception):
     """A COD checkout priced above the store's COD cap (settings)."""
 
 
+class _TotalChanged(Exception):
+    """The priced total is not the one the shopper was shown."""
+
+    def __init__(self, total):
+        super().__init__(total)
+        self.total = total
+
+
+# No sign, exponent or special value: nothing Decimal() reads beyond plain money.
+EXPECTED_TOTAL_PATTERN = re.compile(r"[0-9]{1,8}(\.[0-9]{1,2})?")
+
+
+def _expected_total(body):
+    """``(total, rejection)`` for the body's optional expected_total."""
+    if "expected_total" not in body:
+        return None, None
+    raw = body.get("expected_total")
+    if not isinstance(raw, str) or not EXPECTED_TOTAL_PATTERN.fullmatch(raw):
+        return None, Response(
+            {"error": "expected_total must be a decimal amount string"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return Decimal(raw), None
+
+
 # The payment method the client names at checkout; absent means prepaid,
 # exactly the model default the row carried before COD input existed.
 def _requested_payment_method(body):
@@ -629,7 +654,25 @@ def _validate_checkout_payload(body):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    coupon_code = body.get("coupon_code")
+    if coupon_code is not None and not _is_coupon_code(coupon_code):
+        return Response(
+            {"error": "coupon_code must be a string without NUL bytes"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     return None
+
+
+def _is_coupon_code(value):
+    """Text the coupon lookup can bind: no NUL, no lone surrogate."""
+    if not isinstance(value, str) or "\x00" in value:
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _canonical_guest_email(body):
@@ -1921,6 +1964,12 @@ _CHECKOUT_REQUEST = inline_serializer(
             required=False,
             help_text="Absent means prepaid.",
         ),
+        "expected_total": serializers.CharField(
+            required=False,
+            help_text="The total shown to the shopper, as a decimal string. "
+            "A different priced total answers 409 total_changed and places "
+            "nothing.",
+        ),
     },
 )
 _APPLY_COUPON_REQUEST = inline_serializer(
@@ -2049,6 +2098,10 @@ def _place_order(request, idempotency_key, _stale_retried=False):
         return rejection
 
     payment_method, rejection = _requested_payment_method(body)
+    if rejection is not None:
+        return rejection
+
+    _shown, rejection = _expected_total(body)
     if rejection is not None:
         return rejection
 
@@ -2283,6 +2336,11 @@ def _create_order_atomically(
                 tax_error,
             )
 
+            # Raised, so the COD line removal above rolls back with it.
+            shown_total, _rejection = _expected_total(body)
+            if shown_total is not None and shown_total != shipping[4]:
+                raise _TotalChanged(shipping[4])
+
             order = _create_order_row(
                 user,
                 guest_email,
@@ -2409,6 +2467,19 @@ def _create_order_atomically(
             },
             status=status.HTTP_400_BAD_REQUEST,
         )
+    except _TotalChanged as exc:
+        # The full envelope: the handler would otherwise label it "conflict".
+        return Response(
+            {
+                "error": "The order total has changed. Review it and confirm again.",
+                "code": "total_changed",
+                "details": {
+                    "total": money_string(exc.total),
+                    "currency": settings.DEFAULT_CURRENCY,
+                },
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
     except ShippingUnavailable as exc:
         # The transaction rolled back whole: 400 with the reason, never a 500 and
         # never a silent free shipment.
@@ -2520,6 +2591,9 @@ def validate_redeemable_coupon(code, cart):
     """Shared redeemable gate for the coupon surfaces that resolve against a
     session cart: the full rule set, one uniform body so validation state never
     leaks. Returns ``(coupon, subtotal, None)`` or ``(None, None, rejection)``."""
+    if not _is_coupon_code(code):
+        return None, None, _uniform_coupon_rejection()
+
     try:
         coupon = Coupon.objects.get(code__iexact=code)
 

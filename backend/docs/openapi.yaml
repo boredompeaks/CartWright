@@ -3861,6 +3861,10 @@ components:
 
             * `prepaid` - prepaid
             * `cod` - cod
+        expected_total:
+          type: string
+          description: The total shown to the shopper, as a decimal string. A different
+            priced total answers 409 total_changed and places nothing.
       required:
       - address
       - city

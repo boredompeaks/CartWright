@@ -9,6 +9,7 @@ Each pin below is one literal repro; on the unhardened base they fail with
 the quoted 500/201, never with the 400 they assert.
 """
 
+import json
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -43,6 +44,12 @@ class CheckoutInputValidationTests(ApiTestCase):
             HTTP_IDEMPOTENCY_KEY=key,
         )
 
+    def post_json(self, url, payload, **headers):
+        # ASCII-escaped, so a lone surrogate reaches the server as a client sends it.
+        return self.client.post(
+            url, json.dumps(payload), content_type="application/json", **headers
+        )
+
     def assert_refused(self, response):
         body = getattr(response, "data", response.content)
         self.assertEqual(response.status_code, 400, body)
@@ -64,6 +71,28 @@ class CheckoutInputValidationTests(ApiTestCase):
         for field in ("full_name", "address", "city", "state"):
             with self.subTest(field=field):
                 self.assert_refused(self.post_checkout(**{field: "a\x00b"}))
+
+    def test_coupon_code_that_is_not_clean_text_is_refused(self):
+        # Base: a 500 from the coupon lookup (#315).
+        self.client.raise_request_exception = False
+        for code in ("a\x00b", "a\ud800b", ["X"], {"a": 1}, 5, False):
+            with self.subTest(code=code):
+                payload = self.checkout_payload(coupon_code=code)
+                self.assert_refused(
+                    self.post_json(
+                        CHECKOUT_URL, payload, HTTP_IDEMPOTENCY_KEY=uuid4().hex
+                    )
+                )
+
+    def test_coupon_endpoints_refuse_a_code_that_is_not_clean_text(self):
+        self.client.raise_request_exception = False
+        urls = ("/api/v1/store/orders/apply-coupon/", "/api/v1/store/cart/coupon/")
+        for url in urls:
+            for code in ("a\x00b", "a\ud800b", ["X"], {"a": 1}, 5):
+                with self.subTest(url=url, code=code):
+                    response = self.post_json(url, {"code": code})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.json()["error"], "Invalid coupon code")
 
     # -- 2. pincode JSON list: base 500 (AttributeError at .strip()) --------
 

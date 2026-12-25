@@ -67,6 +67,8 @@ export type CheckoutPayload = {
   payment_method?: "cod";
   /** Guests only; an account order ignores it. */
   guest_email?: string;
+  /** The total the shopper was shown; a different one answers 409. */
+  expected_total?: string;
 };
 
 /** What a COD checkout would charge now; null means COD is not on offer. */

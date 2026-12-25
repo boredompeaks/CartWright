@@ -190,6 +190,16 @@ export default function CheckoutView() {
     stepHeading.current?.focus();
   }, [step]);
 
+  // The disabled submit button drops focus, so send it on to the refusal.
+  const reviewError = useRef<HTMLParagraphElement | null>(null);
+  useEffect(() => {
+    if (creationError) reviewError.current?.focus();
+  }, [creationError]);
+
+  // The shopper left the resumed order to change its details.
+  const [declined, setDeclined] = useState(false);
+  const [resumed, setResumed] = useState(false);
+
   // A reloaded guest resumes the unpaid order the token opens.
   const { data: held, isLoading: heldLoading } = useQuery({
     queryKey: ["orders", "guest"],
@@ -201,6 +211,7 @@ export default function CheckoutView() {
   const unpaid = isGuest && !order && held && payable(held) ? held : null;
   const lines = (pairs: [number | null, number][]) => pairs.sort().join();
   const resumable =
+    !declined &&
     unpaid !== null &&
     cart !== undefined &&
     lines(cart.items.map((i) => [i.product.id, i.quantity])) ===
@@ -210,6 +221,7 @@ export default function CheckoutView() {
     if (!resumable || !unpaid) return;
     setShipping({ ...unpaid, email: unpaid.guest_email ?? "" });
     setOrder(unpaid);
+    setResumed(true);
     setStep("pay");
   }, [resumable, unpaid]);
 
@@ -241,6 +253,8 @@ export default function CheckoutView() {
   });
   const codQuote = codQuery.data ?? null;
   const codOffered = codQuote !== null;
+  const codThrottled =
+    codQuery.error instanceof ApiError && codQuery.error.status === 429;
   const byCod = payBy === "cod" && codOffered;
 
   // Flag off: the register door. `replace` keeps Back from bounce-landing
@@ -384,7 +398,9 @@ export default function CheckoutView() {
       pincode: details.pincode,
       coupon_code: couponCode ?? cart.coupon_code ?? undefined,
       shipping_method: selectedMethod ?? undefined,
-      ...(byCod ? { payment_method: "cod" as const } : {}),
+      ...(byCod
+        ? { payment_method: "cod" as const, expected_total: codQuote.total }
+        : {}),
       ...(isGuest ? { guest_email: details.email.trim() } : {}),
     };
     placeOrder(payload, details);
@@ -435,6 +451,15 @@ export default function CheckoutView() {
         }
         if (!(err instanceof ApiError)) {
           setCreationError("Could not create the order. Try again.");
+        } else if (err.extras?.code === "total_changed") {
+          queryClient.invalidateQueries({ queryKey: ["cart"] });
+          const total = formatMoney(
+            String(err.extras.total),
+            String(err.extras.currency),
+          );
+          setCreationError(
+            `The total is now ${total}. Check it and place your order again.`,
+          );
         } else if (err.message === "idempotency_key_conflict") {
           attemptKey.current = newAttemptKey();
           setCreationError(
@@ -683,7 +708,9 @@ export default function CheckoutView() {
                       name="payment-method"
                       value={method}
                       checked={(byCod ? "cod" : "online") === method}
-                      disabled={method === "cod" && !codOffered}
+                      disabled={
+                        method === "cod" ? !codOffered : unresolved === "cod"
+                      }
                       onChange={() => {
                         setPayBy(method);
                         setCreationError(null);
@@ -706,20 +733,43 @@ export default function CheckoutView() {
                   in cash on delivery
                 </p>
               )}
-              {payBy === "cod" && !codOffered && !codQuery.isFetching && (
+              {payBy === "cod" &&
+                !codOffered &&
+                !codThrottled &&
+                !codQuery.isFetching && (
                 <p className="mt-4 text-sm text-danger">
                   Cash on delivery isn&apos;t available for this order. You can
                   pay online instead.
                 </p>
               )}
+              {codThrottled && !codQuery.isFetching && (
+                <p className="mt-4 text-sm text-danger">
+                  We couldn&apos;t check cash on delivery just now. Wait a
+                  moment, then{" "}
+                  <button
+                    type="button"
+                    data-testid="retry-cod-quote"
+                    onClick={() => codQuery.refetch()}
+                    className="underline underline-offset-4"
+                  >
+                    try again
+                  </button>
+                  .
+                </p>
+              )}
             </div>
 
             {creationError && (
-              <p role="alert" className="mt-4 text-sm text-danger">
+              <p
+                ref={reviewError}
+                tabIndex={-1}
+                role="alert"
+                className="mt-4 text-sm text-danger"
+              >
                 {creationError}
               </p>
             )}
-            {creationError && payBy === "cod" && (
+            {creationError && payBy === "cod" && unresolved !== "cod" && (
               <button
                 type="button"
                 data-testid="switch-to-online"
@@ -866,6 +916,21 @@ export default function CheckoutView() {
                   }}
                   guest={isGuest}
                 />
+              )}
+              {resumed && !codOrder && (
+                <button
+                  type="button"
+                  data-testid="change-details"
+                  onClick={() => {
+                    setDeclined(true);
+                    setResumed(false);
+                    setOrder(null);
+                    setStep("details");
+                  }}
+                  className="mt-4 text-sm underline underline-offset-4"
+                >
+                  Change details
+                </button>
               )}
             </div>
           </section>
