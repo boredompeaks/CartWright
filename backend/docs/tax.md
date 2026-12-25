@@ -62,6 +62,13 @@ available per policy (`rounding_mode=half_even`).
 - The policy's `inclusive` flag decides; rate rows have none.
 - IN-GST: `cgst` needs `sgst`/`utgst` on the same tax code and target, and the
   reverse. The admin refuses to save one half; checkout refuses to charge it.
+- IN-GST: `igst` with `cgst`/`sgst`/`utgst`, or `sgst` with `utgst`, on one
+  line is refused the same way.
+- `place_of_supply` is stored as checkout spells it (`IN-Karnataka` becomes
+  `IN-KA`); a place the regime does not know is refused at save.
+- `currency` is stored upper-case; one checkout cannot charge is refused.
+- `effective_from`/`effective_to` are calendar days in `TIME_ZONE` (default
+  `UTC`), so under the default a new rate starts at 05:30 IST.
 - IN-GST: `state` must be a known state or union territory (name or code),
   else checkout answers 400 on `state`.
 - A fully discounted line has no taxable value: a zero total carries zero tax.
@@ -104,7 +111,9 @@ says why. The hook is present and **off by default**
 4. The policy itself: most specific `place_of_supply` (state over country).
    Two policies of one place and currency must not overlap in time: saving one
    is refused, and so is pricing. End the old policy (`effective_to`) before
-   the new one starts; neither date nor `version` picks a winner. A selected policy with no rate rows is refused, never
+   the new one starts; neither date nor `version` picks a winner. PostgreSQL
+   enforces this with an exclusion constraint (no extension needed); migration
+   `tax.0002` stops and names any overlapping pairs already stored. A selected policy with no rate rows is refused, never
    silently replaced by a broader policy. Place of supply is the ship-to for
    goods (the customer's registration jurisdiction for B2B services), with GST
    state names normalized to state codes.

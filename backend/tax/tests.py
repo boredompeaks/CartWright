@@ -971,7 +971,9 @@ class RateTableLoaderTests(TestCase):
         first = self._policy()
         self._rate(first)
         self._rate(first, tax_kind="sgst")
-        second = self._policy(code="in-gst-alt", version="2026-05-01")
+        second = self._policy(
+            code="in-gst-alt", version="2026-05-01", place_of_supply="IN"
+        )
         self._rate(second)
         with self.assertNumQueries(1):
             rows = effective_policy_rows(currency="INR", as_of=date(2026, 6, 1))
