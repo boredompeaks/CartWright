@@ -258,9 +258,11 @@ payment events with outcome `refused` and no order; each has a
 docker compose exec backend python manage.py shell -c 'from orders.models import PaymentEvent as E; print(*E.objects.filter(event_type="payment.captured", outcome="refused", order=None).values_list("created_at", "gateway_payment_id", "amount"), sep="\n")'
 ```
 
-For each, open the payment in the gateway dashboard. If it is still captured and
-belongs to this store (another store may share the account), refund it there and
-cancel any unpaid order holding that gateway order id. Nothing applies these rows
+For each, first look for an order carrying that payment id: if it is paid, the
+browser callback applied it and there is nothing to do. Otherwise open the
+payment in the gateway dashboard. If it is still captured and belongs to this
+store (another store may share the account), refund it there and cancel any
+unpaid order holding that gateway order id. Nothing applies these rows
 automatically. A capture still waiting (outcome `recorded`, no order) whose
 order never appears is handled the same way; no alert is sent for it.
 
