@@ -2,6 +2,7 @@
 
 // Lookup contract (pinned by page.test.ts): explicit submit only, token read once
 // and never in state, and a 404 is one uniform miss — no order-existence oracle.
+import Link from "next/link";
 import { useState } from "react";
 import { inputClass } from "@/lib/ui";
 import {
@@ -189,6 +190,13 @@ export default function TrackOrderPage() {
           See where your parcel is. You need your order number, plus the
           order token from your confirmation if you checked out without an
           account. Signed in? The token is optional.
+        </p>
+        <p className="mt-2 text-small text-ink-secondary">
+          Checked out as a guest and don&apos;t have the token?{" "}
+          <Link href="/orders/guest" className="underline underline-offset-4">
+            Open your order with an emailed code
+          </Link>
+          .
         </p>
         <form onSubmit={onSubmit} className="mt-8 space-y-6" noValidate>
           <div>

@@ -33,11 +33,15 @@ export default function PaymentLauncher({
   order,
   contact,
   buttonLabel,
+  guest = false,
 }: {
   order: Order;
   contact: PaymentContact;
   buttonLabel?: string;
+  /** Pays with the held guest order token; links avoid account pages. */
+  guest?: boolean;
 }) {
+  const orderHref = guest ? "/orders/guest" : `/orders/${order.id}`;
   const router = useRouter();
   const queryClient = useQueryClient();
   const [phase, setPhase] = useState<PayPhase>({ kind: "ready" });
@@ -53,7 +57,7 @@ export default function PaymentLauncher({
   const startPayment = () => {
     setPhase({ kind: "working", label: "Contacting payment gateway…" });
     let session: PaymentSession;
-    createPayment(order.id)
+    createPayment(order.id, guest)
       .then((s) => {
         session = s;
         return loadRazorpay();
@@ -115,16 +119,19 @@ export default function PaymentLauncher({
   }) => {
     setPendingConfirm(response);
     setPhase({ kind: "working", label: "Confirming your payment…" });
-    verifyPayment({
-      razorpay_order_id: response.razorpay_order_id,
-      razorpay_payment_id: response.razorpay_payment_id,
-      razorpay_signature: response.razorpay_signature,
-      order_id: order.id,
-    })
+    verifyPayment(
+      {
+        razorpay_order_id: response.razorpay_order_id,
+        razorpay_payment_id: response.razorpay_payment_id,
+        razorpay_signature: response.razorpay_signature,
+        order_id: order.id,
+      },
+      guest,
+    )
       .then(() => {
         queryClient.invalidateQueries({ queryKey: ["cart"] });
         queryClient.invalidateQueries({ queryKey: ["orders"] });
-        router.push(`/orders/${order.id}?payment=success`);
+        router.push(`${orderHref}?payment=success`);
       })
       .catch((err: unknown) => {
         if (err instanceof ApiError) {
@@ -177,7 +184,7 @@ export default function PaymentLauncher({
           Do not retry this payment — it has already been charged.
         </p>
         <Link
-          href={`/orders/${order.id}`}
+          href={orderHref}
           className="mt-4 inline-block text-sm underline underline-offset-4 transition-colors hover:text-bronze"
         >
           View order status
@@ -198,10 +205,10 @@ export default function PaymentLauncher({
           marked confirmed, contact support.
         </p>
         <Link
-          href="/orders"
+          href={guest ? orderHref : "/orders"}
           className="mt-4 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
         >
-          View orders
+          {guest ? "View order" : "View orders"}
         </Link>
       </div>
     );

@@ -4,6 +4,8 @@
  * and every accessor degrades to "no token" during SSR or when storage fails.
  */
 
+import type { CheckoutPayload } from "./orders-api";
+
 /** Non-secret key; the stored VALUE is the credential. */
 export const GUEST_TOKEN_STORAGE_KEY = "aurel.guest-order";
 
@@ -28,8 +30,38 @@ export function setGuestToken(token: string): void {
   }
 }
 
-/** The explicit-logout clear point. No other caller, no event binding. */
+/** A guest checkout sent but not yet answered, so a reload can replay it. */
+export type PendingAttempt = { key: string; payload: CheckoutPayload };
+
+const ATTEMPT_KEY = "aurel.guest-attempt";
+
+export function loadAttempt(): PendingAttempt | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.sessionStorage.getItem(ATTEMPT_KEY);
+    return raw ? (JSON.parse(raw) as PendingAttempt) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `null` forgets it: the server has answered. */
+export function saveAttempt(attempt: PendingAttempt | null): void {
+  try {
+    if (typeof window === "undefined") return;
+    if (attempt) {
+      window.sessionStorage.setItem(ATTEMPT_KEY, JSON.stringify(attempt));
+    } else {
+      window.sessionStorage.removeItem(ATTEMPT_KEY);
+    }
+  } catch {
+    // Storage unavailable: the in-memory attempt key still covers a retry.
+  }
+}
+
+/** Called on logout, and once the order has moved into an account. */
 export function clearGuestToken(): void {
+  saveAttempt(null);
   try {
     if (typeof window === "undefined") return;
     window.sessionStorage.removeItem(GUEST_TOKEN_STORAGE_KEY);

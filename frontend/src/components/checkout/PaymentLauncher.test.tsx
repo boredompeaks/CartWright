@@ -116,7 +116,7 @@ describe("PaymentLauncher confirmation retry", () => {
     expect(mocks.verifyPayment).toHaveBeenLastCalledWith({
       ...SIGNED,
       order_id: ORDER.id,
-    });
+    }, false);
     expect(mocks.createPayment).toHaveBeenCalledTimes(1);
     expect(mocks.push).toHaveBeenCalledWith("/orders/42?payment=success");
   });
@@ -172,5 +172,24 @@ describe("PaymentLauncher confirmation retry", () => {
     expect(
       container.querySelector('[data-testid="captured-dead-end"]'),
     ).not.toBeNull();
+  });
+});
+
+describe("PaymentLauncher for a guest", () => {
+  it("pays and verifies with the token flag and lands on the guest page", async () => {
+    await act(async () => {
+      root.render(<PaymentLauncher order={ORDER} contact={{}} guest />);
+    });
+    mocks.createPayment.mockResolvedValue({ razorpay_order_id: "order_1" });
+    mocks.verifyPayment.mockResolvedValue({});
+    await act(async () => {
+      button("pay-button").click();
+    });
+    await act(async () => {
+      mocks.razorpayHandler!(SIGNED);
+    });
+    expect(mocks.createPayment).toHaveBeenCalledWith(ORDER.id, true);
+    expect(mocks.verifyPayment.mock.lastCall?.[1]).toBe(true);
+    expect(mocks.push).toHaveBeenCalledWith("/orders/guest?payment=success");
   });
 });
