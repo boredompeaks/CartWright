@@ -1206,9 +1206,10 @@ can leave a duplicate `Default` - delete the unintended `Default` afterwards
 A COD order holds its units until delivery, cancellation or refusal; nothing
 cancels it automatically, so an abandoned one keeps stock unsellable. Find old
 ones, then cancel those that will never ship:
-`/admin/orders/order/?payment_method__exact=cod&payment_status__exact=cod_pending&status__in=pending,confirmed,shipped,delivered&o=1`
+`/admin/orders/order/?payment_method__exact=cod&payment_status__exact=cod_pending&status__in=pending,confirmed,shipped&o=1`
 
-The `expire_reservations` sweep restores holds that lapsed before this rule.
+The `expire_reservations` sweep restores holds that lapsed before this rule,
+for orders not yet delivered or cancelled.
 `COD order <id> has no stock left` at ERROR means those units were resold:
 restock or cancel that order.
 

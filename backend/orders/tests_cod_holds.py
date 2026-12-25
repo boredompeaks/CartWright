@@ -128,7 +128,7 @@ class CodHoldTests(_Shop, ApiTestCase):
         response = self.client.get(
             "/admin/orders/order/?payment_method__exact=cod"
             "&payment_status__exact=cod_pending"
-            "&status__in=pending,confirmed,shipped,delivered&o=1"
+            "&status__in=pending,confirmed,shipped&o=1"
         )
         self.assertContains(response, order.order_number)
 
@@ -339,6 +339,7 @@ class CodHoldTests(_Shop, ApiTestCase):
         order = self._old_order(hold=EXPIRED)
         for changes in (
             {"status": "cancelled"},
+            {"status": "delivered"},
             {"payment_status": "cod_collected"},
             {"payment_status": "cod_refused"},
             {"payment_method": "prepaid", "payment_status": "pending"},
@@ -355,6 +356,51 @@ class CodHoldTests(_Shop, ApiTestCase):
                 )
                 sweep()
                 self.assertEqual(self._holds(order), [EXPIRED])
+
+    def test_the_sweep_does_not_rehold_orders_already_handed_over(self):
+        # Delivered by hand before the rule, with stock corrected by adjustment.
+        self.variant.stock = 3
+        self.variant.save(update_fields=["stock"])
+        staff = self.make_staff()
+        for _ in range(2):
+            order = self._old_order()
+            order.stock_reservations.update(id=models.F("id") + order.pk)
+            for status in ("confirmed", "shipped", "delivered"):
+                order.status = status
+                order.save(update_fields=["status"])
+            self.product.adjust_stock(
+                staff,
+                -1,
+                StockMovement.Reason.CORRECTION,
+                "handed over",
+                variant=self.variant,
+            )
+        with self.assertNoLogs("orders.inventory", level="ERROR"):
+            sweep()
+        self.assertEqual((self._stock(), self._available()), (1, 1))
+        response = self._place(self._buyer_with_cart(), "prepaid")
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_a_qc_refusal_of_units_already_sold_takes_nothing_more(self):
+        self.variant.stock = 3
+        self.variant.save(update_fields=["stock"])
+        order = self._cod_order()
+        self.product.adjust_stock(
+            None,
+            -1,
+            StockMovement.Reason.SALE,
+            "sold",
+            variant=self.variant,
+            order=order,
+        )
+        self._scan(self._parcel(order), "exception", "rto")
+        self.assertEqual(self._stock(), 2)
+        self.assertEqual(self._holds(order), [CONVERTED])
+        self.assertFalse(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.CORRECTION
+            ).exists()
+        )
 
     def test_restoring_an_oversold_hold_reports_the_later_order(self):
         first = self._old_order()

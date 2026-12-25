@@ -404,7 +404,7 @@ def restore_cod_holds():
     lapsable = (StockReservation.Status.ACTIVE, StockReservation.Status.EXPIRED)
     open_cod = Order.objects.filter(
         payment_method=PAYMENT_METHOD_COD, payment_status="cod_pending"
-    ).exclude(status="cancelled")
+    ).exclude(status__in=("cancelled", "delivered"))
     lapsing = StockReservation.objects.filter(
         status__in=lapsable, expires_at__lt=StockReservation.ORDER_LIFETIME_EXPIRY
     )
