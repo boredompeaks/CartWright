@@ -77,6 +77,7 @@ from .state import (
     WEBHOOK_EVENT_CAPTURED,
     WEBHOOK_EVENT_REFUND_DONE,
     WEBHOOK_EVENT_REFUNDED,
+    WEBHOOK_REFUND_EVENTS,
     fulfilment_for_status,
     payment_transition_allowed,
     status_for_payment,
@@ -369,7 +370,7 @@ def _apply_captured(event, body):
     Every refusal still records the event (the caller commits it): an unknown
     order, a mismatched reference, a wrong amount or an undeclared edge are all
     facts reconciliation needs, and none may move money. Only an unknown order
-    stays RECORDED, so it can be applied once the order is bound.
+    stays RECORDED, for the strand healer to apply once the order is bound.
     """
     payment = _entity(body, "payment")
     gateway_payment_id = str(payment.get("id") or "")
@@ -429,19 +430,14 @@ def _apply_captured(event, body):
                 event.event_id,
                 gateway_order_id,
             )
-            # Replays come through here again; audit (and alert) once per event.
-            if not AuditEvent.objects.filter(
-                event_type=AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
-                detail__event_id=event.event_id,
-            ).exists():
-                AuditEvent.record(
-                    AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
-                    detail={
-                        "event_id": event.event_id,
-                        "gateway_order_id": gateway_order_id,
-                        "gateway_payment_id": gateway_payment_id,
-                    },
-                )
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
+                detail={
+                    "event_id": event.event_id,
+                    "gateway_order_id": gateway_order_id,
+                    "gateway_payment_id": gateway_payment_id,
+                },
+            )
             # A replay reads a missing status as captured, so only a captured
             # entity may wait for its order.
             if payment.get("status") != PAYMENT_CAPTURED:
@@ -953,7 +949,29 @@ def _apply_event(event, body):
     return handler(event, body)
 
 
-def replay_recorded_event(event):
+def _refunded_on_record(event, payload):
+    """Whether an order still to be sold has a refund already delivered for this
+    payment; takes the order lock. A cancelled order can only be held for refund,
+    which books those refunds."""
+    order = (
+        Order.objects.select_for_update()
+        .filter(razorpay_order_id=_entity(payload, "payment").get("order_id"))
+        .exclude(status="cancelled")
+        .first()
+    )
+    if (
+        order is None
+        or not PaymentEvent.objects.filter(
+            gateway_payment_id=event.gateway_payment_id,
+            event_type__in=WEBHOOK_REFUND_EVENTS,
+        ).exists()
+    ):
+        return False
+    event.order = order
+    return True
+
+
+def replay_recorded_event(event, *, gateway_checked=False):
     """Apply one durably recorded delivery; return its outcome.
 
     The queue-and-reconcile counterpart of the maintenance gate: a capture
@@ -962,6 +980,10 @@ def replay_recorded_event(event):
     event row so two reconcilers cannot drain one delivery twice; an event
     already applied or refused is left as it is. The stored payload is the
     authority, so the caller supplies none.
+
+    A capture still unlinked arrived before its order, and its money may have
+    gone back since: only a caller that has just read the payment at the gateway
+    (``gateway_checked``) applies it.
     """
     heal_payment_id = ""
     with transaction.atomic():
@@ -973,6 +995,12 @@ def replay_recorded_event(event):
             # below, after this event row lock is released.
             if locked.event_type == WEBHOOK_EVENT_CAPTURED:
                 heal_payment_id = locked.gateway_payment_id
+        elif (
+            locked.event_type == WEBHOOK_EVENT_CAPTURED
+            and locked.order_id is None
+            and not gateway_checked
+        ):
+            pass
         else:
             payload = locked.payload
             if locked.event_type == WEBHOOK_EVENT_CAPTURED:
@@ -994,7 +1022,10 @@ def replay_recorded_event(event):
                             },
                         },
                     }
-            locked.outcome = _apply_event(locked, payload)
+            if gateway_checked and _refunded_on_record(locked, payload):
+                locked.outcome = PaymentEvent.Outcome.REFUSED
+            else:
+                locked.outcome = _apply_event(locked, payload)
             locked.save(
                 update_fields=["outcome", "order", "amount", "gateway_payment_id"]
             )

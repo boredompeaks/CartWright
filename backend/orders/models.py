@@ -27,6 +27,7 @@ from .state import (
     PAYMENT_STATUS_CHOICES,
     STATUS_CHOICES,
     STATUS_EVENT_TRIGGERS,
+    STRANDED_PAYMENT_STATUSES,
     WEBHOOK_EVENT_CAPTURED,
     fulfilment_transition_allowed,
     joint_guard_failures,
@@ -806,13 +807,20 @@ class Order(models.Model):
         """A capture webhook recorded but not yet applied (#166)."""
         if self.pk is None:
             return False
-        # The second arm: arrived before the bind, not linked until replayed.
-        # Compared column to column: SQLite cannot bind a value to a KT lookup.
-        bound_here = Order.objects.filter(
-            pk=self.pk, razorpay_order_id=OuterRef("claimed_order_id")
+        linked = self.payment_events.filter(
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=PaymentEvent.Outcome.RECORDED,
         )
-        mine = Q(order=self) | Q(Exists(bound_here), order__isnull=True)
-        return PaymentEvent.replayable_captures().filter(mine).exists()
+        # Or one that arrived before the bind, unlinked until the healer applies it.
+        # The bind is read from the row, column to column (SQLite cannot bind a
+        # value to a KT lookup).
+        unpaid = Order.objects.filter(
+            pk=self.pk,
+            payment_status__in=STRANDED_PAYMENT_STATUSES,
+            razorpay_order_id=OuterRef("claimed_order_id"),
+        )
+        waiting = PaymentEvent.waiting_captures().filter(Exists(unpaid))
+        return linked.exists() or waiting.exists()
 
     @property
     def refundable_remaining(self):
@@ -1978,6 +1986,10 @@ class ReturnRequestLine(models.Model):
         )
 
 
+# The gateway order a stored capture names.
+CLAIMED_ORDER_ID = KT("payload__payload__payment__entity__order_id")
+
+
 class PaymentEvent(models.Model):
     """One delivery of one payment-provider webhook event.
 
@@ -2064,19 +2076,36 @@ class PaymentEvent(models.Model):
                 fields=["gateway_payment_id", "outcome", "event_type"],
                 name="orders_pe_gateway_idx",
             ),
+            # The strand healer finds a waiting capture from its order.
+            models.Index(
+                CLAIMED_ORDER_ID,
+                condition=Q(
+                    order__isnull=True,
+                    event_type=WEBHOOK_EVENT_CAPTURED,
+                    outcome="recorded",
+                ),
+                name="orders_pe_waiting_idx",
+            ),
+            # The drain and backlog alert skip waiting rows without reading them.
+            models.Index(
+                fields=["id"],
+                condition=Q(
+                    order__isnull=False,
+                    event_type=WEBHOOK_EVENT_CAPTURED,
+                    outcome="recorded",
+                ),
+                name="orders_pe_queued_idx",
+            ),
         ]
 
     def __str__(self):
         return f"{self.event_type} {self.event_id} ({self.outcome})"
 
     @classmethod
-    def replayable_captures(cls):
-        """Recorded captures, less those naming a gateway order nobody holds."""
-        bound = Order.objects.filter(razorpay_order_id=OuterRef("claimed_order_id"))
-        return cls.objects.annotate(
-            claimed_order_id=KT("payload__payload__payment__entity__order_id")
-        ).filter(
-            Q(order__isnull=False) | Q(claimed_order_id__isnull=True) | Exists(bound),
+    def waiting_captures(cls):
+        """Captures that arrived before any order held their gateway order id."""
+        return cls.objects.annotate(claimed_order_id=CLAIMED_ORDER_ID).filter(
+            order__isnull=True,
             event_type=WEBHOOK_EVENT_CAPTURED,
             outcome=cls.Outcome.RECORDED,
         )

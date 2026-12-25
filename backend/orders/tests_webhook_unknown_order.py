@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import razorpay
 from django.apps import apps
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, User
 from django.core import mail
 from django.core.cache import cache
 from django.core.management import call_command
@@ -20,9 +20,11 @@ from rest_framework.test import APIClient
 
 from common import metrics
 from common.models import AuditEvent
+from common.roles import ROLE_SUPPORT
 from ops.alerts import check_recorded_capture_backlog
 from ops.pressure_collect import _backlogs, collect_load
 from orders.models import Order, OrderItem, PaymentEvent
+from orders.replay import recorded_capture_events
 from orders.strand_healer import heal_stranded_captures
 from orders.tests_strand_healer import _collection, _payment_item
 from orders.tests_webhooks import WEBHOOK_SECRET, WebhookTestCase
@@ -36,6 +38,55 @@ def _drain():
 
 
 class _UnknownOrderCase(WebhookTestCase):
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self.gateway = self.razorpay_mock()
+        self._at_gateway()
+
+    def _at_gateway(self, *, refunded=0):
+        """What the gateway says about the payment now."""
+        full = refunded == 120050
+        record = _payment_item(
+            payment_id="pay_TEST9",
+            order_id=GATEWAY_ORDER,
+            status="refunded" if full else "captured",
+        )
+        if refunded:
+            record["amount_refunded"] = refunded
+            record["refund_status"] = "full" if full else "partial"
+        self.gateway.payment.fetch.return_value = record
+        self.gateway.order.payments.return_value = _collection(record)
+
+    def _refund_delivery(self, amount=120050):
+        body = {
+            "event": "refund.processed",
+            "created_at": int(time.time()),
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_1",
+                        "payment_id": "pay_TEST9",
+                        "amount": amount,
+                        "currency": "INR",
+                    }
+                }
+            },
+        }
+        self.assertEqual(self.deliver(body, event_id="evt_R").status_code, 200)
+
+    def _cancel(self, order):
+        self.client.force_authenticate(self.make_staff(username="boss"))
+        response = self.client.post(f"/api/v1/admin/orders/{order.pk}/cancel/")
+        self.client.force_authenticate(None)
+        return response.status_code
+
+    def _assert_not_sold(self, order, product):
+        order.refresh_from_db()
+        self.assertNotEqual(order.status, "confirmed")
+        self.assertEqual(product.variants.get().stock, 10)
+        self.assertEqual(StockMovement.objects.filter(order=order).count(), 0)
+
     def _unbound(self):
         order = self.make_pending_order(gateway_order=None)
         product = self.add_item(order, quantity=2)
@@ -76,34 +127,34 @@ class _UnknownOrderCase(WebhookTestCase):
 
 
 @tag("orders")
+@override_settings(STRAND_HEAL_MIN_AGE_SECONDS=0)
 class UnknownOrderReplayTests(_UnknownOrderCase):
-    def test_redelivery_after_the_bind_applies_the_capture_once(self):
+    def test_redelivery_after_the_bind_leaves_the_capture_to_the_healer(self):
         order, product = self._unbound()
         body = self._body(order)
 
         self._assert_retry(self.deliver(body))
         self._assert_retry(self.deliver(body))
         self._bind(order)
+        self._assert_retry(self.deliver(body))
+        self._assert_not_sold(order, product)
+        heal_stranded_captures()
+        self._assert_sold_once(order, product)
         response = self.deliver(body)
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["status"], "duplicate")
-        self._assert_sold_once(order, product)
-        self.assertEqual(self.deliver(body).status_code, 200)
+        heal_stranded_captures()
         self._assert_sold_once(order, product)
         self.assertEqual(self._not_found_audits(), 1)
         self.assertEqual(
             PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.APPLIED
         )
 
-    @override_settings(STRAND_HEAL_MIN_AGE_SECONDS=0)
     def test_healer_applies_the_capture_without_a_redelivery(self):
         order, product = self._unbound()
         self._assert_retry(self.deliver(self._body(order)))
         self._bind(order)
-        self.razorpay_mock().order.payments.return_value = _collection(
-            _payment_item(payment_id="pay_TEST9", order_id=GATEWAY_ORDER)
-        )
 
         summary = heal_stranded_captures()
 
@@ -111,7 +162,7 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
         self._assert_sold_once(order, product)
         self.assertEqual(PaymentEvent.objects.count(), 1)
 
-    def test_scheduled_drain_applies_it_after_the_window(self):
+    def test_the_drain_never_applies_a_waiting_capture(self):
         order, product = self._unbound()
         response = self.deliver(self._body(order, created_at=int(time.time()) - 3600))
         self.assertEqual(response.status_code, 200)
@@ -119,6 +170,19 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
         self._bind(order)
 
         _drain()
+
+        self._assert_not_sold(order, product)
+        self.gateway.payment.fetch.assert_not_called()
+
+    def test_an_order_past_the_probe_window_is_still_healed(self):
+        order, product = self._unbound()
+        self.deliver(self._body(order, created_at=None))
+        self._bind(order)
+        Order.objects.filter(pk=order.pk).update(
+            created_at=timezone.now() - timedelta(days=30)
+        )
+
+        heal_stranded_captures()
 
         self._assert_sold_once(order, product)
 
@@ -136,7 +200,7 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
         event = PaymentEvent.objects.get()
         self.assertEqual((event.outcome, event.order), ("recorded", None))
         self._bind(order)
-        _drain()
+        heal_stranded_captures()
         self._assert_sold_once(order, product)
 
     @override_settings(ALERT_RECIPIENTS="staff@x.com")
@@ -157,28 +221,34 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
         _drain()
 
         self.assertEqual(self._not_found_audits(), 1)
-        self.assertEqual(PaymentEvent.replayable_captures().count(), 0)
+        self.assertEqual(recorded_capture_events().count(), 0)
         self.assertFalse(check_recorded_capture_backlog())
         self.assertEqual(len(mail.outbox), 0)
         now = timezone.now()
         self.assertEqual(_backlogs(now)["payment_events"].count(), 0)
         collect_load()
         self.assertEqual(
-            metrics.BACKLOG_WAITING.labels("payment_events")._value.get(), 1
+            metrics.BACKLOG_WAITING.labels("payment_events")._value.get(), 0
         )
         call_command("purge_payment_events", days=30, stdout=StringIO())
         self.assertEqual(PaymentEvent.objects.count(), 0)
 
     @override_settings(ALERT_RECIPIENTS="staff@x.com")
-    def test_a_bound_row_is_queued_alerted_and_kept_by_retention(self):
+    def test_a_row_waiting_on_an_unpaid_order_is_kept_by_retention(self):
         order, _product = self._unbound()
         self.deliver(self._body(order, created_at=None))
         PaymentEvent.objects.update(created_at=timezone.now() - timedelta(days=400))
         self._bind(order)
 
-        self.assertTrue(check_recorded_capture_backlog())
+        self.assertFalse(check_recorded_capture_backlog())
         call_command("purge_payment_events", days=30, stdout=StringIO())
         self.assertEqual(PaymentEvent.objects.count(), 1)
+
+        self.api_login()
+        self.assertEqual(self._verify(order).status_code, 200)
+        self.assertFalse(order.has_queued_capture())
+        call_command("purge_payment_events", days=30, stdout=StringIO())
+        self.assertEqual(PaymentEvent.objects.count(), 0)
 
     def test_a_late_bound_capture_blocks_cancelling_its_order(self):
         order, _product = self._unbound()
@@ -264,7 +334,7 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
         self.assertEqual((deferred.status_code, bare.status_code), (200, 200))
         # A known order stays queued even if it is later given a new gateway id.
         Order.objects.filter(pk=order.pk).update(razorpay_order_id="order_NEW")
-        self.assertEqual(PaymentEvent.replayable_captures().count(), 1)
+        self.assertEqual(recorded_capture_events().count(), 1)
 
     def test_a_bad_signature_is_still_400(self):
         order, _product = self._unbound()
@@ -277,9 +347,137 @@ class UnknownOrderReplayTests(_UnknownOrderCase):
 
 @tag("orders")
 @override_settings(STRAND_HEAL_MIN_AGE_SECONDS=0)
+class RefundedWhileWaitingTests(_UnknownOrderCase):
+    """Money returned between the capture and the bind is never sold."""
+
+    def _waiting(self):
+        order, product = self._unbound()
+        body = self._body(order)
+        self._assert_retry(self.deliver(body))
+        return order, product, body
+
+    def _every_writer(self, order, product, body):
+        _drain()
+        self.deliver(body)
+        heal_stranded_captures()
+        _drain()
+        self.deliver(body)
+        self._assert_not_sold(order, product)
+
+    def test_refunded_at_the_gateway_with_or_without_the_refund_webhook(self):
+        for refunded, webhook in (
+            (120050, True),
+            (120050, False),
+            (500, True),
+            (500, False),
+        ):
+            with self.subTest(refunded=refunded, webhook=webhook):
+                Order.objects.all().delete()
+                User.objects.all().delete()
+                PaymentEvent.objects.all().delete()
+                cache.clear()
+                order, product, body = self._waiting()
+                if webhook:
+                    self._refund_delivery(refunded)
+                self._bind(order)
+                self._at_gateway(refunded=refunded)
+
+                self._every_writer(order, product, body)
+
+                event = PaymentEvent.objects.get(event_type="payment.captured")
+                self.assertEqual((event.outcome, event.order), ("refused", order))
+                self.assertFalse(order.has_queued_capture())
+
+    def test_a_recorded_refund_stops_the_sale_when_the_gateway_still_says_paid(self):
+        for amount in (120050, 500):
+            with self.subTest(amount=amount):
+                Order.objects.all().delete()
+                User.objects.all().delete()
+                PaymentEvent.objects.all().delete()
+                cache.clear()
+                order, product, body = self._waiting()
+                self._refund_delivery(amount)
+                self._bind(order)
+
+                self._every_writer(order, product, body)
+                cache.clear()
+                heal_stranded_captures()
+
+                self._assert_not_sold(order, product)
+
+    def test_verify_refuses_a_fully_refunded_payment(self):
+        order, product, _body = self._waiting()
+        self._bind(order)
+        self._at_gateway(refunded=120050)
+        self.api_login()
+
+        response = self._verify(order)
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self._assert_not_sold(order, product)
+
+    def test_an_unreadable_gateway_means_wait(self):
+        order, product, body = self._waiting()
+        self._bind(order)
+        self.gateway.payment.fetch.side_effect = ConnectionError("down")
+
+        self._every_writer(order, product, body)
+
+        self.assertEqual(PaymentEvent.objects.get().outcome, "recorded")
+        self.assertTrue(order.has_queued_capture())
+        self.gateway.payment.fetch.side_effect = None
+        heal_stranded_captures()
+        self._assert_sold_once(order, product)
+
+    def test_cancel_is_refused_while_the_money_waits(self):
+        order, _product, _body = self._waiting()
+        self._bind(order)
+
+        self.assertEqual(self._cancel(order), 409)
+
+    def test_an_order_cancelled_before_the_bind_holds_the_money_once(self):
+        order, product, body = self._waiting()
+        self.assertEqual(self._cancel(order), 200)
+        self._bind(order)
+
+        self._every_writer(order, product, body)
+        heal_stranded_captures()
+
+        order.refresh_from_db()
+        self.assertEqual(
+            (order.status, order.payment_status, order.razorpay_payment_id),
+            ("cancelled", "captured", "pay_TEST9"),
+        )
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                detail__settlement="held_for_refund",
+            ).count(),
+            1,
+        )
+
+    def test_a_second_waiting_payment_is_refused_not_forgotten(self):
+        order, product, _body = self._waiting()
+        self.deliver(self._body(order, payment_id="pay_B"), event_id="evt_B")
+        self._bind(order)
+        records = {
+            pid: _payment_item(payment_id=pid, order_id=GATEWAY_ORDER)
+            for pid in ("pay_TEST9", "pay_B")
+        }
+        self.gateway.payment.fetch.side_effect = lambda pid, **_: records[pid]
+
+        heal_stranded_captures()
+
+        self._assert_sold_once(order, product)
+        self.assertEqual(PaymentEvent.objects.get(event_id="evt_B").outcome, "refused")
+
+
+@tag("orders")
+@override_settings(STRAND_HEAL_MIN_AGE_SECONDS=0)
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
 class UnknownOrderRaceTests(TransactionTestCase):
-    """Redelivery, healer, drain and browser verify race one waiting capture."""
+    """Redelivery, healer, drain, verify and cancel race one waiting capture."""
 
     reset_sequences = True
     sign = WebhookTestCase.sign
@@ -358,7 +556,18 @@ class UnknownOrderRaceTests(TransactionTestCase):
                 format="json",
             ).status_code
 
+        boss = User.objects.create_superuser("boss", "b@x.com", "S3cure-Passphrase!")
+        boss.groups.add(Group.objects.get_or_create(name=ROLE_SUPPORT)[0])
+
+        def cancel():
+            client = APIClient()
+            client.force_authenticate(boss)
+            return client.post(
+                f"/api/v1/admin/orders/{self.order.pk}/cancel/"
+            ).status_code
+
         writers = {
+            "cancel": cancel,
             "redelivery": lambda: self.deliver(body).status_code,
             "healer": lambda: heal_stranded_captures().failed,
             "drain": _drain,
@@ -384,8 +593,10 @@ class UnknownOrderRaceTests(TransactionTestCase):
 
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(errors, {})
-        self.assertEqual((results["redelivery"], results["healer"]), (200, 0))
+        self.assertIn(results["redelivery"], (200, 503))
+        self.assertEqual((results["healer"], results["cancel"]), (0, 409))
         self.assertIn(results["verify"], (200, 400))
+        heal_stranded_captures()
         self.order.refresh_from_db()
         self.assertEqual(
             (self.order.status, self.order.payment_status), ("confirmed", "captured")

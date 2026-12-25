@@ -142,9 +142,8 @@ over the web workers for the last 60 s. A state rises at once and falls after
 Raw values are on the unpublished listener, from inside the container:
 `docker compose exec backend python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9808').read().decode())"`.
 `cartwright_backlog_waiting` counts recorded refunds that no drain can book yet
-(unknown payment or unusable reference) and recorded captures whose gateway order
-no order holds. They never page; look them up in the payment events admin (event
-type tells them apart).
+(unknown payment or unusable reference). They never page; look them up in the
+payment events admin.
 
 ## 2. Triage (first 15 minutes, no writes)
 
@@ -247,6 +246,23 @@ What you must never do: edit `Order.status` or payment columns with direct SQL
 (bypasses `transition_allowed`, the preconditions and the audit rows), or
 delete an `OrderStatusEvent`/`AuditEvent` row (both are append-only by
 construction, and the admin refuses even the superuser).
+
+**Captures refused because no order was known.** Before captures could wait
+for their order, one that arrived early was refused for good. Such rows are
+payment events with outcome `refused` and no order; each has a
+`payment.order_not_found` audit row carrying `gateway_order_id` and
+`gateway_payment_id`. The purge deletes payment events after 30 days
+(`PAYMENT_EVENT_RETENTION_DAYS`), so list them soon after deploying:
+
+```sh
+docker compose exec backend python manage.py shell -c 'from orders.models import PaymentEvent as E; print(*E.objects.filter(event_type="payment.captured", outcome="refused", order=None).values_list("created_at", "gateway_payment_id", "amount"), sep="\n")'
+```
+
+For each, open the payment in the gateway dashboard. If it is still captured and
+belongs to this store (another store may share the account), refund it there and
+cancel any unpaid order holding that gateway order id. Nothing applies these rows
+automatically. A capture still waiting (outcome `recorded`, no order) whose
+order never appears is handled the same way; no alert is sent for it.
 
 ### 3c. Duplicate charge / replayed checkout
 
