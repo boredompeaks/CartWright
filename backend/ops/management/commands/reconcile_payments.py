@@ -8,7 +8,7 @@ writes an order, payment, refund or stock row, because a detector that
 "fixes" the money it is inspecting destroys the evidence the operator needs
 and can double-move funds during the very incident it was built for.
 
-Four classes are checked:
+These classes are checked:
 
 - a local capture the gateway has no payment in its captured family for
   (including a capture with no ``razorpay_payment_id`` at all);
@@ -22,7 +22,10 @@ Four classes are checked:
   its total) — task: T-20261210-006; detected from both sides (#86 N1):
   locally bound held rows, and captured gateway payments matched to a
   local order outside the captured-sale set (including paid_at-NULL
-  pre-bind orphans the local window cannot see), deduped by order id.
+  pre-bind orphans the local window cannot see), deduped by order id;
+- a second captured payment on an order already bound to another payment,
+  not yet refunded. It reads further back than the other classes and alerts
+  once per extra payment.
 
 Window bounds default to the last 24 hours. Local orders are selected by
 ``paid_at`` and local refunds by ``created_at``; the gateway listings use
@@ -46,8 +49,11 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from common.models import AuditEvent
 from common.money import (
+    StorageInexactError,
     UnsupportedCurrencyError,
+    from_minor_units,
     is_exact_minor_units,
     quantize_money,
     to_minor_units,
@@ -63,6 +69,11 @@ from orders.state import (
 logger = logging.getLogger("ops.reconcile_payments")
 
 DEFAULT_WINDOW_HOURS = 24
+# A second capture leaves no local row, so missed runs must not age it out: the
+# gateway is re-read this far back, a day per listing to stay under the page cap.
+SECOND_CAPTURE_LOOKBACK = timedelta(days=7)
+# The durable "staff were told" record; the mail cooldown expires, this does not.
+SECOND_CAPTURE_ALERTED_EVENT = "payment.second_capture_alerted"
 # Bounded read: a busy window is paginated, and a listing that exceeds the
 # cap is refused rather than silently truncated, because a missing page reads
 # exactly like a clean window for the gateway-only class.
@@ -84,6 +95,7 @@ GATEWAY_CAPTURE_WITHOUT_LOCAL = "gateway_capture_without_local"
 AMOUNT_CURRENCY_MISMATCH = "amount_currency_mismatch"
 REFUND_MISMATCH = "refund_mismatch"
 HELD_CAPTURE_WITHOUT_REFUND = "held_capture_without_refund"
+SECOND_CAPTURE = "second_capture"
 
 # Declaration order is also report order, so an operator reading the summary
 # sees the classes in the same order every run.
@@ -93,6 +105,7 @@ DIVERGENCE_LABELS = {
     AMOUNT_CURRENCY_MISMATCH: "amount or currency mismatch",
     REFUND_MISMATCH: "refund mismatch",
     HELD_CAPTURE_WITHOUT_REFUND: "held capture without refund",
+    SECOND_CAPTURE: "second captured payment on an order",
 }
 
 
@@ -144,6 +157,25 @@ def _mismatch(local_amount, local_currency, gateway):
     return None
 
 
+def _unrefunded_minor_units(payment):
+    """Captured money still held, or ``None`` if there is none or it is unreadable."""
+    if payment.get("status") not in ("captured", "partially_refunded"):
+        return None
+    amount = payment.get("amount")
+    if not isinstance(amount, int):
+        return None
+    refunded = payment.get("amount_refunded")
+    remaining = amount - (refunded if isinstance(refunded, int) else 0)
+    return remaining if remaining > 0 else None
+
+
+def _display_amount(minor_units, currency):
+    try:
+        return f"{from_minor_units(minor_units, currency)} {currency}"
+    except (StorageInexactError, UnsupportedCurrencyError):
+        return f"{minor_units} minor units {currency}"
+
+
 def _payment_description(gateway):
     return (
         f"gateway payment {gateway['id']} "
@@ -188,7 +220,22 @@ class Command(BaseCommand):
         # Collection completes before any alert is emitted: a gateway failure
         # half-way through must surface as one loud CommandError, not as a
         # partial set of divergence mails that reads like a finished sweep.
+        # Its own pass, ahead of the rest: a failure in either must not
+        # silence the other, and each row it finds is true on its own.
+        extras, lookback_error = {}, None
+        try:
+            self._find_second_captures(client, since, until, extras)
+        except CommandError as exc:
+            logger.error("second-capture check is incomplete: %s", exc)
+            lookback_error = exc
+        self._alert_second_captures(extras.values())
+
         divergences = self._collect(client, since, until)
+        divergences[SECOND_CAPTURE] = [
+            f"order #{row['order'].id}: extra payment {row['extra_payment_id']} "
+            f"({row['amount']}) beside {row['order'].razorpay_payment_id}"
+            for row in extras.values()
+        ]
         self._emit_alerts(divergences, since, until)
 
         total = sum(len(rows) for rows in divergences.values())
@@ -199,7 +246,7 @@ class Command(BaseCommand):
             for key in DIVERGENCE_LABELS:
                 if divergences[key]:
                     self.stdout.write(f"- {key}: {len(divergences[key])}")
-            if not total:
+            if not total and not lookback_error:
                 self.stdout.write("reconcile_payments: no divergences found.")
         if total:
             logger.warning(
@@ -213,6 +260,8 @@ class Command(BaseCommand):
                 f"{since.isoformat()} .. {until.isoformat()}; see the per-class "
                 "alert(s) for the rows."
             )
+        if lookback_error:
+            raise lookback_error
 
     def _window(self, options):
         until = (
@@ -241,6 +290,65 @@ class Command(BaseCommand):
         if timezone.is_naive(value):
             value = timezone.make_aware(value, timezone.get_current_timezone())
         return value
+
+    def _find_second_captures(self, client, since, until, found):
+        """Fill ``found`` by payment id, newest day first."""
+        floor = min(since, until - SECOND_CAPTURE_LOOKBACK)
+        end = until
+        while end > floor:
+            start = max(floor, end - timedelta(days=1))
+            payments = self._pages(client.payment.all, start, end, "payments")
+            self._match_second_captures(payments, found)
+            end = start
+
+    @staticmethod
+    def _match_second_captures(payments, found):
+        held = [p for p in payments if _unrefunded_minor_units(p) and p.get("order_id")]
+        if not held:
+            return
+        orders = {
+            order.razorpay_order_id: order
+            for order in Order.objects.filter(
+                razorpay_order_id__in=[p["order_id"] for p in held]
+            )
+        }
+        bound = set(
+            Order.objects.filter(
+                razorpay_payment_id__in=[p["id"] for p in held]
+            ).values_list("razorpay_payment_id", flat=True)
+        )
+        for payment in held:
+            order = orders.get(payment["order_id"])
+            # An order with no payment bound yet has no "second" one; the
+            # held and gateway-only classes report that money.
+            if not order or not order.razorpay_payment_id or payment["id"] in bound:
+                continue
+            found[payment["id"]] = {
+                "order": order,
+                "extra_payment_id": payment["id"],
+                "amount": _display_amount(
+                    _unrefunded_minor_units(payment), payment.get("currency")
+                ),
+            }
+
+    @staticmethod
+    def _alert_second_captures(rows):
+        for row in rows:
+            order, payment_id = row["order"], row["extra_payment_id"]
+            told = AuditEvent.objects.filter(
+                event_type=SECOND_CAPTURE_ALERTED_EVENT,
+                order=order,
+                detail__gateway_payment_id=payment_id,
+            )
+            if told.exists():
+                continue
+            # Recorded only once a mail has left, so a failed send is retried.
+            if alerts.notify_second_capture(order, payment_id, row["amount"]):
+                AuditEvent.record(
+                    SECOND_CAPTURE_ALERTED_EVENT,
+                    order=order,
+                    detail={"gateway_payment_id": payment_id},
+                )
 
     def _collect(self, client, since, until):
         divergences = {key: [] for key in DIVERGENCE_LABELS}
@@ -554,7 +662,8 @@ class Command(BaseCommand):
     @staticmethod
     def _emit_alerts(divergences, since, until):
         for key, rows in divergences.items():
-            if rows:
+            # Mailed once per payment above, not once per run.
+            if rows and key != SECOND_CAPTURE:
                 alerts.notify_payment_reconciliation(
                     key, DIVERGENCE_LABELS[key], since, until, rows
                 )

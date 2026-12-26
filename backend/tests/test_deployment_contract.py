@@ -595,6 +595,43 @@ class TransportSettingsWarningTests(SimpleTestCase):
         self.assertIn("ops.W001", result.stderr)
 
 
+class JobQueueSettingsWarningTests(SimpleTestCase):
+    QUEUE_KEYS = ("REDIS_URL", "CELERY_BROKER_URL", "CELERY_RESULT_BACKEND")
+
+    def check(self, **queue_env):
+        with tempfile.TemporaryDirectory() as workdir:
+            env = production_boot_env(workdir)
+            env.update(dict.fromkeys(self.QUEUE_KEYS, ""))
+            env.update(queue_env)
+            result = manage("check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stderr
+
+    def test_a_production_boot_on_the_localhost_default_is_named(self):
+        stderr = self.check(CELERY_BROKER_URL="redis://redis:6379/0")
+        self.assertIn("ops.W002", stderr)
+        self.assertIn("CELERY_RESULT_BACKEND fall back", stderr)
+
+    def test_redis_url_alone_is_silent(self):
+        self.assertNotIn("ops.W002", self.check(REDIS_URL="redis://redis:6379/0"))
+
+    def test_compose_gives_web_a_broker_and_a_result_backend(self):
+        compose = compose_backend_environment()
+        queue_env = {
+            key: re.findall(r":-([^$}]+)\}", compose[key])[-1]
+            for key in self.QUEUE_KEYS
+            if key in compose
+        }
+        self.assertNotIn("ops.W002", self.check(**queue_env))
+        self.assertEqual(
+            queue_env,
+            {
+                "CELERY_BROKER_URL": "redis://redis:6379/0",
+                "CELERY_RESULT_BACKEND": "redis://redis:6379/0",
+            },
+        )
+
+
 class SingleMigratePathTests(SimpleTestCase):
     def migrate_sites_of(self, text):
         return [line.strip() for line in code_lines(text) if MIGRATE.search(line)]

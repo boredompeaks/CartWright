@@ -11,6 +11,8 @@ host may deliberately bypass them with ``SILENCED_SYSTEM_CHECKS`` or
 ``--skip-checks``; docs/deploy-runbook.md documents that decision.
 """
 
+import os
+
 from django.conf import settings
 from django.core.checks import Error, Warning, register
 
@@ -119,5 +121,30 @@ def _transport_settings_check(app_configs, **kwargs):
                 "in one rate limit."
             ),
             id="ops.W001",
+        )
+    ]
+
+
+@register()
+def _job_queue_settings_check(app_configs, **kwargs):
+    """Warn, never refuse: a Redis on localhost is valid on a single host."""
+    if not _production_shaped() or settings.CELERY_TASK_ALWAYS_EAGER:
+        return []
+
+    defaulted = [
+        name
+        for name in ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND")
+        if not (os.getenv(name) or os.getenv("REDIS_URL") or "").strip()
+    ]
+    if not defaulted:
+        return []
+    return [
+        Warning(
+            f"{', '.join(defaulted)} fall back to redis://localhost:6379/0.",
+            hint=(
+                "Set REDIS_URL unless Redis runs on this host; in a container "
+                "localhost is the container itself and queued jobs fail."
+            ),
+            id="ops.W002",
         )
     ]

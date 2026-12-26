@@ -5,7 +5,6 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from common import totp
 from common.permissions import requires_mfa
 from products.serializers import ProductSerializer
 
@@ -97,12 +96,9 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     user with no confirmed device is blocked at login (mandatory means
     mandatory) with the enrollment path named in the message.
 
-    SPEC-20-8: the ONLY change to the rule above is the guard around it —
-    a device the user explicitly trusted, whose TTL has not lapsed, and that
-    this very request is coming from, skips the challenge. Everything inside
-    that guard (require a code, verify, consume the replay counter) is
-    byte-for-byte the pre-SPEC-20-8 code path, so an untrusted device cannot
-    be made to skip a code, and trust can never make a code replayable.
+    A device the user explicitly trusted skips the challenge
+    (:func:`accounts.mfa_trust.is_trusted_device`); otherwise the code goes
+    through :meth:`TOTPDevice.consume_code`.
     """
 
     # Optional at the field level so non-privileged logins stay byte-compatible;
@@ -121,13 +117,7 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
                 code = attrs.get("totp")
                 if not code:
                     raise serializers.ValidationError({"totp": [MFA_CODE_REQUIRED]})
-                counter = totp.verify_code(
-                    device.secret,
-                    code,
-                    at_time=totp.now(),
-                    last_used_counter=device.last_used_counter,
-                )
-                if counter is None or not device.advance_watermark(counter):
+                if device.consume_code(code) is None:
                     raise serializers.ValidationError({"totp": [MFA_CODE_INVALID]})
         return data
 

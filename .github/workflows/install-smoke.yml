@@ -1,0 +1,87 @@
+# Proves the documented one-command install on a clean machine. No secrets, no
+# deploy, read-only token. Actions are pinned to a full commit SHA.
+name: install-smoke
+
+on:
+  push:
+    branches: [main]
+    paths: &install_files
+      - "docker-compose.yml"
+      - "backend/Dockerfile"
+      - "backend/.env.example"
+      - "backend/config/settings.py"
+      - "backend/requirements*"
+      - "scripts/init.sh"
+      - "scripts/release.sh"
+      - ".gitattributes"
+      - ".github/workflows/install-smoke.yml"
+  pull_request:
+    branches: [main]
+    paths: *install_files
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: First run, no terminal
+        run: |
+          start=$(date +%s)
+          ./scripts/init.sh < /dev/null
+          echo "first init run: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Health, API and shipping methods
+        run: |
+          curl -fsS -o /dev/null http://localhost:8000/health/
+          curl -fsS -o /dev/null http://localhost:8000/api/v1/store/products/
+          docker compose exec -T backend python manage.py shell -v0 -c '
+          from shipping.models import ShippingMethod
+          assert ShippingMethod.objects.count() == 2'
+
+      - name: A job queued in web finishes in the worker and web reads the result
+        run: |
+          timeout 60 docker compose exec -T backend python manage.py shell -v0 -c '
+          from common.tasks import expire_reservations
+          result = expire_reservations.delay()
+          result.get(timeout=30)
+          assert result.state == "SUCCESS", result.state'
+
+      - name: Second run keeps .env and the developer's shipping changes
+        run: |
+          docker compose exec -T backend python manage.py shell -v0 -c '
+          from shipping.models import ShippingMethod, ShippingRate
+          ShippingRate.objects.filter(method__code="express").delete()
+          ShippingMethod.objects.filter(code="express").delete()
+          ShippingRate.objects.filter(method__code="standard").update(amount=7)'
+          sha256sum .env > "$RUNNER_TEMP/env.sha256"
+          ./scripts/init.sh < /dev/null
+          sha256sum --check --quiet "$RUNNER_TEMP/env.sha256"
+          docker compose exec -T backend python manage.py shell -v0 -c '
+          from shipping.models import ShippingMethod, ShippingRate
+          assert list(ShippingMethod.objects.values_list("code", flat=True)) == ["standard"]
+          assert ShippingRate.objects.get().amount == 7'
+
+      - name: --production in a clean copy starts nothing
+        run: |
+          git clone --quiet "$GITHUB_WORKSPACE" "$RUNNER_TEMP/production-copy"
+          before=$({ docker ps -aq --no-trunc; docker volume ls -q; } | sort)
+          "$RUNNER_TEMP/production-copy/scripts/init.sh" --production < /dev/null
+          test "$(stat -c %a "$RUNNER_TEMP/production-copy/.env")" = 600
+          after=$({ docker ps -aq --no-trunc; docker volume ls -q; } | sort)
+          test "$before" = "$after"
+
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200

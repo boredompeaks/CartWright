@@ -599,6 +599,24 @@ reaches 429.
 Verify after reload: one fixed client bursts the coupon preview and sees
 `10x400 -> 429` with `Retry-After`, while a second client still gets 400.
 
+## Rate limits and Redis
+
+Compose points queued jobs at the bundled Redis; nothing needs to be set for
+that.
+
+The web cache is a separate choice:
+
+| `REDIS_URL` in `.env` | Rate limits, login backoff, carrier breaker | When Redis stops |
+| --- | --- | --- |
+| unset (default) | kept per web worker, so the effective limit is the configured rate times the worker count; cleared when a worker restarts or is recycled | the store keeps serving |
+| set | shared across workers and kept across web restarts, not Redis recreation | rate-limited requests (sign-in, cart, checkout, webhooks) are expected to fail |
+
+A request that queues a job while Redis is down waits about 20 seconds before
+the publish fails. `/health/` does not check Redis.
+
+A production check (`ops.W002`) warns when neither `REDIS_URL` nor the Celery
+URLs are set, which means `redis://localhost`.
+
 ## Error tracking and uptime (SPEC-22-04, R-22.13 / R-22.12)
 
 ### Error tracking (SPEC-22-04, R-22.13)
