@@ -609,7 +609,7 @@ The web cache is a separate choice:
 | `REDIS_URL` in `.env` | Rate limits, login backoff, carrier breaker | When Redis stops |
 | --- | --- | --- |
 | unset (default) | kept per web worker, so the effective limit is the configured rate times the worker count; cleared when a worker restarts or is recycled | the store keeps serving |
-| set | shared across workers and kept across restarts | rate-limited requests (sign-in, cart, checkout, webhooks) are expected to fail |
+| set | shared across workers and kept across web restarts, not Redis recreation | rate-limited requests (sign-in, cart, checkout, webhooks) are expected to fail |
 
 A request that queues a job while Redis is down waits about 20 seconds before
 the publish fails. `/health/` does not check Redis.
