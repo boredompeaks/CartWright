@@ -25,6 +25,7 @@ from rest_framework.response import Response
 
 from cart.models import CartItem
 from cart.services import claim_cart_lines, locked_cart, resolve_cart
+from common import notifications
 from common.models import AuditEvent
 from common.money import quantize_money
 from config.openapi import ERROR_ENVELOPE_REF
@@ -146,6 +147,10 @@ class _CouponUsageUnavailable(Exception):
 
     def __init__(self):
         super().__init__("This coupon has reached its usage limit")
+
+
+class _CodDisabled(Exception):
+    """A new COD order while the store has COD switched off."""
 
 
 class _CodTotalOverCap(Exception):
@@ -1644,8 +1649,12 @@ def _price_order(
     """``(delivery, tax_quote)``, the one place an order total is computed.
 
     ``delivery`` is ``_price_delivery``'s tuple with tax in the total. Raises
-    every pricing refusal, the COD cap included.
+    every pricing refusal, the COD switch and cap included.
     """
+    # Replays answer before pricing, so placed COD orders are still returned.
+    if payment_method == PAYMENT_METHOD_COD and not settings.COD_ENABLED:
+        raise _CodDisabled
+
     shipping = _price_delivery(
         user,
         body,
@@ -1727,6 +1736,7 @@ def quote_cod_total(request, body):
             lock=False,
         )
     except (
+        _CodDisabled,
         _CodTotalOverCap,
         ShippingUnavailable,
         UnknownRegion,
@@ -1912,7 +1922,7 @@ def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
 
 
 def _record_order_trail(user, order, cart_items, coupon, shipping):
-    """The ORDER_CREATED business-event row, the atomic block's last writer.
+    """The ORDER_CREATED business-event row.
 
     [R-7.20] Business-event trail: the order's creation is recorded in
     the same transaction as the order rows, so a rolled-back checkout
@@ -2139,8 +2149,12 @@ def _place_order(request, idempotency_key, _stale_retried=False):
 
     # PR215-delta1: carrier HTTP (login+serviceability) resolves HERE, before
     # the cart-row lock; inputs are this same pre-lock scan the order snapshots.
-    adapter_amount = _resolve_adapter_amount(
-        body, cart_items, merchandise_total, line_variants
+    # A COD order the switch refuses (_price_order) asks no carrier first.
+    cod_off = payment_method == PAYMENT_METHOD_COD and not settings.COD_ENABLED
+    adapter_amount = (
+        None
+        if cod_off
+        else _resolve_adapter_amount(body, cart_items, merchandise_total, line_variants)
     )
 
     result = _create_order_atomically(
@@ -2401,6 +2415,9 @@ def _create_order_atomically(
 
             _record_order_trail(user, order, cart_items, coupon, shipping)
 
+            if user is None and payment_method == PAYMENT_METHOD_COD:
+                notifications.enqueue_durable("order.cod_placed", {"order": order})
+
     except IntegrityError:
         # #82: two cross-session guest checkouts carrying the same
         # (guest_email, idempotency_key) can both pass the probes -- each
@@ -2456,6 +2473,15 @@ def _create_order_atomically(
         return Response(
             {"error": "idempotency_key_conflict"},
             status=status.HTTP_409_CONFLICT,
+        )
+    except _CodDisabled:
+        return Response(
+            {
+                "error": "Cash on delivery is not available",
+                "code": "cod_unavailable",
+                "details": {},
+            },
+            status=status.HTTP_400_BAD_REQUEST,
         )
     except _CodTotalOverCap:
         cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)

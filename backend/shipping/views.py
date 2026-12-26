@@ -57,7 +57,8 @@ class ShippingEstimateView(APIView):
     @property
     def throttle_scope(self):
         # Only the COD quote prices a cart; the plain estimate stays unthrottled.
-        return "cart" if "cod" in self.request.query_params else None
+        quoting = "cod" in self.request.query_params and settings.COD_ENABLED
+        return "cart" if quoting else None
 
     @extend_schema(
         auth=[],
@@ -146,14 +147,16 @@ class ShippingEstimateView(APIView):
         if "cod" not in request.query_params:
             return Response(body)
 
-        total = quote_cod_total(
-            request,
-            {
-                "state": region,
-                "pincode": postal_code,
-                "shipping_method": request.query_params.get("shipping_method"),
-            },
-        )
+        total = None
+        if settings.COD_ENABLED:  # off: no cart pricing and no carrier call
+            total = quote_cod_total(
+                request,
+                {
+                    "state": region,
+                    "pincode": postal_code,
+                    "shipping_method": request.query_params.get("shipping_method"),
+                },
+            )
         body["cod"] = None if total is None else {"total": money_string(total)}
         response = Response(body)
         response["Cache-Control"] = "private, no-store"

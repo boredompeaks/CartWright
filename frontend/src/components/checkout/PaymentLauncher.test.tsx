@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api";
 import type { Order } from "@/lib/types";
+import { paymentNeverOpened } from "@/lib/guest-token";
 import PaymentLauncher from "./PaymentLauncher";
 
 /**
@@ -116,7 +117,7 @@ describe("PaymentLauncher confirmation retry", () => {
     expect(mocks.verifyPayment).toHaveBeenLastCalledWith({
       ...SIGNED,
       order_id: ORDER.id,
-    });
+    }, false);
     expect(mocks.createPayment).toHaveBeenCalledTimes(1);
     expect(mocks.push).toHaveBeenCalledWith("/orders/42?payment=success");
   });
@@ -172,5 +173,68 @@ describe("PaymentLauncher confirmation retry", () => {
     expect(
       container.querySelector('[data-testid="captured-dead-end"]'),
     ).not.toBeNull();
+  });
+});
+
+describe("PaymentLauncher for a guest", () => {
+  it("pays and verifies with the token flag and lands on the guest page", async () => {
+    await act(async () => {
+      root.render(<PaymentLauncher order={ORDER} contact={{}} guest />);
+    });
+    mocks.createPayment.mockResolvedValue({ razorpay_order_id: "order_1" });
+    mocks.verifyPayment.mockResolvedValue({});
+    await act(async () => {
+      button("pay-button").click();
+    });
+    await act(async () => {
+      mocks.razorpayHandler!(SIGNED);
+    });
+    expect(mocks.createPayment).toHaveBeenCalledWith(ORDER.id, true);
+    expect(mocks.verifyPayment.mock.lastCall?.[1]).toBe(true);
+    expect(mocks.push).toHaveBeenCalledWith("/orders/guest?payment=success");
+  });
+});
+
+describe("PaymentLauncher records that the window opened", () => {
+  const order = { ...ORDER, order_number: "ORD-9" };
+
+  it("before it opens, not in the gateway callback", async () => {
+    sessionStorage.clear();
+    let atOpen: boolean | null = null;
+    const onWindowOpen = vi.fn();
+    const Razorpay = (window as unknown as { Razorpay: { prototype: object } })
+      .Razorpay;
+    Object.assign(Razorpay.prototype, {
+      open: () => {
+        atOpen = paymentNeverOpened("ORD-9");
+      },
+    });
+    await act(async () => {
+      root.render(
+        <PaymentLauncher
+          order={order}
+          contact={{}}
+          onWindowOpen={onWindowOpen}
+        />,
+      );
+    });
+    expect(paymentNeverOpened("ORD-9")).toBe(true);
+    await act(async () => {
+      button("pay-button").click();
+    });
+    expect(atOpen).toBe(false);
+    expect(onWindowOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("not when the payment session could not be started", async () => {
+    sessionStorage.clear();
+    mocks.createPayment.mockRejectedValue(new ApiError(503, "Unavailable"));
+    await act(async () => {
+      root.render(<PaymentLauncher order={order} contact={{}} />);
+    });
+    await act(async () => {
+      button("pay-button").click();
+    });
+    expect(paymentNeverOpened("ORD-9")).toBe(true);
   });
 });

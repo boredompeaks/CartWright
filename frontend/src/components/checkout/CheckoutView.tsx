@@ -10,12 +10,20 @@ import {
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useCart } from "@/lib/use-cart";
-import { formatINR, formatMoney } from "@/lib/money";
+import { formatINR, formatMoney, toHundredths } from "@/lib/money";
 import {
   checkout,
   fetchCodQuote,
+  fetchGuestOrder,
   type CheckoutPayload,
 } from "@/lib/orders-api";
+import { payable } from "@/lib/payable";
+import {
+  getGuestToken,
+  loadAttempt,
+  paymentNeverOpened,
+  saveAttempt,
+} from "@/lib/guest-token";
 import { templateConfig } from "@/lib/template.config";
 import {
   loadShipping,
@@ -33,6 +41,7 @@ import {
 } from "../orders/OrderTax";
 import AddressForm from "./AddressForm";
 import CouponForm from "../cart/CouponForm";
+import GuestOrderRecovery from "../orders/GuestOrderRecovery";
 import PaymentLauncher from "./PaymentLauncher";
 
 type Step = "details" | "review" | "pay";
@@ -133,13 +142,11 @@ type CreatedOrder = Order & {
 export default function CheckoutView() {
   const router = useRouter();
   const { status: authStatus } = useAuth();
-  // Raw signal kept for the two audited hand-off branches below: D2's early
-  // return narrows `authStatus` to loading/authenticated for the render.
-  const rawAuthStatus = authStatus;
-  // The flag shapes the gate contract; D2 sends anonymous visitors to the
-  // register door, so an authenticated visitor is never gated.
-  const guestCheckoutEnabled = templateConfig.featureFlags.guestCheckout;
-  const gate = checkoutGate(authStatus, guestCheckoutEnabled);
+  const gate = checkoutGate(
+    authStatus,
+    templateConfig.featureFlags.guestCheckout,
+  );
+  const isGuest = authStatus === "anonymous";
 
   const {
     data: cart,
@@ -155,7 +162,10 @@ export default function CheckoutView() {
   const [couponCode, setCouponCode] = useState<string | null>(null);
   const [order, setOrder] = useState<CreatedOrder | null>(null);
   const [creationError, setCreationError] = useState<string | null>(null);
-  const [refused, setRefused] = useState(false);
+  // A guest order whose token never arrived (lost reply, then replay).
+  const [tokenLost, setTokenLost] = useState(false);
+  // An attempt an earlier page load sent and never heard back about.
+  const [pendingAttempt, setPendingAttempt] = useState(loadAttempt);
   const [creating, setCreating] = useState(false);
   const [payBy, setPayBy] = useState<"online" | "cod">("online");
   // Method of an attempt whose reply was lost: its order may already exist.
@@ -185,6 +195,42 @@ export default function CheckoutView() {
     stepHeading.current?.focus();
   }, [step]);
 
+  // The disabled submit button drops focus, so send it on to the refusal.
+  const reviewError = useRef<HTMLParagraphElement | null>(null);
+  useEffect(() => {
+    if (creationError) reviewError.current?.focus();
+  }, [creationError]);
+
+  // The shopper left the resumed order to change its details.
+  const [declined, setDeclined] = useState(false);
+  // Only an order whose payment window never opened may be left.
+  const [canLeave, setCanLeave] = useState(false);
+
+  // A reloaded guest resumes the unpaid order the token opens.
+  const { data: held, isLoading: heldLoading } = useQuery({
+    queryKey: ["orders", "guest"],
+    queryFn: () => fetchGuestOrder(),
+    enabled: isGuest && !order && getGuestToken() !== null,
+    gcTime: 0,
+    retry: false,
+  });
+  const unpaid = isGuest && !order && held && payable(held) ? held : null;
+  const lines = (pairs: [number | null, number][]) => pairs.sort().join();
+  const resumable =
+    !declined &&
+    unpaid !== null &&
+    cart !== undefined &&
+    lines(cart.items.map((i) => [i.product.id, i.quantity])) ===
+      lines(unpaid.items.map((i) => [i.product, i.quantity]));
+
+  useEffect(() => {
+    if (!resumable || !unpaid) return;
+    setShipping({ ...unpaid, email: unpaid.guest_email ?? "" });
+    setOrder(unpaid);
+    setCanLeave(paymentNeverOpened(unpaid.order_number));
+    setStep("pay");
+  }, [resumable, unpaid]);
+
   // Asked again whenever anything that moves the total changes.
   const codQuery = useQuery({
     queryKey: [
@@ -206,7 +252,6 @@ export default function CheckoutView() {
     enabled:
       step === "review" &&
       shipping !== null &&
-      authStatus === "authenticated" &&
       unresolved !== "cod",
     // The last quote stays up while the next one loads.
     placeholderData: (previous) => previous,
@@ -219,45 +264,19 @@ export default function CheckoutView() {
     codQuery.error instanceof ApiError && codQuery.error.status === 429;
   const byCod = payBy === "cod" && codOffered;
 
-  // Anonymous visitors go to the register door before any guest branch paints.
-  // `replace` keeps Back from bounce-landing here; the ref fires once per
-  // mount so StrictMode cannot loop it.
+  // Flag off: the register door. `replace` keeps Back from bounce-landing
+  // here; the ref fires once per mount so StrictMode cannot loop it.
   const redirected = useRef(false);
   useEffect(() => {
-    if (authStatus !== "anonymous" || redirected.current) return;
+    if (gate !== "wall" || redirected.current) return;
     redirected.current = true;
     router.replace("/register?next=/checkout");
-  }, [authStatus, router]);
+  }, [gate, router]);
 
-  // Redirect is in flight: never paint the wall or guest flow at a route the
-  // customer is leaving.
-  if (gate === "loading" || authStatus === "anonymous" || cartLoading) {
+  if (gate !== "flow" || cartLoading || heldLoading || resumable) {
     return (
       <div className="border border-hairline p-10 text-ink-secondary" role="status">
         Loading checkout…
-      </div>
-    );
-  }
-
-  // Kept as audited gate contract even though the redirect above means this
-  // branch no longer paints.
-  if (gate === "wall") {
-    return (
-      <div className="border border-hairline p-10 text-center">
-        <p className="font-display text-2xl tracking-tight">
-          Sign in to check out.
-        </p>
-        <p className="mx-auto mt-3 max-w-sm text-ink-secondary">
-          Orders are tied to your account. Your cart is saved on this device
-          and waits for you.
-        </p>
-        <Link
-          href="/login?next=/checkout"
-          data-testid="checkout-signin"
-          className="mt-6 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
-        >
-          Sign in
-        </Link>
       </div>
     );
   }
@@ -280,7 +299,7 @@ export default function CheckoutView() {
   }
 
   // A lost COD reply leaves the cart empty; keep the retry on screen.
-  if (cart.items.length === 0 && !order && unresolved !== "cod") {
+  if (cart.items.length === 0 && !order && !pendingAttempt && unresolved !== "cod") {
     return (
       <div className="border border-hairline p-10 text-center">
         <p className="font-display text-2xl tracking-tight">
@@ -294,8 +313,11 @@ export default function CheckoutView() {
         </Link>
         <p className="mt-4 text-small text-ink-secondary">
           Just placed an order?{" "}
-          <Link href="/orders" className="underline underline-offset-4">
-            Check your orders
+          <Link
+            href={isGuest ? "/orders/guest" : "/orders"}
+            className="underline underline-offset-4"
+          >
+            {isGuest ? "Find your order" : "Check your orders"}
           </Link>
           .
         </p>
@@ -306,10 +328,12 @@ export default function CheckoutView() {
   const codOrder = order?.payment_method === "cod";
   const cashOnDelivery = order ? codOrder : byCod;
 
-  const clientSubtotal = cart.items.reduce(
-    (sum, item) => sum + Number(item.product.price) * item.quantity,
+  // In hundredths, so the sums below are exact.
+  const subtotalHundredths = cart.items.reduce(
+    (sum, item) => sum + toHundredths(item.product.price) * item.quantity,
     0,
   );
+  const clientSubtotal = subtotalHundredths / 100;
   const itemCount = (order ?? cart).items.reduce(
     (total: number, item: { quantity: number }) => total + item.quantity,
     0,
@@ -323,6 +347,20 @@ export default function CheckoutView() {
 
   // Courier figure from server truth only; unknown renders no row rather than
   // inventing the screen's static ₹0/complimentary line.
+  // Null until quoted; an empty list is a store that charges no delivery.
+  const deliveryCharge = chosenOption
+    ? chosenOption.free_shipping
+      ? "0"
+      : chosenOption.amount
+    : estimate?.length === 0
+      ? "0"
+      : null;
+  const estimatedTotal =
+    (subtotalHundredths +
+      (cart.items.length > 0 ? toHundredths(deliveryCharge ?? "0") : 0)) /
+    100;
+  const hasCoupon = Boolean(couponCode ?? cart.coupon_code);
+
   const courierValue = order
     ? Number(order.shipping_amount) > 0
       ? money(order.shipping_amount)
@@ -372,10 +410,6 @@ export default function CheckoutView() {
   };
 
   const createOrder = (details: ShippingDetails) => {
-    setCreationError(null);
-    setRefused(false);
-    setCreating(true);
-    const method = byCod ? "cod" : "online";
     // A lost online attempt kept the cart, so COD is a new purchase.
     if (unresolved === "online" && byCod) attemptKey.current = newAttemptKey();
     const payload: CheckoutPayload = {
@@ -390,9 +424,29 @@ export default function CheckoutView() {
       ...(byCod
         ? { payment_method: "cod" as const, expected_total: codQuote.total }
         : {}),
+      ...(isGuest ? { guest_email: details.email.trim() } : {}),
     };
+    placeOrder(payload, details);
+  };
+
+  const placeOrder = (payload: CheckoutPayload, details: ShippingDetails) => {
+    setCreationError(null);
+    setCreating(true);
+    const method = payload.payment_method ?? "online";
+    if (isGuest) saveAttempt({ key: attemptKey.current, payload });
     checkout(payload, attemptKey.current || undefined)
-      .then((created) => {
+      .then(async (created) => {
+        // A replayed reply carries no token; pay only if the held one is shown to open it.
+        const lost =
+          isGuest &&
+          !created.guest_token &&
+          (await fetchGuestOrder((created as CreatedOrder).order_number).then(
+            () => false,
+            () => true,
+          ));
+        saveAttempt(null);
+        setPendingAttempt(null);
+        setTokenLost(lost);
         const replayed = unresolved !== null && !sameAsAsked(created, payload);
         setEarlierOrder(replayed);
         setUnresolved(null);
@@ -404,7 +458,9 @@ export default function CheckoutView() {
         // The order took the cart's lines.
         queryClient.invalidateQueries({ queryKey: ["cart"] });
         queryClient.invalidateQueries({ queryKey: ["orders"] });
-        if (!replayed) router.replace(`/orders/${created.id}`);
+        if (!replayed && !lost) {
+          router.replace(isGuest ? "/orders/guest" : `/orders/${created.id}`);
+        }
       })
       .catch((err: unknown) => {
         const answered = err instanceof ApiError && err.status < 500;
@@ -412,33 +468,88 @@ export default function CheckoutView() {
           answered ? null : prev === "cod" ? "cod" : method,
         );
         if (answered) {
+          saveAttempt(null);
+          setPendingAttempt(null);
           queryClient.invalidateQueries({ queryKey: ["cod-quote"] });
         }
-        if (err instanceof ApiError && err.extras?.code === "total_changed") {
+        if (!(err instanceof ApiError)) {
+          setCreationError("Could not create the order. Try again.");
+        } else if (err.extras?.code === "total_changed") {
           queryClient.invalidateQueries({ queryKey: ["cart"] });
           const total = formatMoney(
             String(err.extras.total),
             String(err.extras.currency),
           );
-          setRefused(false);
           setCreationError(
             `The total is now ${total}. Check it and place your order again.`,
           );
-        } else if (err instanceof ApiError) {
-          // The backend's uniform guest 403 becomes a sign-in hand-off; its
-          // own message is the copy.
-          setRefused(rawAuthStatus === "anonymous" && err.status === 403);
+        } else if (err.message === "idempotency_key_conflict") {
+          attemptKey.current = newAttemptKey();
+          setCreationError(
+            "An earlier attempt already placed an order with different details. Check your email for it, or try again to place a new one.",
+          );
+        } else {
           setCreationError(
             err.status === 404
               ? "Your cart session expired. Please add items again."
               : err.message,
           );
-        } else {
-          setCreationError("Could not create the order. Try again.");
         }
       })
       .finally(() => setCreating(false));
   };
+
+  const replayAttempt = () => {
+    if (!pendingAttempt) return;
+    const { key, payload } = pendingAttempt;
+    attemptKey.current = key;
+    placeOrder(payload, { ...payload, email: payload.guest_email ?? "" });
+  };
+
+  const guestNotices = isGuest && !order && (
+    <>
+      <p className="mb-6 text-sm text-ink-secondary">
+        Have an account?{" "}
+        <Link
+          href="/login?next=/checkout"
+          data-testid="checkout-signin"
+          className="underline underline-offset-4"
+        >
+          Sign in
+        </Link>
+        . Your cart comes with you.
+      </p>
+      {pendingAttempt && (
+        <div className="mb-6 border border-hairline p-5" role="status">
+          <p className="text-sm">
+            We didn&apos;t hear back about your last order attempt.
+          </p>
+          <button
+            type="button"
+            data-testid="check-attempt"
+            onClick={replayAttempt}
+            disabled={creating}
+            className="mt-3 bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze disabled:opacity-60"
+          >
+            Finish that order
+          </button>
+          {creationError && (
+            <p role="alert" className="mt-3 text-sm text-danger">
+              {creationError}
+            </p>
+          )}
+        </div>
+      )}
+      {unpaid && (
+        <p className="mb-6 text-sm">
+          Order {unpaid.order_number} is still waiting for payment.{" "}
+          <Link href="/orders/guest" className="underline underline-offset-4">
+            Complete that payment
+          </Link>
+        </p>
+      )}
+    </>
+  );
 
   const deliveryEstimate = (
     <div data-testid="delivery-estimate">
@@ -482,6 +593,7 @@ export default function CheckoutView() {
   return (
     <div className="grid gap-10 lg:grid-cols-[1fr_380px]">
       <div>
+        {guestNotices}
         {/* Numbered tabs above the rule; the ink fill covers the active tab's
             third and is the page's one motion. */}
         <div className="mb-8 max-w-2xl">
@@ -534,8 +646,12 @@ export default function CheckoutView() {
                 afterFields={deliveryEstimate}
                 onSubmit={(details) => {
                   setShipping(details);
-                  // One key per attempt; an unanswered COD one keeps its key.
-                  if (unresolved !== "cod") attemptKey.current = newAttemptKey();
+                  // One key per attempt; an unanswered one keeps it (COD
+                  // signed in, either method for a guest).
+                  if (unresolved !== "cod") {
+                    attemptKey.current =
+                      (isGuest && loadAttempt()?.key) || newAttemptKey();
+                  }
                   setStep("review");
                 }}
               />
@@ -615,7 +731,9 @@ export default function CheckoutView() {
                       name="payment-method"
                       value={method}
                       checked={(byCod ? "cod" : "online") === method}
-                      disabled={method === "cod" && !codOffered}
+                      disabled={
+                        method === "cod" ? !codOffered : unresolved === "cod"
+                      }
                       onChange={() => {
                         setPayBy(method);
                         setCreationError(null);
@@ -664,24 +782,17 @@ export default function CheckoutView() {
               )}
             </div>
 
-            {creationError && refused && (
-              <div role="alert" className="mt-4 border border-hairline p-5">
-                <p className="text-sm text-danger">{creationError}</p>
-                <Link
-                  href="/login?next=/checkout"
-                  data-testid="checkout-signin"
-                  className="mt-4 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
-                >
-                  Sign in
-                </Link>
-              </div>
-            )}
-            {creationError && !refused && (
-              <p role="alert" className="mt-4 text-sm text-danger">
+            {creationError && (
+              <p
+                ref={reviewError}
+                tabIndex={-1}
+                role="alert"
+                className="mt-4 text-sm text-danger"
+              >
                 {creationError}
               </p>
             )}
-            {creationError && payBy === "cod" && (
+            {creationError && payBy === "cod" && unresolved !== "cod" && (
               <button
                 type="button"
                 data-testid="switch-to-online"
@@ -799,36 +910,23 @@ export default function CheckoutView() {
             </div>
 
             <div className="mt-6">
-              {codOrder ? (
+              {tokenLost ? (
+                <GuestOrderRecovery
+                  orderNumber={order.order_number}
+                  email={shipping.email}
+                  onRecovered={() => setTokenLost(false)}
+                />
+              ) : codOrder ? (
                 <div className="border border-hairline p-5" role="status">
                   <p className="text-body" data-testid="cod-due">
                     {orderMoney(order)(order.total_amount)} is due in cash on
                     delivery.
                   </p>
                   <Link
-                    href={`/orders/${order.id}`}
+                    href={isGuest ? "/orders/guest" : `/orders/${order.id}`}
                     className="mt-4 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
                   >
                     View order
-                  </Link>
-                </div>
-              ) : rawAuthStatus === "anonymous" ? (
-                /* Payment calls require a JWT: a guest gets this hand-off, so
-                   no session is faked and their order is left payable. */
-                <div
-                  className="border border-hairline p-5"
-                  role="status"
-                  data-testid="guest-pay-handoff"
-                >
-                  <p className="text-sm text-ink-secondary">
-                    Your order is created and waiting for payment. Sign in to
-                    complete it.
-                  </p>
-                  <Link
-                    href="/login?next=/checkout"
-                    className="mt-4 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
-                  >
-                    Sign in to pay
                   </Link>
                 </div>
               ) : (
@@ -839,7 +937,24 @@ export default function CheckoutView() {
                     email: shipping.email,
                     phone: shipping.phone,
                   }}
+                  guest={isGuest}
+                  onWindowOpen={() => setCanLeave(false)}
                 />
+              )}
+              {canLeave && !codOrder && (
+                <button
+                  type="button"
+                  data-testid="change-details"
+                  onClick={() => {
+                    setDeclined(true);
+                    setCanLeave(false);
+                    setOrder(null);
+                    setStep("details");
+                  }}
+                  className="mt-4 text-sm underline underline-offset-4"
+                >
+                  Change details
+                </button>
               )}
             </div>
           </section>
@@ -938,9 +1053,19 @@ export default function CheckoutView() {
             {order ? "Confirmed Total" : "Estimated Total"}
           </span>
           <span className="font-display text-h3 tabular-nums">
-            {money(order?.total_amount ?? (byCod ? codQuote.total : clientSubtotal))}
+            {money(order?.total_amount ?? (byCod ? codQuote.total : estimatedTotal))}
           </span>
         </div>
+        {!order && !byCod && (
+          <p
+            className="mt-2 text-xs text-ink-secondary"
+            data-testid="estimate-note"
+          >
+            {deliveryCharge === null && "Delivery is not included yet. "}
+            {hasCoupon && "Your coupon is not included in this figure. "}
+            The confirmed total, with any tax or offer, is shown before you pay.
+          </p>
+        )}
         {order && <InclusiveTaxNote order={order} />}
         <p className="mt-4 border-t border-hairline pt-4 text-small text-ink-secondary">
           {cashOnDelivery
