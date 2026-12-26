@@ -959,7 +959,12 @@ class NonDebugFailClosedTests(SimpleTestCase):
         for name in ("local", "ci", "staging", "production"):
             with self.subTest(env=name):
                 res = run_settings_import(
-                    {**self._BASE, "DJANGO_ENV": name},
+                    {
+                        **self._BASE,
+                        "DJANGO_ENV": name,
+                        # `local` is refused for a host off this machine.
+                        "DJANGO_ALLOWED_HOSTS": "localhost",
+                    },
                     snippet="import config.settings as s; print('ENV', s.DJANGO_ENV)",
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)

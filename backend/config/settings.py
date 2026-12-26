@@ -520,6 +520,21 @@ EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "true").lower() == "true"
+# A local-trial .env must not start as a deployment. Refused here, not by a
+# system check: web and worker processes never run checks.
+if not DEBUG:
+    if DJANGO_ENV == "local" and set(ALLOWED_HOSTS) - THIS_MACHINE_HOSTS:
+        raise ImproperlyConfigured(
+            "DJANGO_ENV=local is only for a store reached on this machine, but "
+            "DJANGO_ALLOWED_HOSTS names other hosts. For a deployment set "
+            "DJANGO_ENV=production and remove the local trial lines from .env."
+        )
+    if DJANGO_ENV == "production" and EMAIL_BACKEND.endswith(".console.EmailBackend"):
+        raise ImproperlyConfigured(
+            "EMAIL_BACKEND is the console backend in production: no mail is sent "
+            "and reset links are written to the logs. Remove EMAIL_BACKEND from "
+            ".env and set the EMAIL_* SMTP keys."
+        )
 # The SMTP socket wait is bounded: an unset value means no timeout, and an
 # inline send holds select_for_update row locks for the whole stall, blocking
 # checkouts. 10s is several times a healthy handshake and still a bounded failure.

@@ -40,7 +40,7 @@ select_release_topology() {  # <knob-name> <knob-value>
 # image user and the write is refused.
 run_as_owner_of() {  # <host-dir>
   local owner
-  owner=$(stat -c '%u:%g' "$1" 2>/dev/null || stat -f '%u:%g' "$1")
+  owner=$(stat -L -c '%u:%g' "$1" 2>/dev/null || stat -L -f '%u:%g' "$1")
   if [ "${owner%%:*}" = 0 ]; then
     printf '%s is owned by root; give it to the user who runs backups.\n' "$1" >&2
   else

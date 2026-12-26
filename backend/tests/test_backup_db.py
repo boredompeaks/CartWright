@@ -1112,6 +1112,41 @@ class BackupScriptExecutionTests(SimpleTestCase):
         if os.name != "nt" and os.getuid() != 0:
             self.assertIn(f"--user {os.getuid()}:{os.getgid()}", calls[0])
 
+    def test_a_linked_backup_directory_is_judged_by_its_target(self):
+        bash = self.bash_executable()
+        if not bash or os.name == "nt":
+            self.skipTest("a POSIX bash is required")
+        workdir = Path(mkdtemp(prefix="backup-link-test-"))
+        self.addCleanup(self._remove_tree, workdir)
+        (workdir / "target").mkdir()
+        (workdir / "link").symlink_to(workdir / "target")
+        # Only root can make a link whose owner differs from its target's, so
+        # `stat` stands in: root for the link, the backup user once followed.
+        (workdir / "stat").write_text(
+            '#!/bin/sh\n[ "$1" = -L ] && echo 1000:1000 || echo 0:0\n',
+            encoding="utf-8",
+        )
+        (workdir / "stat").chmod(0o755)
+
+        completed = subprocess.run(
+            [
+                bash,
+                "-c",
+                '. "$1"; COMPOSE_RUN_ARGS=(); run_as_owner_of "$2"; '
+                'echo "${COMPOSE_RUN_ARGS[*]}"',
+                "bash",
+                str(REPO_ROOT / self.TOPOLOGY_LIB),
+                str(workdir / "link"),
+            ],
+            env={"PATH": f"{workdir}{os.pathsep}{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        (workdir / "link").unlink()
+
+        self.assertEqual(completed.stdout.strip(), "--user 1000:1000", completed.stderr)
+
     def test_the_documented_invocation_hands_the_default_retention_to_the_command(self):
         completed, calls = self.run_the_documented_invocation()
 

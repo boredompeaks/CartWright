@@ -1,4 +1,4 @@
-"""Deployment checks: alerting channels (AUD-006) and local-only settings.
+"""Deployment checks: alerting channels (AUD-006) and transport settings.
 
 Registered from ``ops.apps.OpsConfig.ready``. A production-shaped boot with
 neither an error-tracking DSN nor an alert recipient currently looks healthy;
@@ -12,7 +12,7 @@ host may deliberately bypass them with ``SILENCED_SYSTEM_CHECKS`` or
 """
 
 from django.conf import settings
-from django.core.checks import Error, register
+from django.core.checks import Error, Warning, register
 
 from common import notifications
 
@@ -44,7 +44,6 @@ notifications.register_post_drain_hook(check_backup_age)
 # config would drag its model imports into every boot, and common/ is outside
 # this task's scope.
 _NON_PRODUCTION_ENVIRONMENTS = frozenset({"local", "ci"})
-_CONSOLE_EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
 
 
 def _production_shaped() -> bool:
@@ -95,36 +94,30 @@ def _alerting_configuration_check(app_configs, **kwargs):
 
 
 @register()
-def _local_trial_settings_check(app_configs, **kwargs):
-    """Stop a local-trial .env from being released as a real deployment."""
-    if settings.DEBUG:
+def _transport_settings_check(app_configs, **kwargs):
+    """Warn, never refuse: a proxy in front may own TLS and the redirect."""
+    if not _production_shaped():
         return []
 
-    errors = []
-    if settings.DJANGO_ENV == "local" and (
-        set(settings.ALLOWED_HOSTS) - settings.THIS_MACHINE_HOSTS
-    ):
-        errors.append(
-            Error(
-                "DJANGO_ENV=local is only for a store reached on this machine, "
-                "but DJANGO_ALLOWED_HOSTS names other hosts.",
-                hint=(
-                    "For a real deployment set DJANGO_ENV=production and remove "
-                    "the local trial lines from .env (see README.md)."
-                ),
-                id="ops.E003",
-            )
+    relaxed = [
+        name
+        for name, off in (
+            ("SECURE_SSL_REDIRECT=false", not settings.SECURE_SSL_REDIRECT),
+            ("SECURE_HSTS_SECONDS=0", not settings.SECURE_HSTS_SECONDS),
+            ("NUM_PROXIES=0", not settings.REST_FRAMEWORK["NUM_PROXIES"]),
         )
-    if (
-        settings.DJANGO_ENV == "production"
-        and settings.EMAIL_BACKEND == _CONSOLE_EMAIL_BACKEND
-    ):
-        errors.append(
-            Error(
-                "EMAIL_BACKEND is the console backend in production: no mail is "
-                "sent and reset links are written to the logs.",
-                hint="Remove EMAIL_BACKEND from .env and set the EMAIL_* SMTP keys.",
-                id="ops.E004",
-            )
+        if off
+    ]
+    if not relaxed:
+        return []
+    return [
+        Warning(
+            f"Local-trial transport settings in a deployment: {', '.join(relaxed)}.",
+            hint=(
+                "Remove them from .env unless your proxy redirects to HTTPS and "
+                "sends HSTS. Behind a proxy NUM_PROXIES=0 puts every customer "
+                "in one rate limit."
+            ),
+            id="ops.W001",
         )
-    return errors
+    ]

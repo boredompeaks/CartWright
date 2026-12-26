@@ -13,11 +13,12 @@ from pathlib import Path
 
 import yaml
 from cryptography.fernet import Fernet
+from django.core.checks import ERROR
 from django.test import SimpleTestCase, override_settings
 from dotenv import dotenv_values
 
 from common import metrics_store
-from ops.checks import _local_trial_settings_check
+from ops.checks import _transport_settings_check
 from tests.test_settings_security import run_settings_import
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -530,38 +531,68 @@ class ReleaseFailureMessageTests(SimpleTestCase):
         self.assertNotIn("migrate: apply migrations", result.stdout)
 
 
-class LocalTrialSettingsCheckTests(SimpleTestCase):
+class LocalTrialSettingsTests(SimpleTestCase):
     CONSOLE = "django.core.mail.backends.console.EmailBackend"
 
-    def ids(self, **overrides):
-        with override_settings(DEBUG=False, **overrides):
-            return [error.id for error in _local_trial_settings_check(None)]
+    def boot(self, **env):
+        with tempfile.TemporaryDirectory() as workdir:
+            return run_backend(
+                [sys.executable, "-c", "import config.wsgi"],
+                production_boot_env(workdir, **env),
+            )
+
+    def assert_refused(self, result, setting):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(setting, result.stderr)
 
     def test_local_is_refused_for_a_host_off_this_machine(self):
-        self.assertEqual(
-            self.ids(DJANGO_ENV="local", ALLOWED_HOSTS=["shop.example.com"]),
-            ["ops.E003"],
-        )
+        self.assert_refused(self.boot(DJANGO_ENV="local"), "DJANGO_ENV=local")
 
     def test_local_on_loopback_with_console_mail_is_allowed(self):
-        self.assertEqual(
-            self.ids(
-                DJANGO_ENV="local",
-                ALLOWED_HOSTS=["localhost", "127.0.0.1"],
-                EMAIL_BACKEND=self.CONSOLE,
-            ),
-            [],
+        result = self.boot(
+            DJANGO_ENV="local",
+            DJANGO_ALLOWED_HOSTS="localhost,127.0.0.1",
+            EMAIL_BACKEND=self.CONSOLE,
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_console_mail_is_refused_in_production(self):
-        self.assertEqual(
-            self.ids(
-                DJANGO_ENV="production",
-                ALLOWED_HOSTS=["shop.example.com"],
-                EMAIL_BACKEND=self.CONSOLE,
-            ),
-            ["ops.E004"],
-        )
+        self.assert_refused(self.boot(EMAIL_BACKEND=self.CONSOLE), "EMAIL_BACKEND")
+
+
+class TransportSettingsWarningTests(SimpleTestCase):
+    RELAXED = {
+        "SECURE_SSL_REDIRECT": False,
+        "SECURE_HSTS_SECONDS": 0,
+        "REST_FRAMEWORK": {"NUM_PROXIES": 0},
+    }
+
+    def warnings(self, **overrides):
+        with override_settings(DEBUG=False, **overrides):
+            return _transport_settings_check(None)
+
+    def test_each_relaxed_setting_is_named_in_a_warning(self):
+        (warning,) = self.warnings(DJANGO_ENV="production", **self.RELAXED)
+        self.assertEqual(warning.id, "ops.W001")
+        self.assertLess(warning.level, ERROR)
+        for name in ("SECURE_SSL_REDIRECT", "SECURE_HSTS_SECONDS", "NUM_PROXIES=0"):
+            self.assertIn(name, warning.msg)
+
+    def test_the_production_values_and_a_local_trial_are_silent(self):
+        hardened = {
+            "SECURE_SSL_REDIRECT": True,
+            "SECURE_HSTS_SECONDS": 31536000,
+            "REST_FRAMEWORK": {"NUM_PROXIES": 2},
+        }
+        self.assertEqual(self.warnings(DJANGO_ENV="production", **hardened), [])
+        self.assertEqual(self.warnings(DJANGO_ENV="local", **self.RELAXED), [])
+
+    def test_check_prints_the_warning_and_still_passes(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            env = production_boot_env(workdir, SECURE_SSL_REDIRECT="false")
+            result = manage("check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ops.W001", result.stderr)
 
 
 class SingleMigratePathTests(SimpleTestCase):
