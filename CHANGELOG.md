@@ -7,6 +7,10 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- fix(orders): adding a coupon in Django admin saves it; editing one no longer overwrites a redemption committed during the save.
+
 ### Added
 
 - feat(ops): Prometheus metrics on an unpublished `:9808` listener (web and Celery worker), load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
