@@ -1401,21 +1401,6 @@ def _authorize_enrollment(request):
     return user, None
 
 
-def _consume_code(device, code):
-    """Verify code against device and persist the replay watermark; return the
-    matched counter, or None when wrong/expired/replayed (nothing written).
-    """
-    counter = totp.verify_code(
-        device.secret,
-        code,
-        at_time=totp.now(),
-        last_used_counter=device.last_used_counter,
-    )
-    if counter is None or not device.advance_watermark(counter):
-        return None
-    return counter
-
-
 class MFAStatusView(APIView):
     """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
 
@@ -1501,7 +1486,7 @@ class MFASetupView(APIView):
         if (
             current is not None
             and current.enabled
-            and _consume_code(current, _body_value(request, "code")) is None
+            and current.consume_code(_body_value(request, "code")) is None
         ):
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
@@ -1580,24 +1565,20 @@ class MFAConfirmView(APIView):
                 {"code": ["No pending MFA enrollment. Request a setup first."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        counter = totp.verify_code(
-            device.secret,
-            _body_value(request, "code"),
-            at_time=totp.now(),
-            last_used_counter=device.last_used_counter,
-        )
-        if counter is None:
+        if device.consume_code(_body_value(request, "code")) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
+        # A setup that rotated the secret since the code matched wins.
         with transaction.atomic():
-            if not device.advance_watermark(counter):
+            row = TOTPDevice.objects.select_for_update().filter(pk=device.pk).first()
+            if row is None or row.secret != device.secret:
                 return Response(
                     {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
                 )
-            device.confirmed_at = timezone.now()
-            device.enabled = True
-            device.save(update_fields=["confirmed_at", "enabled", "last_used_counter"])
+            row.confirmed_at = timezone.now()
+            row.enabled = True
+            row.save(update_fields=["confirmed_at", "enabled"])
         return Response({"enabled": True})
 
 
@@ -1632,7 +1613,7 @@ class MFADisableView(APIView):
                 {"code": ["Multi-factor authentication is not enabled."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if _consume_code(device, _body_value(request, "code")) is None:
+        if device.consume_code(_body_value(request, "code")) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
@@ -1653,7 +1634,7 @@ class MFATrustDeviceView(APIView):
     this call re-proves the factor with a FRESH code. That second proof is
     deliberate: a stolen session must not be able to convert itself into
     thirty days of challenge-free logins, and the fresh code goes through
-    the same replay-guarded ``_consume_code`` as every other code, so
+    the same ``TOTPDevice.consume_code`` as every other code, so
     granting trust spends a one-time code exactly once.
 
     Gated and throttled exactly like its siblings (IsMfaRequired, 'auth'),
@@ -1688,7 +1669,7 @@ class MFATrustDeviceView(APIView):
                 {"code": ["Multi-factor authentication is not enabled."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if _consume_code(device, _body_value(request, "code")) is None:
+        if device.consume_code(_body_value(request, "code")) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
