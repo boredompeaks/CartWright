@@ -4,11 +4,10 @@ Owner: on-call engineer. Scope: this store's Django backend (`backend/`).
 
 This runbook documents what the code **already enforces**, so an operator
 acts on the shipped contract instead of inventing one under pressure. Every
-step names the file that pins it. Where something is deliberately manual
-(there is no refund flow), that is stated as a decision, not a gap to be
-worked around.
+step names the file that pins it. Where something is deliberately manual,
+that is stated as a decision, not a gap to be worked around.
 
-Related: `docs/vulnerabilities.md` (V-03 = no refund flow),
+Related: `docs/held-payments.md`,
 `docs/architecture.md`, `docs/conventions.md`, `docs/test-gaps.md`.
 
 ---
@@ -117,6 +116,7 @@ used to defer to is now built. §3a below is how you consume one of those dumps.
 | Payment failures spiking | `ops.alerts.notify_payment_failure_spike` (mail to `ALERT_RECIPIENTS`, one per `ALERT_COOLDOWN_SECONDS`) + audit rows `payment.signature_rejected` | check the gateway dashboard before touching data |
 | Stock-out / low-stock alert | `ops.alerts.notify_out_of_stock` / `notify_low_stock` | usually a symptom, not the incident |
 | Suspicious admin activity | `ops.alerts.notify_security_change` + audit log `/admin/audit-log/` | §2 triage, then §4 escalation |
+| Money taken, order not fulfilled, or a held-capture alert | `ALERT_RECIPIENTS` mail, support ticket | `docs/held-payments.md` |
 | "Order exists but customer says they never got it" | support ticket | §3 manual reconciliation |
 
 Every alert is best-effort and deduplicated by cooldown: a failing alert path
@@ -201,51 +201,16 @@ payment events admin.
    `manage.py check`, then `GET /health/`.
 6. Re-open writes, then reconcile: §3b.
 
-### 3b. Manual reconciliation — the contract that already exists
+### 3b. Manual reconciliation
 
-There is **no refund flow** (V-03). Cancelling an order that has taken money
-is deliberately impossible in code, not merely discouraged:
+A paid order cannot be cancelled. Refund it from the admin ("Issue a refund for
+the selected order"), following `docs/held-payments.md` for the gateway check,
+the confirmation and a refund that did not go through. After refunding an order
+that was sold:
 
-- `orders/state.py:30` — `ALLOWED_TRANSITIONS` gives `pending -> {confirmed,
-  cancelled}` and no edge out of a paid state; the comment states
-  reconciliation is manual by design.
-- `orders/admin.py` (`save_model`, and the bulk `cancel_pending` action) —
-  an illegal edge aborts the save, the status is left unchanged, and the
-  operator is told *"Cancelling a paid order needs a refund — reconcile
-  manually."* / *"paid orders cannot be cancelled (no refund flow; reconcile
-  manually)."*
-- `orders/views.py` `admin_order_cancel` — the JSON twin answers the same
-  situation with HTTP 409 and the same wording. Both surfaces refuse; neither
-  can be talked into a silent edit.
-
-**Therefore, for a paid order, reconcile outside the application:**
-
-1. Record the truth first: order id, `razorpay_order_id`,
-   `razorpay_payment_id`, amount, customer, and the reason (duplicate
-   charge, fraud, out-of-stock, goodwill).
-2. Refund/chargeback **at the gateway**, out of band. The store has no refund
-   API — the gateway dashboard (or its API with a separate credential) is the
-   system of record for money movement.
-3. Record the outcome **through the surface that keeps the trail**, never with
-   raw SQL: the order's admin change form is the only surface that can carry a
-   payment reference or a refund note, and it enforces the state machine,
-   re-derives `fulfilment_status`, and commits the transition plus its
-   `OrderStatusEvent` in one transaction (`orders/admin.py` `save_model`).
-   The JSON seam (`/api/admin/orders/<id>/fulfill/`, `/cancel/`) is
-   deliberately narrower — it performs machine edges only and refuses
-   everything else with a 409 — so it is not a reconciliation tool.
-4. If the order must be voided rather than fulfilled, leave the status where
-   the machine allows it and record the refund in the ticket: the trail must
-   show what happened, even when the machine cannot express it.
-5. Reconcile stock deliberately: `StockReservation` holds are released by the
-   cancel paths; a paid order that is refunded does not auto-return stock, so
-   adjust it through the inventory surface (`products` admin / stock-adjustment
-   action) so the `StockMovement` trail records it.
-6. Coupon usage: `Coupon.used_count` is incremented at payment verification.
-   A refunded order's increment is **not** undone automatically — correct it
-   deliberately and note it in the ticket.
-7. Free capacity back to the customer through a manual goodwill order or an
-   external credit; a new order is the only thing this store can create.
+- stock does not return by itself; adjust it through the `products` admin so a
+  `StockMovement` records it;
+- `Coupon.used_count` is not undone; correct it and note it in the ticket.
 
 What you must never do: edit `Order.status` or payment columns with direct SQL
 (bypasses `transition_allowed`, the preconditions and the audit rows), or
@@ -266,8 +231,8 @@ docker compose exec backend python manage.py shell -c 'from orders.models import
 For each, first look for an order carrying that payment id: if it is paid, the
 browser callback applied it and there is nothing to do. Otherwise open the
 payment in the gateway dashboard. If it is still captured and belongs to this
-store (another store may share the account), refund it there and cancel any
-unpaid order holding that gateway order id. Nothing applies these rows
+store (another store may share the account), cancel any unpaid order holding
+that gateway order id, then refund it there. Nothing applies these rows
 automatically. A capture still waiting (outcome `recorded`, no order) whose
 order never appears is handled the same way; no alert is sent for it.
 

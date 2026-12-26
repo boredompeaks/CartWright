@@ -61,10 +61,11 @@ import sys
 import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
-from unittest import mock
+from unittest import mock, skipUnless
 
 import yaml
 from django.conf import settings
+from django.db import connection
 from django.test import RequestFactory, SimpleTestCase
 from drf_spectacular.generators import SchemaGenerator
 
@@ -724,6 +725,7 @@ class CommittedOpenApiFileTests(SimpleTestCase):
         self.assertEqual(envelope["properties"]["code"]["type"], "string")
         self.assertEqual(envelope["properties"]["details"]["type"], "object")
 
+    @skipUnless(connection.vendor == "postgresql", "integer bounds follow the engine")
     def test_committed_file_is_byte_identical_to_generator_output(self):
         committed = COMMITTED_OPENAPI.read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
