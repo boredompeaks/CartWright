@@ -1467,13 +1467,10 @@ def _resolve_adapter_amount(body, cart_items, merchandise_total, line_variants=N
     threshold = settings.SHIPPING_FREE_THRESHOLD
     if threshold is not None and merchandise_total >= threshold:
         return None
-    cod = _requested_payment_method(body)[0] == PAYMENT_METHOD_COD
-    if cod and not settings.COD_ENABLED:
-        return None  # _price_order refuses it; no carrier call first
     return adapter_shipping_amount(
         postal_code=body.get("pincode"),
         weight_grams=resolved_lines_weight_grams(cart_items, line_variants),
-        cod=cod,
+        cod=_requested_payment_method(body)[0] == PAYMENT_METHOD_COD,
     )
 
 
@@ -2152,8 +2149,12 @@ def _place_order(request, idempotency_key, _stale_retried=False):
 
     # PR215-delta1: carrier HTTP (login+serviceability) resolves HERE, before
     # the cart-row lock; inputs are this same pre-lock scan the order snapshots.
-    adapter_amount = _resolve_adapter_amount(
-        body, cart_items, merchandise_total, line_variants
+    # A COD order the switch refuses (_price_order) asks no carrier first.
+    cod_off = payment_method == PAYMENT_METHOD_COD and not settings.COD_ENABLED
+    adapter_amount = (
+        None
+        if cod_off
+        else _resolve_adapter_amount(body, cart_items, merchandise_total, line_variants)
     )
 
     result = _create_order_atomically(
