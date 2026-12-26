@@ -17,6 +17,8 @@ export type OrderItemRecord = OrderItem & {
 
 export type OrderRecord = Omit<Order, "items"> & {
   items: OrderItemRecord[];
+  /** Empty on an account order. */
+  guest_email?: string;
   /** Customer-facing reference; `id` stays in the URL/API only. */
   order_number: string;
   payment_status: string;
@@ -61,17 +63,37 @@ export type CheckoutPayload = {
   coupon_code?: string;
   /** Server-priced method CODE; the client never sends money. */
   shipping_method?: string;
+  /** Absent means online. */
+  payment_method?: "cod";
+  /** Guests only; an account order ignores it. */
+  guest_email?: string;
+  /** The total the shopper was shown; a different one answers 409. */
+  expected_total?: string;
 };
 
+/** What a COD checkout would charge now; null means COD is not on offer. */
+export async function fetchCodQuote(
+  state: string,
+  pincode: string,
+  shippingMethod?: string,
+): Promise<{ total: string; currency: string } | null> {
+  const params = new URLSearchParams({ state, pincode, cod: "1" });
+  if (shippingMethod) params.set("shipping_method", shippingMethod);
+  const body = await apiFetch<{ currency: string; cod?: { total: string } | null }>(
+    `/api/v1/store/shipping/estimate/?${params}`,
+    { auth: true },
+  );
+  return body.cod ? { total: body.cod.total, currency: body.currency } : null;
+}
+
 type CheckoutResponse = Order & {
-  /** Read-if-present; the current backend never mints this. */
+  /** Only on the minting 201 of a guest order; a replay never carries it. */
   guest_token?: string;
 };
 
 /**
- * Server computes the total. The JWT attaches only when held; anonymous
- * callers send no Authorization header and the backend answers one uniform
- * 403. A returned guest token is stashed for the guest order read.
+ * Server computes the total. The JWT attaches only when held; an anonymous
+ * caller names `guest_email`. A returned guest token is stashed.
  *
  * `idempotencyKey` is stable across retries of one attempt, so a replay
  * returns the original order (server cap 128 chars).
@@ -79,7 +101,7 @@ type CheckoutResponse = Order & {
 export async function checkout(
   payload: CheckoutPayload,
   idempotencyKey?: string,
-): Promise<Order> {
+): Promise<Order & { guest_token?: string }> {
   const order = await apiFetch<CheckoutResponse>("/api/v1/store/orders/checkout/", {
     method: "POST",
     body: payload,
@@ -92,12 +114,19 @@ export async function checkout(
   return order;
 }
 
+const guestHeaders = (guest: boolean) =>
+  guest ? { [GUEST_TOKEN_HEADER]: getGuestToken() ?? "" } : undefined;
+
 /** Idempotent per order — safe to call again for a retry of an unpaid order. */
-export function createPayment(orderId: number): Promise<PaymentSession> {
+export function createPayment(
+  orderId: number,
+  guest = false,
+): Promise<PaymentSession> {
   return apiFetch<PaymentSession>("/api/v1/store/orders/payment/", {
     method: "POST",
     body: { order_id: orderId },
     auth: true,
+    headers: guestHeaders(guest),
   });
 }
 
@@ -108,16 +137,52 @@ export type VerifyResult = {
   razorpay_payment_id: string;
 };
 
-export function verifyPayment(payload: {
-  razorpay_order_id: string;
-  razorpay_payment_id: string;
-  razorpay_signature: string;
-  order_id: number;
-}): Promise<VerifyResult> {
+export function verifyPayment(
+  payload: {
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+    order_id: number;
+  },
+  guest = false,
+): Promise<VerifyResult> {
   return apiFetch<VerifyResult>("/api/v1/store/orders/payment/verify/", {
     method: "POST",
     body: payload,
     auth: true,
+    headers: guestHeaders(guest),
+  });
+}
+
+/** Mails a one-time code to the order's inbox; the answer never says whether it matched. */
+export function requestClaimCode(
+  email: string,
+  orderNumber: string,
+): Promise<{ message: string }> {
+  return apiFetch("/api/v1/store/orders/guest/recovery/", {
+    method: "POST",
+    body: { email, order_number: orderNumber },
+  });
+}
+
+/** Spends the code; the order's token rotates and the new one is stored. */
+export async function claimGuestOrder(
+  orderNumber: string,
+  code: string,
+): Promise<void> {
+  const order = await apiFetch<CheckoutResponse>("/api/v1/store/orders/guest/claim/", {
+    method: "POST",
+    body: { order_number: orderNumber, code },
+  });
+  if (order.guest_token) setGuestToken(order.guest_token);
+}
+
+/** Moves the held guest order into the signed-in account. */
+export function claimIntoAccount(): Promise<OrderRecord> {
+  return apiFetch<OrderRecord>("/api/v1/store/orders/guest/claim-account/", {
+    method: "POST",
+    auth: true,
+    headers: guestHeaders(true),
   });
 }
 
@@ -160,7 +225,9 @@ export function fetchOrder(orderId: number): Promise<OrderRecord> {
  * Own transport because apiFetch cannot attach the guest header, and making
  * this credential a generic knob would be the wrong default.
  */
-export async function fetchGuestOrder(orderNumber?: string): Promise<Order> {
+export async function fetchGuestOrder(
+  orderNumber?: string,
+): Promise<OrderRecord> {
   const token = getGuestToken();
   if (!token) throw new ApiError(404, "Order not found");
 
@@ -189,5 +256,5 @@ export async function fetchGuestOrder(orderNumber?: string): Promise<Order> {
     }
     throw new ApiError(res.status, message);
   }
-  return (await res.json()) as Order;
+  return (await res.json()) as OrderRecord;
 }

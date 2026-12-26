@@ -1,10 +1,16 @@
 "use client";
 
 import Link from "next/link";
+import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { fetchOrder, type OrderRecord } from "@/lib/orders-api";
+import {
+  fetchGuestOrder,
+  fetchOrder,
+  type OrderRecord,
+} from "@/lib/orders-api";
+import { payable } from "@/lib/payable";
 import { loadShipping } from "@/lib/shipping-store";
 import OrderStatusBadge, {
   formatOrderDate,
@@ -17,27 +23,43 @@ import PaymentLauncher from "../checkout/PaymentLauncher";
 
 /**
  * Every miss is the backend's uniform 404, so the UI cannot and does not
- * distinguish unknown from foreign ids. A signed-out caller gets the wall.
+ * distinguish unknown from foreign ids. A signed-out caller gets the wall,
+ * except for the guest order, which the held token reads.
  */
 export default function OrderDetailView({
-  orderId,
+  orderId = 0,
   paymentSuccess,
+  guest = false,
+  missing,
+  footer,
 }: {
-  orderId: number;
+  orderId?: number;
   paymentSuccess: boolean;
+  guest?: boolean;
+  /** Guest only: what stands in for an order the token does not open. */
+  missing?: ReactNode;
+  footer?: ReactNode;
 }) {
   const { status: authStatus } = useAuth();
-  const { data: order, isPending, isError, error, refetch } = useQuery({
+  const account = useQuery({
     // Keyed under ["orders"] so PaymentLauncher's prefix invalidation
     // refreshes it after verify; "detail" keeps it clear of ["orders", page].
     // Keyed on the auth state so a recovered session refetches the 401'd page.
     queryKey: ["orders", "detail", orderId, authStatus],
     queryFn: () => fetchOrder(orderId),
-    enabled: authStatus === "authenticated",
+    enabled: !guest && authStatus === "authenticated",
     retry: false,
   });
+  const held = useQuery({
+    queryKey: ["orders", "guest"],
+    queryFn: () => fetchGuestOrder(),
+    enabled: guest,
+    gcTime: 0,
+    retry: false,
+  });
+  const { data: order, isPending, isError, error, refetch } = guest ? held : account;
 
-  if (authStatus === "loading" || (authStatus === "authenticated" && isPending)) {
+  if (authStatus === "loading" || ((guest || authStatus === "authenticated") && isPending)) {
     return (
       <div aria-hidden="true" className="grid gap-10 lg:grid-cols-[1fr_380px]">
         <div className="space-y-4">
@@ -51,7 +73,7 @@ export default function OrderDetailView({
     );
   }
 
-  if (authStatus === "anonymous" || (error instanceof ApiError && error.status === 401)) {
+  if (!guest && (authStatus === "anonymous" || (error instanceof ApiError && error.status === 401))) {
     return (
       <div className="border border-hairline p-10 text-center">
         <p className="font-display text-2xl tracking-tight">
@@ -71,6 +93,7 @@ export default function OrderDetailView({
     // Uniform 404: no id in the copy, since the response cannot tell us
     // whether the order exists, belongs to someone else, or never will.
     if (error instanceof ApiError && error.status === 404) {
+      if (guest) return missing;
       return (
         <div className="border border-hairline p-10 text-center">
           <p className="font-display text-2xl tracking-tight">
@@ -134,6 +157,20 @@ export default function OrderDetailView({
         </h1>
       </header>
 
+      {order.payment_status === "cod_pending" &&
+        order.status !== "cancelled" && (
+          <div
+            data-testid="cod-due-banner"
+            className="mt-8 border border-hairline bg-surface p-6"
+            role="status"
+          >
+            <h2 className="font-display text-h2">Cash on delivery</h2>
+            <p className="mt-2 text-sm text-ink-secondary">
+              {money(order.total_amount)} is due in cash on delivery.
+            </p>
+          </div>
+        )}
+
       {paymentSuccess && order.status === "confirmed" && (
         <div
           data-testid="payment-success-banner"
@@ -153,7 +190,7 @@ export default function OrderDetailView({
       <div className="mt-10 grid gap-10 lg:grid-cols-[1fr_380px]">
         <div>
           <OrderJourney order={order} />
-          <ShipmentTracking orderNumber={order.order_number} />
+          <ShipmentTracking orderNumber={order.order_number} guest={guest} />
 
           {/* Screen's "Items in Consignment" header rule; the count is the
               real line quantity (P5), "flacons" the house vocabulary
@@ -282,26 +319,15 @@ export default function OrderDetailView({
                   order={order}
                   contact={loadShipping() ?? {}}
                   buttonLabel="Complete payment"
+                  guest={guest}
                 />
               </div>
             </div>
           )}
         </aside>
       </div>
+      {footer}
     </div>
-  );
-}
-
-/**
- * The backend refuses anything whose status is not `pending` and treats a
- * `failed` payment as retryable, so "payable" means payable and not captured.
- */
-function payable(order: OrderRecord): boolean {
-  return (
-    order.status === "pending" &&
-    (order.payment_status === "pending" ||
-      order.payment_status === "failed" ||
-      order.payment_status === "authorized")
   );
 }
 

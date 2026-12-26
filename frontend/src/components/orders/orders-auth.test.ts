@@ -23,6 +23,6 @@ describe("order views recover with the session", () => {
     expect(detailView).toContain(
       'queryKey: ["orders", "detail", orderId, authStatus]',
     );
-    expect(detailView).toContain('enabled: authStatus === "authenticated"');
+    expect(detailView).toContain('enabled: !guest && authStatus === "authenticated"');
   });
 });

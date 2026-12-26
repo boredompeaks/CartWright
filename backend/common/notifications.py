@@ -372,6 +372,14 @@ register_notification_handler(
     category="order",
     template="order_confirmation",
 )
+# A guest has no order history, and COD never reaches order.paid: without this
+# mail a closed tab leaves no order number to recover the order with.
+register_notification_handler(
+    "order.cod_placed",
+    _notify_order_paid,
+    category="order",
+    template="order_confirmation",
+)
 register_notification_handler(
     AuditEvent.EventType.ORDER_SHIPPED, _notify_order_shipped, category="order"
 )

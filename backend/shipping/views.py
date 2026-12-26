@@ -22,6 +22,8 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from config.openapi import ERROR_ENVELOPE_REF
+from orders.serializers import money_string
+from orders.views.checkout import quote_cod_total
 
 from .lifecycle import append_carrier_scan
 from .models import Shipment
@@ -52,6 +54,12 @@ class ShippingEstimateView(APIView):
 
     permission_classes = [AllowAny]
 
+    @property
+    def throttle_scope(self):
+        # Only the COD quote prices a cart; the plain estimate stays unthrottled.
+        quoting = "cod" in self.request.query_params and settings.COD_ENABLED
+        return "cart" if quoting else None
+
     @extend_schema(
         auth=[],
         parameters=[
@@ -67,6 +75,19 @@ class ShippingEstimateView(APIView):
                 location=OpenApiParameter.QUERY,
                 required=True,
             ),
+            OpenApiParameter(
+                name="cod",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                description="Present: also quote cash on delivery for the "
+                "caller's cart.",
+            ),
+            OpenApiParameter(
+                name="shipping_method",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                description="The delivery option the COD quote prices.",
+            ),
         ],
         responses={
             200: inline_serializer(
@@ -76,6 +97,12 @@ class ShippingEstimateView(APIView):
                     "pincode": serializers.CharField(),
                     "currency": serializers.CharField(),
                     "options": ShippingOptionSerializer(many=True, read_only=True),
+                    "cod": inline_serializer(
+                        name="CodQuote",
+                        fields={"total": serializers.CharField()},
+                        required=False,
+                        allow_null=True,
+                    ),
                 },
             ),
             400: ERROR_ENVELOPE_REF,
@@ -109,16 +136,31 @@ class ShippingEstimateView(APIView):
             # zero the storefront would render as free delivery.
             return Response({"error": str(exc)}, status=400)
 
-        return Response(
-            {
-                "state": region,
-                "pincode": postal_code,
-                # Read from the same runtime config orders mint their currency
-                # from, so a quoted rate and a charged order cannot differ.
-                "currency": settings.DEFAULT_CURRENCY,
-                "options": ShippingOptionSerializer(options, many=True).data,
-            }
-        )
+        body = {
+            "state": region,
+            "pincode": postal_code,
+            # Read from the same runtime config orders mint their currency
+            # from, so a quoted rate and a charged order cannot differ.
+            "currency": settings.DEFAULT_CURRENCY,
+            "options": ShippingOptionSerializer(options, many=True).data,
+        }
+        if "cod" not in request.query_params:
+            return Response(body)
+
+        total = None
+        if settings.COD_ENABLED:  # off: no cart pricing and no carrier call
+            total = quote_cod_total(
+                request,
+                {
+                    "state": region,
+                    "pincode": postal_code,
+                    "shipping_method": request.query_params.get("shipping_method"),
+                },
+            )
+        body["cod"] = None if total is None else {"total": money_string(total)}
+        response = Response(body)
+        response["Cache-Control"] = "private, no-store"
+        return response
 
 
 # Same header B04 established: repeated not imported to avoid a two-way view

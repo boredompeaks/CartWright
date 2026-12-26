@@ -95,6 +95,9 @@ export type Order = {
   coupon: string | null;
   discount_amount: string;
   total_amount: string;
+  payment_method?: "prepaid" | "cod";
+  payment_status?: string;
+  shipping_method_code?: string;
   tax_inclusive?: boolean;
   /** Present only when the order carries tax. */
   tax_components?: TaxComponent[];

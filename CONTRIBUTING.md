@@ -44,7 +44,8 @@ Frontend, from `frontend/`:
 ```bash
 npm ci
 npm run test       # vitest unit tests
-npm run test:e2e   # playwright e2e (CI runs it only when E2E_ENABLED is set)
+npm run test:e2e   # playwright e2e (CI runs it only when E2E_ENABLED is set);
+                   # cod.spec.ts needs the backend run with COD_ENABLED=true
 npm run build      # next build
 ```
 

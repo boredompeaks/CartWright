@@ -13,7 +13,7 @@ import json
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from django.test import tag
+from django.test import override_settings, tag
 
 from common.testing import ApiTestCase
 from orders.models import Order
@@ -22,6 +22,7 @@ from products.models import StockReservation
 CHECKOUT_URL = "/api/v1/store/orders/checkout/"
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class CheckoutInputValidationTests(ApiTestCase):
     def setUp(self):
