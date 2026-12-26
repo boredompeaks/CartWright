@@ -121,8 +121,9 @@ is the number of proxies in front (compose assumes 2). At 0 behind a proxy all
 customers share one rate limit. See `backend/docs/deploy-runbook.md`.
 Use strong database and Grafana passwords; Redis has none, so never publish it.
 
-**Required before taking real orders:** the payment gateway keys and the payment
-webhook ([how](INTEGRATION.md#payments-before-taking-real-orders)).
+**Required before taking real orders:** the payment gateway keys, the payment
+webhook ([how](INTEGRATION.md#payments-before-taking-real-orders)), and SMTP with
+`ALERT_RECIPIENTS`; with either blank, staff get no payment alerts.
 
 Without a storefront, `INTEGRATION.md` shows
 [staff sign-in](INTEGRATION.md#staff-second-factor),

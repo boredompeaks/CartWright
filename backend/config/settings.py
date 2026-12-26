@@ -1254,6 +1254,9 @@ def _env_money(name, default=None):
 # the rule is off. Rates themselves are staff-managed rows, not config.
 SHIPPING_FREE_THRESHOLD = _env_money("SHIPPING_FREE_THRESHOLD")
 
+# Off until the store can take cash: only an explicit true/1/yes/on turns it on.
+COD_ENABLED = _env_bool("COD_ENABLED", False)
+
 # Largest order total (Decimal rupees, the stored unit of Order.total_amount)
 # a COD checkout may promise; at the cap is allowed, above it refused.
 COD_MAX_ORDER_TOTAL = _env_money("COD_MAX_ORDER_TOTAL", Decimal("10000.00"))

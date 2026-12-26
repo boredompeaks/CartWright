@@ -69,6 +69,9 @@ _NON_DEBUG_ENV = {
     "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
     "DJANGO_ALLOWED_HOSTS": "example.test",
     "CSRF_TRUSTED_ORIGINS": "https://example.test",
+    # Blank, so a CI lane's dummy gateway values are not inherited.
+    "RAZORPAY_KEY_ID": "",
+    "RAZORPAY_KEY_SECRET": "",
 }
 
 
