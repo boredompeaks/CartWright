@@ -44,7 +44,7 @@ case "$BACKUP_DIR" in
 *) fail "BACKUP_DIR must be an absolute host path (got '$BACKUP_DIR'); a relative path depends on the working directory of whatever runs the scheduler." ;;
 esac
 
-mkdir -p "$BACKUP_DIR"
+(umask 077 && mkdir -p "$BACKUP_DIR")
 [ -d "$BACKUP_DIR" ] || fail "BACKUP_DIR '$BACKUP_DIR' is not a directory."
 
 # Same selector as restore-drill.sh: on UAT the release database is standalone
@@ -54,6 +54,7 @@ mkdir -p "$BACKUP_DIR"
 # shellcheck source=lib/release-topology.sh
 . scripts/lib/release-topology.sh
 select_release_topology BACKUP_TOPOLOGY "${BACKUP_TOPOLOGY:-auto}"
+run_as_owner_of "$BACKUP_DIR"
 
 compose() { docker compose "${COMPOSE_FILES[@]}" "$@"; }
 

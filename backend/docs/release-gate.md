@@ -15,7 +15,7 @@ any condition is `NOT-MET`. This is distinct from the CI `release gate` job in
 | 1 | Close catalogue-to-order authority, reservation and compensation gaps | NOT-MET |
 | 2 | Prevent admin-to-superuser escalation and encrypt MFA secrets | Proven for a fresh install; owner to call |
 | 3 | Make checkout and payment deterministic | Met for the listed checks; owner to call |
-| 4 | Operationalise recovery | Met for the listed checks once #425 merges; owner to call |
+| 4 | Operationalise recovery | Met for the listed checks; owner sign-off open |
 | 5 | Prove rollout safety | NOT-MET |
 | 6 | Re-run acceptance at this commit with corrected ledgers | NOT-MET |
 
@@ -99,7 +99,7 @@ Owner sign-off:
 Verify: `python backend/manage.py test orders.tests_provider_verify orders.tests_guest_claim orders.test_idempotency.GuestIdempotencyReplayTests`
 (PostgreSQL leg required — the concurrency pins skip without it).
 
-## 4. Recovery operations — met for the listed checks, depends on #425
+## 4. Recovery operations — met for the listed checks, owner sign-off open
 
 Falsifiable: reconciliation and refund sweeping are scheduled; health degrades
 when the async pipeline is dead; a backup restore is rehearsed.
@@ -124,7 +124,7 @@ foreign keys, none dangling); and `pg_restore` of it into an empty database
 matched the source's per-table row counts except one audit row, written after
 the dump was taken.
 
-Depends on #425: this condition is not met on `main` until it merges.
+The install change (#425) is merged with this record; owner sign-off is still open.
 
 Owner sign-off:
 

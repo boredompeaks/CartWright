@@ -17,6 +17,10 @@ pip install -r requirements.txt   # pointer to the hash-pinned requirements.lock
 cp .env.example .env              # then fill in values
 ```
 
+`DJANGO_SECRET_KEY` needs a unique value (`openssl rand -hex 32`). Only the test
+runner, and a `DJANGO_DEBUG=true` boot that sets `DJANGO_ENV=local` or `ci` with
+loopback `DJANGO_ALLOWED_HOSTS`, start without one.
+
 PostgreSQL is the engine CI certifies. With `DATABASE_URL` unset the settings
 fall back to SQLite only in development (`DJANGO_DEBUG=true`; `.env.example`
 ships `false`, which refuses the boot instead); an explicit `sqlite://` URL is
