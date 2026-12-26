@@ -56,6 +56,68 @@ in, and how to extend.
 | `/api/v1/webhooks/` | provider delivery endpoints (signature-authenticated) |
 | `/health/` | public probe (DB, media, shipping config) |
 
+## Using the API without a storefront
+
+For an install reached at `http://localhost:8000`. Elsewhere, use your HTTPS
+address and also send it as the `Referer` header on guest writes.
+
+### Payments, before taking real orders
+
+Required. Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and
+`RAZORPAY_WEBHOOK_SECRET` in `.env`, then run `docker compose up -d`. In the
+Razorpay dashboard add the webhook `https://<your-host>/api/v1/webhooks/razorpay/`
+with the same secret and the events `payment.authorized`, `payment.captured`,
+`payment.failed` and `refund.processed`. Without the secret every delivery is
+answered 503, and a payment whose browser never returns is not recorded.
+
+### Staff second factor
+
+```bash
+API=http://localhost:8000/api/v1
+CREDS='"username":"<username>","password":"<password>"'
+curl -s -X POST $API/account/mfa/setup/ -H 'Content-Type: application/json' -d "{$CREDS}"
+# add "secret" from the reply to an authenticator app, then send its current code
+curl -s -X POST $API/account/mfa/confirm/ -H 'Content-Type: application/json' -d "{$CREDS,\"code\":\"<code>\"}"
+# wait for the next code
+curl -s -X POST $API/account/login/ -H 'Content-Type: application/json' -d "{$CREDS,\"totp\":\"<code>\"}"
+```
+
+The last reply carries `access`, the Bearer token for staff calls. Each code
+works once. The enrolment link on the admin sign-in page opens the storefront at
+`MFA_ENROLL_URL`, so without a storefront use these calls.
+
+### Staff roles and variant stock
+
+Staff API calls need a staff role, superuser or not. In the admin open Users,
+the account, "Staff roles", add the role (for stock, `inventory`) and save; you
+can grant it to yourself. Then, for a product with two or more variants:
+
+```bash
+curl -s -X POST $API/admin/inventory/adjustments/ -H "Authorization: Bearer <access>" \
+  -H 'Content-Type: application/json' \
+  -d '{"product_id":1,"variant_id":1,"delta":10,"reason":"restock"}'
+```
+
+### A guest order
+
+The cart belongs to the cookies, writes repeat the `csrftoken` cookie in
+`X-CSRFToken`, and later calls on the order send its `guest_token` in
+`X-Guest-Order-Token`.
+
+```bash
+curl -s -c jar -b jar $API/store/cart/        # sets the cookies
+CSRF=$(awk '$6=="csrftoken"{print $7}' jar)
+curl -s -c jar -b jar -X POST $API/store/cart/ -H "X-CSRFToken: $CSRF" \
+  -H 'Content-Type: application/json' -d '{"product_id":1,"quantity":1}'
+curl -s -c jar -b jar -X POST $API/store/orders/checkout/ -H "X-CSRFToken: $CSRF" \
+  -H "Idempotency-Key: $(openssl rand -hex 16)" -H 'Content-Type: application/json' \
+  -d '{"guest_email":"buyer@example.com","full_name":"A Buyer","phone":"9876543210","address":"1 Road","city":"Pune","state":"Maharashtra","pincode":"411001"}'
+# the reply carries the order "id" and "guest_token"
+curl -s -c jar -b jar -X POST $API/store/orders/payment/ -H "X-CSRFToken: $CSRF" \
+  -H "X-Guest-Order-Token: <guest_token>" -H "Idempotency-Key: $(openssl rand -hex 16)" \
+  -H 'Content-Type: application/json' -d '{"order_id":<id>}'
+```
+
 ## How to plug in
 
 1. **Payment provider.** Implement the `ProviderAdapter` protocol in

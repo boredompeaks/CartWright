@@ -51,19 +51,30 @@ bash shell (Git Bash on Windows).
 # from the repo root. .env is git-ignored; never commit it
 cp backend/.env.example .env
 
-# LOCAL TRIAL ONLY: plain HTTP, mail printed to the logs, throwaway secrets.
-# A later line wins over an earlier one with the same key.
+# Secrets, for every install. A later line wins over an earlier one.
+cat >> .env <<EOF
+DJANGO_SECRET_KEY=$(openssl rand -hex 32)
+POSTGRES_PASSWORD=$(openssl rand -hex 16)
+TOTP_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
+EOF
+```
+
+**Local trial only**, on your own machine: plain HTTP, mail printed to the logs.
+A real deployment skips this step.
+
+```bash
 cat >> .env <<EOF
 DJANGO_ENV=local
 SECURE_SSL_REDIRECT=false
 SECURE_HSTS_SECONDS=0
 NUM_PROXIES=0
 EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
-DJANGO_SECRET_KEY=$(openssl rand -hex 32)
-POSTGRES_PASSWORD=$(openssl rand -hex 16)
-TOTP_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
 EOF
+```
 
+Then, for both:
+
+```bash
 bash scripts/release.sh                 # build, migrate, start the core
 curl http://localhost:8000/health/
 docker compose ps
@@ -90,9 +101,9 @@ docker compose exec backend python manage.py seed_shipping_methods
 Sign in at `http://localhost:8000/admin/` with the password and the current
 code. The catalogue starts empty: add a product, then give it stock by selecting
 it in the product list and running "Adjust stock". A product with two or more
-variants is stocked through `POST /api/v1/admin/inventory/adjustments/` with a
-`variant_id`, by an account that has the `admin` or `inventory` staff role
-(being a superuser is not enough).
+variants is stocked
+[through the API](INTEGRATION.md#staff-roles-and-variant-stock), by an account
+with the `inventory` or `admin` staff role.
 
 After changing `.env`, run `docker compose up -d` again. Other staff accounts
 enrol through `/api/v1/account/mfa/setup/` and `confirm/`
@@ -102,9 +113,20 @@ Customer verification and password-reset mails are printed by
 `docker compose logs backend worker`. Their links point at `FRONTEND_URL`, your
 storefront.
 
-For a real deployment, do not append the local block. Fill in the keys in
-`.env`, including SMTP, `SENTRY_DSN` and `ALERT_RECIPIENTS`, and keep
-`DJANGO_ENV=production`; see `backend/docs/deploy-runbook.md`.
+### A real deployment
+
+Skip the local trial step and fill in `.env`: your hosts and origins, SMTP,
+`SENTRY_DSN` and `ALERT_RECIPIENTS`, with `DJANGO_ENV=production`. `NUM_PROXIES`
+is the number of proxies in front (compose assumes 2). At 0 behind a proxy all
+customers share one rate limit. See `backend/docs/deploy-runbook.md`.
+
+**Required before taking real orders:** the payment gateway keys and the payment
+webhook ([how](INTEGRATION.md#payments-before-taking-real-orders)).
+
+Without a storefront, `INTEGRATION.md` shows
+[staff sign-in](INTEGRATION.md#staff-second-factor),
+[roles and variant stock](INTEGRATION.md#staff-roles-and-variant-stock) and
+[a guest order](INTEGRATION.md#a-guest-order) by API.
 
 ### Back up and check the backup
 
@@ -124,10 +146,11 @@ restore: `backend/docs/deploy-runbook.md` ("Backups").
 
 From a source checkout, as a normal user:
 
-1. Back up (above), and pause catalogue and variant edits.
+1. Pause catalogue and variant edits.
 2. `git fetch --tags && git checkout <version>`
-3. `bash scripts/release.sh` - migrates before the new web code starts.
-4. `curl http://localhost:8000/health/`
+3. Back up (above), with the new version's script. The old containers keep running.
+4. `bash scripts/release.sh` - migrates before the new web code starts.
+5. `curl http://localhost:8000/health/`
 
 `docker compose up -d --build` skips the migrations. `release.sh` always builds
 from the checkout, even when `CARTWRIGHT_IMAGE` names a published image, so
@@ -142,7 +165,7 @@ cartwright up --tag <version> --migrate
 
 The app needs its own `DJANGO_SECRET_KEY` of 32 or more characters; an install
 that used a shorter or example value no longer starts. Put a new one in `.env`
-(`openssl rand -hex 32`), then run `bash scripts/release.sh`.
+(`openssl rand -hex 32`) after the backup and before `release.sh`.
 
 A new key signs everyone out: access and refresh tokens, admin sessions,
 remembered MFA devices, and emailed verification and password-reset links stop
