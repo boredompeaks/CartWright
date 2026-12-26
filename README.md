@@ -32,10 +32,22 @@ No throughput, latency or memory figures are published here.
 - **Operations**: Docker Compose stack, release script with migrations,
   `/health/`, backup and restore-drill scripts.
 
-## Quickstart
+## Quick start
 
-[`QUICKSTART.md`](QUICKSTART.md): from a clone to a paid test order on the core
-alone, then the checklist before real orders.
+```bash
+git clone https://github.com/boredompeaks/CartWright.git && cd CartWright
+./scripts/init.sh
+```
+
+The script creates a local-trial `.env`, builds and starts the store, waits for
+the health check, seeds shipping methods, and offers to create the admin.
+
+Needs Docker with Compose, `openssl`, `curl` and bash (Git Bash on Windows).
+
+Safe to run again: it never changes an existing `.env`.
+
+Then follow [`QUICKSTART.md`](QUICKSTART.md) for the first test order and the
+checklist before real orders.
 
 ## Install the core
 

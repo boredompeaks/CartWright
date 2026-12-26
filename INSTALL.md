@@ -4,11 +4,26 @@ Start with [QUICKSTART.md](QUICKSTART.md) if this is your first run.
 
 ## Install the core
 
-A trial on your own machine. Needs Docker with Compose, `openssl`, `curl` and a
-bash shell (Git Bash on Windows).
+A trial on your own machine, from the repo root. Needs Docker with Compose,
+`openssl`, `curl` and a bash shell (Git Bash on Windows).
 
 ```bash
-# from the repo root. .env is git-ignored; never commit it
+./scripts/init.sh
+```
+
+It creates a local-trial `.env` if none exists, builds and starts the store,
+waits for the health check, and seeds shipping methods. It is safe to run again:
+an existing `.env` is kept unchanged. Follow the commands it prints to create
+the superuser and enrol MFA with an authenticator app.
+
+`docker compose up` on its own never migrates the database; the script uses
+`scripts/release.sh`, which is also what to run after every update.
+
+### Doing it by hand
+
+`.env` is git-ignored; never commit it. From the repo root:
+
+```bash
 cp backend/.env.example .env
 
 # Secrets, for every install. A later line wins over an earlier one.
@@ -39,9 +54,6 @@ bash scripts/release.sh                 # build, migrate, start the core
 curl http://localhost:8000/health/
 docker compose ps
 ```
-
-`docker compose up` on its own never migrates the database; run
-`scripts/release.sh` for the first start and after every update.
 
 Admin sign-in needs a second factor. Create the superuser, then enroll it with
 the same username, and add the printed secret to an authenticator app:
@@ -75,15 +87,29 @@ storefront.
 
 ### A real deployment
 
-Skip the local trial step and fill in `.env`: your hosts and origins, SMTP,
-`SENTRY_DSN` and `ALERT_RECIPIENTS`, with `DJANGO_ENV=production`. `NUM_PROXIES`
-is the number of proxies in front (compose assumes 2). At 0 behind a proxy all
-customers share one rate limit. See `backend/docs/deploy-runbook.md`.
+Skip the local trial step: do not use a local-trial `.env` for a deployment. From
+a fresh checkout, run `./scripts/init.sh --production`; it writes the keys to
+`.env` and lists what is still needed. If `.env` already exists, it is kept
+unchanged and the list is printed; a local-trial `.env` is refused.
+
+Fill in `.env`: your hosts and origins, SMTP, `SENTRY_DSN` and
+`ALERT_RECIPIENTS`, with `DJANGO_ENV=production`. `NUM_PROXIES` is the number of
+proxies in front (compose assumes 2). At 0 behind a proxy all customers share
+one rate limit. See `backend/docs/deploy-runbook.md`.
 Use strong database and Grafana passwords; Redis has none, so never publish it.
 
 **Required before taking real orders:** the payment gateway keys, the payment
 webhook ([how](INTEGRATION.md#payments-before-taking-real-orders)), and SMTP with
 `ALERT_RECIPIENTS`; with either blank, staff get no payment alerts.
+
+Then start the store:
+
+```bash
+bash scripts/release.sh
+```
+
+Back up `.env`: without it, staff sign-in codes and the database cannot be
+recovered.
 
 Without a storefront, `INTEGRATION.md` shows
 [staff sign-in](INTEGRATION.md#staff-second-factor),

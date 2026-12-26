@@ -7,13 +7,15 @@ From a clone to a paid order, with no storefront. You need what
 ## 1. Install
 
 ```bash
-git clone https://github.com/boredompeaks/CartWright.git
-cd CartWright
+git clone https://github.com/boredompeaks/CartWright.git && cd CartWright
+./scripts/init.sh
 ```
 
-To install a release, `git checkout <tag>` first. Then follow
-[Install the core](INSTALL.md#install-the-core), including the local trial step,
-up to and including `seed_shipping_methods`.
+To install a release, `git checkout <tag>` first. The script starts a local-trial
+store; follow the commands it prints to create the superuser and enrol MFA. See
+[Install the core](INSTALL.md#install-the-core) for what it needs,
+[Doing it by hand](INSTALL.md#doing-it-by-hand) for the manual steps, and
+[A real deployment](INSTALL.md#a-real-deployment) before real orders.
 
 ## 2. Add a product
 
@@ -95,8 +97,9 @@ root holds the guest session; delete it.
 
 - [ ] Your own `DJANGO_SECRET_KEY`, `POSTGRES_PASSWORD` and
       `TOTP_ENCRYPTION_KEY`, unique to this deployment and stored safely.
-- [ ] A deployment `.env`, not the local trial one:
-      [A real deployment](INSTALL.md#a-real-deployment).
+- [ ] A deployment `.env`, not the local trial one: run
+      `./scripts/init.sh --production`, fill in `.env`, then run
+      `bash scripts/release.sh`; see [A real deployment](INSTALL.md#a-real-deployment).
 - [ ] Gateway live keys and automatic capture.
 - [ ] **The payment webhook** (required), with `RAZORPAY_WEBHOOK_SECRET`:
       [Payments, before taking real orders](INTEGRATION.md#payments-before-taking-real-orders).
