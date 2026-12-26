@@ -15,6 +15,7 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings as dj_settings
@@ -2662,6 +2663,7 @@ class HeldOverReserveRaceTests(TransactionTestCase):
 
 
 @tag("orders")
+@skipUnless(connection.vendor == "postgresql", "SQLite locks whole tables")
 class ConcurrentEmitTests(TransactionTestCase):
     """Two real threads emit the same held event: one intent, one task."""
 
