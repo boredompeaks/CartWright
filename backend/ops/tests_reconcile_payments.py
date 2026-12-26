@@ -25,6 +25,8 @@ from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
+from common import notifications
+from common.models import AuditEvent
 from common.testing import ApiTestCase
 from ops.management.commands import reconcile_payments as command_module
 from orders.models import Order, Refund
@@ -294,14 +296,25 @@ class CleanWindowTests(ReconcilePaymentsBase):
             )
         self.assertIsNot(razorpay.Client, real_client)
         self.assertIsInstance(razorpay.Client, mock.MagicMock)
-        client.payment.all.assert_called_once_with(
-            {
-                "from": 1793491200,
-                "to": 1793577600,
-                "count": command_module.PAGE_SIZE,
-                "skip": 0,
-            },
-            timeout=settings.RAZORPAY_TIMEOUT,
+        # The main listing, after one listing per day of the second-capture
+        # lookback (7 days back from --until).
+        calls = client.payment.all.call_args_list
+        self.assertEqual(
+            [(c.args[0]["from"], c.args[0]["to"]) for c in calls],
+            [(1793577600 - 86400 * (n + 1), 1793577600 - 86400 * n) for n in range(7)]
+            + [(1793491200, 1793577600)],
+        )
+        self.assertEqual(
+            calls[-1],
+            mock.call(
+                {
+                    "from": 1793491200,
+                    "to": 1793577600,
+                    "count": command_module.PAGE_SIZE,
+                    "skip": 0,
+                },
+                timeout=settings.RAZORPAY_TIMEOUT,
+            ),
         )
 
 
@@ -539,10 +552,16 @@ class GatewayOnlyCaptureTests(ReconcilePaymentsBase):
             )
             for i in range(command_module.PAGE_SIZE)
         ]
-        client.payment.all.side_effect = [{"items": page}, {"items": []}]
+        lookback = [{"items": []}] * 7  # the second-capture listings, one a day
+        client.payment.all.side_effect = [*lookback, {"items": page}, {"items": []}]
         with alert_recipients():
             self.run_command()
-        self.assertEqual(client.payment.all.call_count, 2)
+        # 7 lookback listings, then the two pages of the window.
+        self.assertEqual(client.payment.all.call_count, 9)
+        self.assertEqual(
+            [c.args[0]["skip"] for c in client.payment.all.call_args_list[-2:]],
+            [0, command_module.PAGE_SIZE],
+        )
         self.assertEqual(mail.outbox, [])
 
     def test_a_listing_past_the_page_cap_is_refused_not_truncated(self):
@@ -1213,3 +1232,262 @@ class ArgumentTests(ReconcilePaymentsBase):
         with override_settings(TIME_ZONE="UTC"), alert_recipients():
             self.run_command(since=naive_since, until=naive_until)
         self.assertEqual(mail.outbox, [])
+
+
+@tag("ops")
+class SecondCaptureTests(ReconcilePaymentsBase):
+    """A second captured payment on an order already bound to another one."""
+
+    SUBJECT = "was paid twice"
+
+    def extra(self, payment_id="pay_EXTRA", **overrides):
+        overrides.setdefault("created_at", self.ago(hours=1))
+        return self.gateway_payment(id=payment_id, **overrides)
+
+    def ago(self, **delta):
+        return int((timezone.now() - timedelta(**delta)).timestamp())
+
+    def paid_order_and_gateway(self, *extras):
+        """One paid order; the gateway filters its listing by the window."""
+        client = self.gateway()
+        order = self.order()
+        Order.objects.filter(pk=order.pk).update(order_number="ORD-2026-TWICE01")
+        order.refresh_from_db()
+        bound = self.gateway_payment(created_at=self.ago(hours=1))
+        self.payments = [bound, *extras]
+
+        def listing(params, **_kwargs):
+            rows = [
+                p
+                for p in self.payments
+                if params["from"] <= p["created_at"] <= params["to"]
+            ]
+            return {"items": rows[params["skip"] :][: params["count"]]}
+
+        client.payment.all.side_effect = listing
+        client.payment.fetch.return_value = bound
+        return client, order
+
+    def reconcile(self):
+        """One run; the cooldown is cleared so only the durable record dedups."""
+        self.reset_alert_channel()
+        error = None
+        with alert_recipients():
+            try:
+                self.run_command()
+            except CommandError as exc:
+                error = exc
+        return [m for m in mail.outbox if self.SUBJECT in m.subject], error
+
+    def told(self, order):
+        return [
+            e.detail["gateway_payment_id"]
+            for e in AuditEvent.objects.filter(
+                order=order, event_type="payment.second_capture_alerted"
+            )
+        ]
+
+    def test_an_extra_capture_the_webhook_never_reported_alerts_once(self):
+        self.buyer.email = "buyer.private@example.com"
+        self.buyer.save(update_fields=["email"])
+        _, order = self.paid_order_and_gateway(self.extra(amount=90000))
+        before = Order.objects.filter(pk=order.pk).values().get()
+
+        mails, error = self.reconcile()
+
+        self.assertEqual(len(mails), 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mails[0].to, ["staff@x.com"])
+        for text in (
+            order.order_number,
+            "pay_TEST1",
+            "pay_EXTRA",
+            "900.00 INR",
+            "docs/held-payments.md",
+        ):
+            self.assertIn(text, mails[0].body)
+        for private in ("Buyer Person", "9876543210", "Rose Lane", "buyer.private@"):
+            self.assertNotIn(private, mails[0].body + mails[0].subject)
+        self.assertIn("1 payment reconciliation divergence", str(error))
+        self.assertEqual(self.told(order), ["pay_EXTRA"])
+
+        for _ in range(2):
+            mails, error = self.reconcile()
+            self.assertEqual(mails, [])
+            # Still owed, so the run still does not read as clean.
+            self.assertIn("1 payment reconciliation divergence", str(error))
+        self.assertEqual(self.told(order), ["pay_EXTRA"])
+        self.assertEqual(Order.objects.filter(pk=order.pk).values().get(), before)
+        self.assertFalse(Refund.objects.exists())
+        razorpay.Client.return_value.refund.create.assert_not_called()
+
+    def test_each_extra_capture_gets_its_own_alert(self):
+        _, order = self.paid_order_and_gateway(self.extra("pay_X1"))
+        mails, _ = self.reconcile()
+        self.assertEqual(len(mails), 1)
+
+        self.payments.append(self.extra("pay_X2"))
+        mails, _ = self.reconcile()
+
+        self.assertEqual(len(mails), 1)
+        self.assertIn("pay_X2", mails[0].body)
+        self.assertNotIn("pay_X1", mails[0].body)
+        self.assertEqual(sorted(self.told(order)), ["pay_X1", "pay_X2"])
+
+    def test_only_money_still_held_on_a_second_payment_alerts(self):
+        # The bound payment and its replay, a failed and an authorized attempt,
+        # and two refunded extras are quiet; one held extra is the control.
+        _, order = self.paid_order_and_gateway(
+            self.gateway_payment(created_at=self.ago(hours=1)),
+            self.extra("pay_FAILED", status="failed"),
+            self.extra("pay_AUTH", status="authorized"),
+            self.extra("pay_REFUNDED", status="refunded", amount_refunded=90000),
+            self.extra("pay_FULL_BY_AMOUNT", amount_refunded=90000),
+            self.extra("pay_HELD"),
+        )
+
+        mails, _ = self.reconcile()
+
+        self.assertEqual(len(mails), 1)
+        self.assertIn("pay_HELD", mails[0].body)
+        self.assertEqual(self.told(order), ["pay_HELD"])
+
+    def test_a_partly_refunded_extra_reports_what_is_still_held(self):
+        self.paid_order_and_gateway(self.extra(amount_refunded=10000))
+
+        mails, _ = self.reconcile()
+
+        self.assertIn("800.00 INR", mails[0].body)
+
+    def test_a_payment_bound_to_another_order_is_not_an_extra(self):
+        self.order(payment_id="pay_OTHER", gateway_order_id="order_OTHER")
+        _, order = self.paid_order_and_gateway(
+            self.extra("pay_OTHER"), self.extra("pay_HELD")
+        )
+
+        self.reconcile()
+
+        self.assertEqual(self.told(order), ["pay_HELD"])
+
+    def test_an_order_with_no_bound_payment_has_no_second_one(self):
+        unbound = self.order(
+            payment_id=None,
+            gateway_order_id="order_UNBOUND",
+            status="pending",
+            payment_status="pending",
+        )
+        _, order = self.paid_order_and_gateway(
+            self.extra("pay_FIRST", order_id="order_UNBOUND"), self.extra("pay_HELD")
+        )
+
+        mails, _ = self.reconcile()
+
+        self.assertEqual(len(mails), 1)
+        self.assertEqual(self.told(unbound), [])
+        self.assertEqual(self.told(order), ["pay_HELD"])
+
+    def test_it_looks_back_seven_days_so_missed_runs_do_not_lose_it(self):
+        _, order = self.paid_order_and_gateway(
+            self.extra("pay_6D", created_at=self.ago(days=6, hours=23)),
+            self.extra("pay_8D", created_at=self.ago(days=8)),
+        )
+
+        self.reconcile()
+
+        self.assertEqual(self.told(order), ["pay_6D"])
+
+    def test_every_page_of_a_busy_day_is_read(self):
+        noise = [
+            self.extra(f"pay_F{n}", status="failed")
+            for n in range(command_module.PAGE_SIZE)
+        ]
+        _, order = self.paid_order_and_gateway(*noise, self.extra("pay_PAGE2"))
+
+        self.reconcile()
+
+        self.assertEqual(self.told(order), ["pay_PAGE2"])
+
+    def test_an_alert_that_fails_to_send_is_retried_and_changes_nothing(self):
+        _, order = self.paid_order_and_gateway(self.extra())
+        before = Order.objects.filter(pk=order.pk).values().get()
+
+        with mock.patch.object(
+            notifications, "send_email", side_effect=OSError("smtp down")
+        ):
+            mails, error = self.reconcile()
+        self.assertEqual(mails, [])
+        self.assertIn("1 payment reconciliation divergence", str(error))
+        self.assertEqual(self.told(order), [])
+        self.assertEqual(Order.objects.filter(pk=order.pk).values().get(), before)
+
+        mails, _ = self.reconcile()
+        self.assertEqual(len(mails), 1)
+        self.assertEqual(self.told(order), ["pay_EXTRA"])
+
+    def test_no_recipients_records_nothing_so_the_alert_is_still_owed(self):
+        _, order = self.paid_order_and_gateway(self.extra())
+        with alert_recipients(""), self.assertRaises(CommandError):
+            self.run_command()
+        self.assertEqual(self.told(order), [])
+
+        mails, _ = self.reconcile()
+
+        self.assertEqual(len(mails), 1)
+
+    def test_a_failure_elsewhere_in_the_run_does_not_silence_it(self):
+        client, order = self.paid_order_and_gateway(self.extra())
+        client.refund.all.side_effect = razorpay.errors.ServerError("gateway 500")
+
+        mails, error = self.reconcile()
+
+        self.assertEqual(len(mails), 1)
+        self.assertIn("gateway read failed", str(error))
+
+    def test_a_failed_older_day_keeps_newer_finds_and_the_other_checks(self):
+        client, order = self.paid_order_and_gateway(self.extra())
+        listing = client.payment.all.side_effect
+        old = self.ago(days=3)
+
+        def flaky(params, **kwargs):
+            if params["to"] < old:
+                raise razorpay.errors.ServerError("gateway 500")
+            return listing(params, **kwargs)
+
+        client.payment.all.side_effect = flaky
+        Order.objects.filter(pk=order.pk).update(total_amount=Decimal("901.00"))
+        out = StringIO()
+
+        self.reset_alert_channel()
+        with alert_recipients(), self.assertRaises(CommandError):
+            self.run_command(stdout=out)
+
+        subjects = " | ".join(m.subject for m in mail.outbox)
+        self.assertIn(self.SUBJECT, subjects)
+        self.assertIn("amount or currency mismatch", subjects)
+
+    def test_an_incomplete_lookback_is_never_reported_clean(self):
+        client, _ = self.paid_order_and_gateway()
+        listing = client.payment.all.side_effect
+        old = self.ago(days=3)
+
+        def flaky(params, **kwargs):
+            if params["to"] < old:
+                raise razorpay.errors.ServerError("gateway 500")
+            return listing(params, **kwargs)
+
+        client.payment.all.side_effect = flaky
+        out = StringIO()
+
+        with alert_recipients(), self.assertRaises(CommandError) as caught:
+            self.run_command(stdout=out)
+
+        self.assertIn("gateway read failed", str(caught.exception))
+        self.assertNotIn("no divergences found", out.getvalue())
+
+    def test_an_order_without_a_number_is_named_by_its_id(self):
+        _, order = self.paid_order_and_gateway(self.extra())
+        Order.objects.filter(pk=order.pk).update(order_number=None)
+
+        mails, _ = self.reconcile()
+
+        self.assertIn(f"Order #{order.id} was paid twice", mails[0].subject)

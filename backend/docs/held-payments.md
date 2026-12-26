@@ -31,6 +31,9 @@ docker compose exec backend python manage.py shell -c 'from orders.models import
 In the admin order list a held order has "Paid at" filled in while its status is
 still `pending` or `cancelled`.
 
+A "was paid twice" mail names both payments: refund the extra one on the
+dashboard (step 5).
+
 ## 2. Check the gateway dashboard first
 
 Search for the order's "Razorpay payment id". Do this before every refund and
