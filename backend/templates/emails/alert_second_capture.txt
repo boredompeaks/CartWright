@@ -1,0 +1,13 @@
+The gateway holds a second payment for one order.
+
+Order number:     {{ order_number }} (id {{ order_id }})
+Order's payment:  {{ bound_payment_id }}
+Extra payment:    {{ extra_payment_id }}
+Not refunded:     {{ amount }}
+
+The store has changed and refunded nothing. Check both payments on the gateway
+dashboard, then refund the extra one there. Do not refund the order from the
+admin: that returns the order's own payment. Steps: docs/held-payments.md,
+step 5.
+
+This alert is sent once for each extra payment.
