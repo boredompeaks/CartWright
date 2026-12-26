@@ -210,7 +210,9 @@ that was sold:
 
 - stock does not return by itself; adjust it through the `products` admin so a
   `StockMovement` records it;
-- `Coupon.used_count` is not undone; correct it and note it in the ticket.
+- the coupon use is not given back, and `used_count` is read-only. To give it
+  back, a `marketing` or `admin` user raises that coupon's usage limit by one
+  (nothing to do if it has no limit). Note it in the ticket.
 
 What you must never do: edit `Order.status` or payment columns with direct SQL
 (bypasses `transition_allowed`, the preconditions and the audit rows), or

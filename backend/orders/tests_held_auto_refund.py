@@ -2663,7 +2663,7 @@ class HeldOverReserveRaceTests(TransactionTestCase):
 
 
 @tag("orders")
-@skipUnless(connection.vendor == "postgresql", "SQLite locks whole tables")
+@skipUnless(connection.vendor == "postgresql", "flaky on SQLite: table locks")
 class ConcurrentEmitTests(TransactionTestCase):
     """Two real threads emit the same held event: one intent, one task."""
 

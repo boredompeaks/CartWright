@@ -14,8 +14,8 @@ any condition is `NOT-MET`. This is distinct from the CI `release gate` job in
 |---|---|---|
 | 1 | Close catalogue-to-order authority, reservation and compensation gaps | NOT-MET |
 | 2 | Prevent admin-to-superuser escalation and encrypt MFA secrets | Proven for a fresh install; owner to call |
-| 3 | Make checkout and payment deterministic | MET |
-| 4 | Operationalise recovery | NOT-MET |
+| 3 | Make checkout and payment deterministic | Met for the listed checks; owner to call |
+| 4 | Operationalise recovery | Met for the listed checks once #425 merges; owner to call |
 | 5 | Prove rollout safety | NOT-MET |
 | 6 | Re-run acceptance at this commit with corrected ledgers | NOT-MET |
 
@@ -75,7 +75,7 @@ Owner sign-off:
 
 Verify: `python backend/manage.py test tests.test_superuser_takeover.SuperuserTakeoverChainTests tests.test_deployment_contract.ReleaseScriptTests accounts.tests_totp_encryption accounts.tests_totp_key_rotation`
 
-## 3. Checkout/payment determinism — MET
+## 3. Checkout/payment determinism — met for the listed checks
 
 Falsifiable: an idempotent concurrent loser replay/conflicts, never returns
 500; provider amount, currency and status are confirmed before a sale commits
@@ -99,7 +99,7 @@ Owner sign-off:
 Verify: `python backend/manage.py test orders.tests_provider_verify orders.tests_guest_claim orders.test_idempotency.GuestIdempotencyReplayTests`
 (PostgreSQL leg required — the concurrency pins skip without it).
 
-## 4. Recovery operations — NOT-MET (one item open)
+## 4. Recovery operations — met for the listed checks, depends on #425
 
 Falsifiable: reconciliation and refund sweeping are scheduled; health degrades
 when the async pipeline is dead; a backup restore is rehearsed.
@@ -116,8 +116,15 @@ drain interval set to 10 s; empty outbox): 70 s after worker and beat were
 stopped `/health/` answered 503 with `notification_outbox_healthy` false; 30 s
 after they restarted it answered 200. There is no staging deployment.
 
-Open: a backup taken and restored with the documented commands on a fresh
-install is not recorded here (step 4 of the C5 rehearsal).
+Proven on a fresh local install of the install change (#425): three runs of
+`scripts/backup.sh` keeping two dumps wrote each backup and pruned the older
+ones;
+`scripts/restore-drill.sh` passed on the newest (468 rows across 49 tables, 64
+foreign keys, none dangling); and `pg_restore` of it into an empty database
+matched the source's per-table row counts except one audit row, written after
+the dump was taken.
+
+Depends on #425: this condition is not met on `main` until it merges.
 
 Owner sign-off:
 
