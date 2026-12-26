@@ -72,13 +72,17 @@ answered 503, and a payment whose browser never returns is not recorded.
 
 ### Staff second factor
 
+Superusers enrol with `enroll_superuser_mfa` (see `README.md`); the API refuses
+them. Another staff account needs "Staff status" and its role (below) first,
+then enrols itself:
+
 ```bash
 API=http://localhost:8000/api/v1
 CREDS='"username":"<username>","password":"<password>"'
 curl -s -X POST $API/account/mfa/setup/ -H 'Content-Type: application/json' -d "{$CREDS}"
 # add "secret" from the reply to an authenticator app, then send its current code
 curl -s -X POST $API/account/mfa/confirm/ -H 'Content-Type: application/json' -d "{$CREDS,\"code\":\"<code>\"}"
-# wait for the next code
+# wait for the next code; superusers start here
 curl -s -X POST $API/account/login/ -H 'Content-Type: application/json' -d "{$CREDS,\"totp\":\"<code>\"}"
 ```
 
@@ -89,7 +93,7 @@ works once. The enrolment link on the admin sign-in page opens the storefront at
 ### Staff roles and variant stock
 
 Staff API calls need a staff role, superuser or not. In the admin open Users,
-the account, "Staff roles", add the role (for stock, `inventory`) and save; you
+the account, "Staff roles", add the role (for stock, `inventory`), save and confirm; you
 can grant it to yourself. Then, for a product with two or more variants:
 
 ```bash
