@@ -72,7 +72,7 @@ answered 503, and a payment whose browser never returns is not recorded.
 
 ### Staff second factor
 
-Superusers enrol with `enroll_superuser_mfa` (see `README.md`); the API refuses
+Superusers enrol with `enroll_superuser_mfa` (see `INSTALL.md`); the API refuses
 them. Another staff account needs "Staff status" and its role (below) first,
 then enrols itself:
 
