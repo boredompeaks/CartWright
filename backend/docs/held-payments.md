@@ -56,7 +56,8 @@ stock and used no coupon, so there is nothing else to correct.
 
 `finance` or `admin`:
 
-- The order shows "Refunded at".
+- The order is gone from the step 1 list. "Refunded at" alone is not proof: a
+  partial refund fills it too.
 - Admin → Refunds shows the refund as `Processed`, with the same gateway refund
   id as the dashboard.
 
@@ -97,12 +98,12 @@ Check the dashboard again (step 2), then:
   | It says | Do |
   |---|---|
   | `adopted gateway refund` | the money moved and is now recorded: step 4 |
-  | `verified absent` | no money moved: repeat step 3 |
+  | `verified absent at the gateway` | no money moved: repeat step 3 |
   | `younger than the absence grace window` | wait two minutes, run it again |
   | `already bound to another row` | see "Later refunds stay blocked" |
   | any other `operator review` | stop and escalate |
 
-  If the order already shows "Refunded at", nothing more is needed.
+  If the order is gone from the step 1 list, nothing more is needed.
 
 ### Later refunds stay blocked
 
@@ -115,8 +116,8 @@ refusing admin refunds for this order.
    refund the rest there.
 2. The store catches up from the `refund.processed` webhook: Admin → Refunds
    shows a new `Processed` row with the dashboard's refund id, and the order
-   shows "Refunded at" once the whole total is back. Continue with step 4. If no
-   row appears, escalate.
+   leaves the step 1 list once the whole total is back. Continue with step 4. If
+   no row appears, escalate.
 3. The old `failed` row stays. Note its id in your ticket.
 
 ## 5. The gateway has money but the store does not show the order as paid
@@ -140,5 +141,6 @@ in full on the dashboard:
 - a second captured payment for an order already paid: refund the one that is
   *not* the order's "Razorpay payment id".
 
-The store keeps no refund record for these, so reconciliation may report "has no
-local refund row" once. Note the payment and refund ids in your ticket.
+The store keeps no refund record for these, so a "refund mismatch" mail saying
+"has no local refund row" can repeat for up to 24 hours. Note the payment and
+refund ids in your ticket.
