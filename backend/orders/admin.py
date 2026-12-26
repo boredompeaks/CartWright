@@ -2,6 +2,7 @@ import csv
 import logging
 import uuid
 from decimal import Decimal
+from functools import partial
 
 from django import forms
 from django.conf import settings
@@ -604,13 +605,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 # The side-effect hook rides the same atomic block, after the
                 # transition and its audit row.
                 notify_transition(obj, old, obj.status)
-        # F2: after the cancel transaction commits, tell each parcel's
-        # carrier (best-effort inside the helper: a carrier outage is
-        # logged, never a rollback of the cancellation just committed).
-        # PR215-delta1: only the transition fires carrier cancel, not re-saves.
+        # The admin views are atomic, and a grid save may hold stock locks for
+        # another row, so carriers are called only once it all commits. Only
+        # the transition fires, not re-saves.
         if change and old != obj.status and obj.status == "cancelled":
             for shipment in obj.shipments.all():
-                shipping_lifecycle.cancel_shipment_booking(shipment)
+                transaction.on_commit(
+                    partial(shipping_lifecycle.cancel_shipment_booking, shipment),
+                    robust=True,
+                )
 
     def _collect_cod(self, request, order):
         short = shipping_lifecycle.collect_cod_on_delivery(order, actor=request.user)

@@ -1484,7 +1484,10 @@ class AdminCancelSeamTests(CacheCleanTestCase):
         transport = FakeTransport([LOGIN_OK, (200, {"status": "success"})])
         site = mock.Mock()
         model_admin = OrderAdmin(Order, site)
-        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+        with (
+            override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             model_admin.save_model(request, obj, mock.Mock(), change=True)
         self.assertEqual(
             transport.last("/orders/cancel/shipment/awbs")["payload"],
@@ -2453,6 +2456,9 @@ class AdminCancelRefireTests(CacheCleanTestCase):
             instance=obj,
         )
         self.assertTrue(form.is_valid(), form.errors)
-        with mock.patch.object(lifecycle, "cancel_shipment_booking") as cancel_mock:
+        with (
+            mock.patch.object(lifecycle, "cancel_shipment_booking") as cancel_mock,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             order_admin.save_model(request, form.instance, form, change=True)
         cancel_mock.assert_not_called()

@@ -573,6 +573,25 @@ def collect_cod_for_parcel(shipment, *, actor):
     return _apply_cod_scan_outcome(shipment, "delivered", actor=actor) or []
 
 
+def cod_delivery_refusal(order):
+    """Why staff may not yet mark a parcel of ``order`` delivered, or None.
+
+    The order could not follow to delivered, so the cash would be recorded on an
+    order that never closes. A cancelled order collects nothing.
+    """
+    if (
+        order.payment_method == PAYMENT_METHOD_COD
+        and order.payment_status == "cod_pending"
+        and order.status != "cancelled"
+        and not transition_allowed(order.status, ORDER_DELIVERED)
+    ):
+        return (
+            "Cash on delivery: confirm the order and mark it shipped before "
+            "marking a parcel delivered."
+        )
+    return None
+
+
 def cod_stock_warning(order_id, names):
     return (
         f"Order #{order_id}: cash recorded, but stock was not taken for "

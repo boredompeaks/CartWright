@@ -1220,7 +1220,8 @@ delivered (order action, order form, grid, fulfil API or the parcel's status).
 That records the cash as received, takes the units off stock and ends the hold,
 once; there is no undo, so do not mark it before the money is collected.
 A warning that stock was not taken means the count was already short: count the
-shelf and adjust stock. Orders marked delivered before this behaviour stay
+shelf and adjust stock. The parcel form refuses delivered until the order is
+shipped. An error on saving means nothing was recorded: try again. Orders marked delivered before this behaviour stay
 `cod_pending`, with stock untouched.
 
 A parcel refused after a courier exception leaves sellable stock

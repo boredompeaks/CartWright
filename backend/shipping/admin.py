@@ -5,6 +5,7 @@ needs ``shipments.read``/``shipments.write``; neither admin declares
 ``scoped_view_capability``, so the packing operator gets no second door.
 """
 
+from django import forms
 from django.contrib import admin, messages
 from django.db import transaction
 from django.db.models import Count
@@ -15,6 +16,7 @@ from orders.models import Order
 from .lifecycle import (
     COD_DELIVERY_NOTE,
     ORDER_DELIVERED,
+    cod_delivery_refusal,
     cod_stock_warning,
     collect_cod_for_parcel,
     collect_cod_on_delivery,
@@ -87,6 +89,24 @@ class ShippingRateAdmin(RoleAwareModelAdmin):
     ordering = ("method__code", "amount")
 
 
+class ShipmentAdminForm(forms.ModelForm):
+    def clean(self):
+        cleaned = super().clean()
+        if (
+            cleaned.get("status") != Shipment.Status.DELIVERED
+            or "status" not in self.changed_data
+        ):
+            return cleaned
+        # ``order`` is a form field on the add form only.
+        order = (
+            cleaned.get("order") if self.instance.pk is None else self.instance.order
+        )
+        refusal = cod_delivery_refusal(order) if order else None
+        if refusal:
+            self.add_error("status", refusal)
+        return cleaned
+
+
 @admin.register(Shipment)
 class ShipmentAdmin(RoleAwareModelAdmin):
     """The ``/admin/shipments`` surface.
@@ -98,6 +118,7 @@ class ShipmentAdmin(RoleAwareModelAdmin):
     """
 
     capability_map = SHIPMENT_CAPABILITY_MAP
+    form = ShipmentAdminForm
     list_select_related = ("order__user", "provider")
     list_display = (
         "order",
