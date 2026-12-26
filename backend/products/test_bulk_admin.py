@@ -4,7 +4,7 @@ import threading
 import time
 from datetime import timedelta
 from decimal import Decimal
-from unittest import mock
+from unittest import mock, skipUnless
 
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import Group, User
@@ -865,6 +865,7 @@ class BulkStockApiTests(ApiTestCase):
         )
         self.assertEqual(StockMovement.objects.count(), 100)
 
+    @skipUnless(connection.vendor == "postgresql", "SQLite columns are 64-bit")
     def test_oversized_delta_is_400_not_500(self):
         for delta in (3_000_000_000, 2_147_483_648, -2_147_483_649):
             with self.subTest(delta=delta):

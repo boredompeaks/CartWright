@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import Exists, Expression, F, OuterRef, Q, Sum
+from django.db.models import Exists, Expression, ExpressionWrapper, F, OuterRef, Q, Sum
 from django.db.models.fields.json import KT
 from django.utils import timezone
 
@@ -2104,7 +2104,9 @@ class PaymentEvent(models.Model):
     @classmethod
     def waiting_captures(cls):
         """Captures that arrived before any order held their gateway order id."""
-        return cls.objects.annotate(claimed_order_id=CLAIMED_ORDER_ID).filter(
+        # Typed as text: SQLite's JSON-key lookups reject a plain string.
+        claimed = ExpressionWrapper(CLAIMED_ORDER_ID, output_field=models.TextField())
+        return cls.objects.annotate(claimed_order_id=claimed).filter(
             order__isnull=True,
             event_type=WEBHOOK_EVENT_CAPTURED,
             outcome=cls.Outcome.RECORDED,
