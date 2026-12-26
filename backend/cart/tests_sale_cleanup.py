@@ -39,6 +39,7 @@ LINE_WRITE = r'^(UPDATE|DELETE FROM) "cart_cartitem"'
 METHODS = ("prepaid", "cod")
 
 
+@override_settings(COD_ENABLED=True)
 @tag("cart")
 @override_settings(ADMISSION_ENABLED=False, RAZORPAY_WEBHOOK_SECRET=SECRET)
 @unittest.skipUnless(connection.vendor == "postgresql", "real row locks")

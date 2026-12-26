@@ -11,7 +11,6 @@ from django.conf import settings
 from django.contrib.admin.forms import AdminAuthenticationForm
 from rest_framework.throttling import SimpleRateThrottle
 
-from common import totp
 from common.permissions import requires_mfa
 
 from . import mfa_trust
@@ -147,12 +146,6 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
         code = cleaned_data.get("totp")
         if not code:
             raise forms.ValidationError(MFA_CODE_REQUIRED)
-        counter = totp.verify_code(
-            device.secret,
-            code,
-            at_time=totp.now(),
-            last_used_counter=device.last_used_counter,
-        )
-        if counter is None or not device.advance_watermark(counter):
+        if device.consume_code(code) is None:
             raise forms.ValidationError(MFA_CODE_INVALID)
         return cleaned_data

@@ -66,6 +66,7 @@ done
 # shellcheck source=lib/release-topology.sh
 . scripts/lib/release-topology.sh
 select_release_topology RESTORE_DRILL_TOPOLOGY "${RESTORE_DRILL_TOPOLOGY:-auto}"
+run_as_owner_of "$BACKUP_DIR"
 
 compose() { docker compose "${COMPOSE_FILES[@]}" "$@"; }
 

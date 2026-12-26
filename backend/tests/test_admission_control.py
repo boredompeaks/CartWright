@@ -66,7 +66,7 @@ def isolated_env(**overrides):
         if not key.startswith(("ADMISSION_", "MUTMUT_"))
         and key not in ("GUNICORN_THREADS", "MUTANT_UNDER_TEST")
     }
-    env.update({"DJANGO_DEBUG": "true", **overrides})
+    env.update({"DJANGO_DEBUG": "true", "DJANGO_ENV": "local", **overrides})
     return env
 
 

@@ -3,7 +3,7 @@ the one the shopper was shown."""
 
 from decimal import Decimal
 
-from django.test import tag
+from django.test import override_settings, tag
 
 from common.testing import ApiTestCase
 from orders.models import Order
@@ -36,6 +36,7 @@ class _PlaceMixin:
         self.assertEqual(cart["items"][0]["quantity"], 2)
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class ExpectedTotalTests(_PlaceMixin, ApiTestCase):
     def setUp(self):
@@ -105,6 +106,7 @@ class ExpectedTotalTests(_PlaceMixin, ApiTestCase):
         self.assert_replayed("prepaid")
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 @TAX_ON
 class ExpectedTotalTaxTests(_PlaceMixin, TaxTestCase):

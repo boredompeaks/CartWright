@@ -884,7 +884,7 @@ class AccessChallengeTests(ApiTestCase):
         self.make_user("probe-taken")
         with override_settings(ACCOUNT_CHALLENGE_SECRET=self.SECRET):
             taken = self._probe("probe-taken", challenge=self._mint(age=1))
-            free = self._probe("probe-free-name", challenge=self._mint(age=2))
+            free = self._probe("probe-free-name", challenge=self._mint(age=30))
         self.assertEqual(taken.status_code, 200, taken.data)
         self.assertEqual(free.status_code, 200, free.data)
         self.assertEqual(taken.data.keys(), free.data.keys())

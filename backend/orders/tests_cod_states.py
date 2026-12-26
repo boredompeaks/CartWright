@@ -9,7 +9,7 @@ from unittest import mock
 
 from django.contrib.auth.models import Group, User
 from django.core import mail
-from django.test import RequestFactory, tag
+from django.test import RequestFactory, override_settings, tag
 
 from common import notifications
 from common.roles import ROLE_SUPPORT
@@ -235,6 +235,7 @@ class CodShipPreconditionTests(CodOrderFactory):
         )
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class CodCheckoutTests(ApiTestCase):
     def setUp(self):
@@ -1490,6 +1491,7 @@ class CodRefundGuardTests(CodOrderFactory):
         self.assertEqual(reservation.refund.status, "pending")
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class CodCancelTests(ApiTestCase):
     def setUp(self):

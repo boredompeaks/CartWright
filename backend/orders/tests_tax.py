@@ -204,6 +204,7 @@ class InclusiveGstCheckoutTests(TaxTestCase):
         assert_order_tax_reconciles(order)
 
 
+@override_settings(COD_ENABLED=True)
 @TAX_ON
 class ExclusiveCheckoutTests(TaxTestCase):
     def test_exclusive_tax_is_added_to_the_total_and_the_gateway_amount(self):
@@ -883,6 +884,7 @@ class TaxHelperTests(TaxTestCase):
         self.assertEqual(refund_tax_share(order=order, lines=lines), Decimal("270.00"))
 
 
+@override_settings(COD_ENABLED=True)
 @TAX_ON
 class CheckoutTaxIntegrationTests(TaxTestCase):
     """The checkout call sites around the quote: regime hand-off and row fields."""
@@ -1178,6 +1180,7 @@ class TaxRateTargetScopeTests(TaxTestCase):
         self.assertEqual(policy.rates.filter(tax_kind="cgst").count(), 2)
 
 
+@override_settings(COD_ENABLED=True)
 class FinalGatePinTests(TaxTestCase):
     """Pins for the final gate's named survivors."""
 
@@ -1503,6 +1506,7 @@ class BulkCreateGuardTests(TaxTestCase):
         self.assertEqual(self.order_row.tax_lines.count(), 3)
 
 
+@override_settings(COD_ENABLED=True)
 @TAX_ON
 class CheckoutFieldPinsTests(TaxTestCase):
     """The pre-existing order columns around the tax call stay written."""

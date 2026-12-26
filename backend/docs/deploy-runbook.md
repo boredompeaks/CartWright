@@ -599,6 +599,24 @@ reaches 429.
 Verify after reload: one fixed client bursts the coupon preview and sees
 `10x400 -> 429` with `Retry-After`, while a second client still gets 400.
 
+## Rate limits and Redis
+
+Compose points queued jobs at the bundled Redis; nothing needs to be set for
+that.
+
+The web cache is a separate choice:
+
+| `REDIS_URL` in `.env` | Rate limits, login backoff, carrier breaker | When Redis stops |
+| --- | --- | --- |
+| unset (default) | kept per web worker, so the effective limit is the configured rate times the worker count; cleared when a worker restarts or is recycled | the store keeps serving |
+| set | shared across workers and kept across web restarts, not Redis recreation | rate-limited requests (sign-in, cart, checkout, webhooks) are expected to fail |
+
+A request that queues a job while Redis is down waits about 20 seconds before
+the publish fails. `/health/` does not check Redis.
+
+A production check (`ops.W002`) warns when neither `REDIS_URL` nor the Celery
+URLs are set, which means `redis://localhost`.
+
 ## Error tracking and uptime (SPEC-22-04, R-22.13 / R-22.12)
 
 ### Error tracking (SPEC-22-04, R-22.13)
@@ -1038,8 +1056,13 @@ because it is a host path the *script* needs before any container exists.
 One-time setup on the host:
 
 ```bash
-sudo install -d -o 10001 -g 10001 /srv/cartwright-store/backups   # the app's uid (backend/Dockerfile)
+sudo install -d -m 700 -o <cron-user> /srv/cartwright-store/backups
 ```
+
+The backup and drill containers run as the directory's owner, so dumps (mode
+0600) belong to that user. Do not make the directory root-owned or
+world-writable. A directory already owned by 10001 keeps working; `chown -R` it
+to the cron user if that user must read the dumps, e.g. for the off-server copy.
 
 The systemd-timer equivalent, if the host prefers timers, is the same script
 under a `.timer` unit (`OnCalendar=daily`, `Persistent=true` so a host that was
@@ -1104,14 +1127,18 @@ service (`postgres:17-alpine`) already carries `pg_dump`, and inside that
 container `POSTGRES_USER`/`POSTGRES_DB` are already in the environment, so
 no credential is passed on any command line:
 
+Run it as the backup directory's owner; stop if that owner is root.
+
 ```bash
 cd /srv/cartwright-store
+umask 077
 dump="$BACKUP_DIR/cartwright-$(date -u +%Y%m%dT%H%M%SZ).dump"
 docker compose exec -T db sh -c \
   'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
   > "$dump"
 # then apply the same retention policy with the same code:
-docker compose run --rm -T -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
+docker compose run --rm -T --user "$(stat -L -c %u:%g "$BACKUP_DIR")" \
+  -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
   backend python manage.py backup_db --prune-only
 ```
 
@@ -1191,6 +1218,27 @@ so set retention on the far side. Regularly fetch a copy back and run
 - **Not covered at all.** The guarantees above assume the host's own disk,
   its filesystem and its cron are healthy. None of this defends against a
   destroyed host, a wiped volume, or a credential leak.
+
+## Cash on delivery
+
+Off by default. To turn it on, set `COD_ENABLED=true` in the backend
+environment (`.env`) and run `docker compose up -d backend`; a restart does not
+reload `.env`. `worker` and `beat` load the same file but do not use this
+setting. `COD_MAX_ORDER_TOTAL` caps the order total. Turning it off again stops
+new COD orders only: orders already placed are still delivered, collected,
+cancelled and returned.
+
+The gateway refund path refuses COD orders. Return COD money to the customer
+outside the store.
+
+A store that takes COD must record deliveries through its courier integration.
+A store without courier tracking should leave COD off for now.
+
+## Refunds at the gateway
+
+Do not refund an order in any amount, full or partial, before the store shows it
+as paid (`Paid at` is filled in). An earlier refund can be booked only after the
+payment is applied, so the order can still be confirmed and its stock sold.
 
 ## Variant-backfill migration (#121): pause catalogue/variant writes
 

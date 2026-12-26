@@ -7,13 +7,8 @@ auth with email verification.
 
 ## Quick start
 
-```bash
-python -m venv venv
-venv\Scripts\pip install -r requirements.txt
-copy .env.example .env   # then fill in values
-venv\Scripts\python manage.py migrate
-venv\Scripts\python manage.py runserver
-```
+To run the core, see [`../INSTALL.md`](../INSTALL.md). To work on it, see
+[`../CONTRIBUTING.md`](../CONTRIBUTING.md) ("Setup").
 
 ## Environment variables
 
@@ -42,7 +37,7 @@ backend/    Django project (this app)
   ops/        health, dashboard, reconciliation commands
   docs/       architecture, conventions, audit, runbooks, changelog
   requirements.txt
-frontend/   Next.js 16 storefront (see frontend/PLAN.md)
+frontend/   Next.js 16 reference storefront, not part of the core (frontend/PLAN.md)
 BACKEND_REQUESTS.md   cross-repo backend gaps logged by the frontend team
 ```
 

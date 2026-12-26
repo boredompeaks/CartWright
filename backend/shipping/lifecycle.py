@@ -16,8 +16,8 @@ from django.utils import timezone
 from cart.services import consume_sold_lines
 from common.models import AuditEvent
 from orders.events import notify_transition
-from orders.inventory import coupon_committed_uses
-from orders.models import Coupon, Order, OrderStatusEvent
+from orders.inventory import coupon_committed_uses, lock_product_rows
+from orders.models import Coupon, Order, OrderItem, OrderStatusEvent
 from orders.state import (
     PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_CHANGE_FORM,
@@ -413,12 +413,10 @@ def _decrement_cod_sale_stock(
 ):
     """Take the order's units off stock, once per shipment (note-probed).
 
-    Mirrors the prepaid sale ledger shape (one SALE row per
-    product/variant group) without ``commit_order_sale``: its eligibility
-    refusals must never roll back a scan that already happened at the
-    door, so a failure here is logged at ERROR and the collection stands.
-    The deterministic note is the idempotency key a poll/webhook replay
-    probes before any second decrement.
+    ``commit_order_sale`` is not used: its refusals would roll back a scan that
+    already happened at the door. A stock refusal is logged and the scan
+    stands; database errors propagate so the whole scan rolls back and is
+    retried.
     """
     note = f"{prefix}:{shipment.tracking_number}"
     groups: dict[tuple[int, int | None], int] = {}
@@ -437,9 +435,7 @@ def _decrement_cod_sale_stock(
             continue
         key = (item.product_id, item.variant_id)
         groups[key] = groups.get(key, 0) + item.quantity
-    # Per-group probe + per-group failure isolation: one short group logs
-    # and is skipped, later groups still decrement, and a replay retries
-    # only the groups the ledger does not yet show for this shipment.
+    # A short group is skipped on its own; later groups still decrement.
     for (product_id, variant_id), quantity in sorted(
         groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
     ):
@@ -465,7 +461,7 @@ def _decrement_cod_sale_stock(
                 variant=variant,
                 order=order,
             )
-        except Exception:
+        except ValueError:
             logger.exception(
                 "COD stock decrement failed for order %s "
                 "(shipment %s, product %s variant %s); the scan stands, "
@@ -519,6 +515,20 @@ def _record_cod_collection_side_effects(order, shipment):
             )
 
 
+def lock_for_cod_delivery(orders):
+    """Lock what collecting ``orders`` writes, in one pass over all of them.
+
+    The caller holds every order lock. Taking the rows order by order would
+    invert the canonical lock order between two multi-order writers.
+    """
+    due = [order for order in orders if order.payment_status == "cod_pending"]
+    if not due:
+        return
+    lock_product_rows(list(OrderItem.objects.filter(order__in=due)))
+    coupon_ids = {order.coupon_id for order in due if order.coupon_id}
+    list(Coupon.objects.select_for_update().filter(pk__in=coupon_ids).order_by("pk"))
+
+
 def _apply_cod_scan_outcome(shipment, carrier_status):
     """COD money follows the carrier word, honestly and recoverably.
 
@@ -559,6 +569,7 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
             _park_cod_multi_parcel(order, shipment, carrier_status, collectables)
             return
     if carrier_status == "delivered":
+        lock_for_cod_delivery([order])
         was_pending = order.payment_status == "cod_pending"
         _set_cod_payment_status(order, "cod_collected")
         if was_pending and order.payment_status == "cod_collected":
@@ -569,6 +580,7 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
         return
     if carrier_status != "rto":
         return
+    lock_for_cod_delivery([order])
     _set_cod_payment_status(order, "cod_refused")
     if order.payment_status != "cod_refused":
         return

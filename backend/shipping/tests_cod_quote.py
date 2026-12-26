@@ -40,6 +40,7 @@ class _QuoteMixin:
         return response.json()
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 class CodQuoteTests(_QuoteMixin, ApiTestCase):
     def setUp(self):
@@ -117,6 +118,7 @@ class CodQuoteTests(_QuoteMixin, ApiTestCase):
         self.assertEqual(priced["Cache-Control"], "private, no-store")
 
 
+@override_settings(COD_ENABLED=True)
 @tag("orders")
 @TAX_ON
 class CodQuoteTaxTests(_QuoteMixin, TaxTestCase):
