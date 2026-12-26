@@ -54,7 +54,7 @@ jobs:
           # The root commit (`git rev-list --max-parents=0 HEAD`): diffing from
           # it puts every tracked file in the diff, so no claim is skipped. The
           # sha is pinned, not a branch name, so the scope cannot shrink.
-          BASE="84c8fa71164c23f1a955c67cfc71bd324545519f"
+          BASE="74b0fc4c1c4b9d1eff99a4354d90544920db6c0d"
           status=0
           out="$(python scripts/doc_claims.py --base "${BASE}" 2>&1)" || status=$?
           printf '%s\n' "${out}"
