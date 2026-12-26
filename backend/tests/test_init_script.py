@@ -26,14 +26,14 @@ DOCKER_STUB = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$DOCKER_LOG"
 if [ "${1:-}" = "volume" ] && [ "${2:-}" = "ls" ]; then
   if [ -n "${FAKE_VOLUME:-}" ]; then printf '%s\\n' "$FAKE_VOLUME"; fi
-  exit 0
+  exit "${FAKE_VOLUME_LS_STATUS:-0}"
 fi
 if [ "${1:-}" = "compose" ] && [ "${2:-}" = "version" ]; then
   exit "${FAKE_COMPOSE_VERSION_STATUS:-0}"
 fi
 if [ "${FAKE_SEED_FAIL:-0}" = "1" ]; then
   case " $* " in
-    *" seed_shipping_methods "*) exit 1 ;;
+    *seed_shipping_methods*) exit 1 ;;
   esac
 fi
 if [ "${FAKE_ADMIN_FAIL:-0}" = "1" ]; then
@@ -175,10 +175,7 @@ class InitScriptExecutionTests(SimpleTestCase):
                     if not data:
                         break
                     chunks.append(data)
-                    if (
-                        not sent
-                        and b"Create an admin now?" in b"".join(chunks)
-                    ):
+                    if not sent and b"Create an admin now?" in b"".join(chunks):
                         os.write(master_fd, input_bytes)
                         sent = True
                 elif process.poll() is not None:
@@ -272,9 +269,7 @@ class InitScriptExecutionTests(SimpleTestCase):
         self.assertIn("Using the existing .env", output)
         self.assertTrue(any("build" in call for call in calls))
         self.assertFalse(any("volume ls" in call for call in calls))
-        self.assertTrue(
-            any("seed_shipping_methods" in call for call in calls), calls
-        )
+        self.assertTrue(any("seed_shipping_methods" in call for call in calls), calls)
 
     def test_missing_key_in_existing_env_stops_and_starts_nothing(self):
         original = b"DJANGO_SECRET_KEY=existing-secret\nTOTP_ENCRYPTION_KEY=\n"
@@ -355,8 +350,10 @@ class InitScriptExecutionTests(SimpleTestCase):
 
     def test_existing_volume_without_env_stops_before_writing_env(self):
         completed, calls = self.run_init(
-            extra_env={"COMPOSE_PROJECT_NAME": "custom-store",
-                       "FAKE_VOLUME": "custom-store_postgres_data"}
+            extra_env={
+                "COMPOSE_PROJECT_NAME": "custom-store",
+                "FAKE_VOLUME": "custom-store_postgres_data",
+            }
         )
 
         self.assertNotEqual(completed.returncode, 0)
@@ -369,6 +366,22 @@ class InitScriptExecutionTests(SimpleTestCase):
         self.assertFalse(any("build" in call for call in calls))
         self.assertFalse(any("manage.py" in call for call in calls))
 
+    def test_unreachable_docker_daemon_writes_no_env(self):
+        completed, _ = self.run_init(extra_env={"FAKE_VOLUME_LS_STATUS": "1"})
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertFalse((self.root / ".env").exists())
+
+    def test_production_refuses_an_existing_local_env_unchanged(self):
+        self.run_init("--env-only")
+        before = self.read_env()
+
+        completed, calls = self.run_init("--production")
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(self.read_env(), before)
+        self.assertEqual(calls, [])
+
     def test_docker_missing_leaves_no_env(self):
         restricted_bin = self.root / "no-docker-bin"
         restricted_bin.mkdir()
@@ -376,9 +389,7 @@ class InitScriptExecutionTests(SimpleTestCase):
         self.assertIsNotNone(dirname)
         os.symlink(dirname, restricted_bin / "dirname")
 
-        completed, calls = self.run_init(
-            extra_env={"PATH": str(restricted_bin)}
-        )
+        completed, calls = self.run_init(extra_env={"PATH": str(restricted_bin)})
 
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("docker is not available", completed.stderr)
@@ -427,7 +438,8 @@ class InitScriptExecutionTests(SimpleTestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertTrue(
             any(
-                call == "compose exec -T backend python manage.py seed_shipping_methods"
+                call.startswith("compose exec -T backend python manage.py shell")
+                and "ShippingMethod.objects.exists() or call_command" in call
                 for call in calls
             ),
             calls,

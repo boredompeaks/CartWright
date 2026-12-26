@@ -18,6 +18,36 @@ print_admin_commands() {
   printf '  docker compose exec backend python manage.py enroll_superuser_mfa <username>\n'
 }
 
+print_production_todo() {
+  cat <<'EOF'
+
+Still to do before real customers (in .env; add any key that has no line yet):
+  DJANGO_ALLOWED_HOSTS     replace localhost with your API host name
+  CSRF_TRUSTED_ORIGINS, CORS_ALLOWED_ORIGINS, FRONTEND_URL
+                           your own https:// origins, not the localhost ones
+  NUM_PROXIES              the number of proxies in front (unset means 2)
+  HTTPS                    a TLS proxy in front of 127.0.0.1:8000
+                           (backend/docs/deploy-runbook.md)
+  EMAIL_HOST, EMAIL_PORT, EMAIL_HOST_USER, EMAIL_HOST_PASSWORD,
+  DEFAULT_FROM_EMAIL       from your mail provider's SMTP settings page
+  SENTRY_DSN               create a project at sentry.io and copy its DSN
+  ALERT_RECIPIENTS         staff mailboxes for payment alerts, comma-separated
+  RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET
+                           Razorpay dashboard, API keys
+  RAZORPAY_WEBHOOK_SECRET  run: openssl rand -hex 32, then give the same value to
+                           a dashboard webhook for
+                           https://<your-host>/api/v1/webhooks/razorpay/ with
+                           payment.authorized, payment.captured, payment.failed
+                           and refund.processed
+
+Then run: bash scripts/release.sh
+EOF
+  print_admin_commands
+  printf 'And create the shipping methods checkout needs:\n'
+  printf '  docker compose exec backend python manage.py seed_shipping_methods\n'
+  printf '\nBack up .env: without it, staff sign-in codes and the database cannot be recovered.\n'
+}
+
 usage() {
   cat <<'EOF'
 Usage: ./scripts/init.sh [--production | --env-only | -h]
@@ -59,7 +89,7 @@ done
 if [ "$MODE" = local ] && [ "$STOP_AFTER_ENV" = 0 ]; then
   command -v docker >/dev/null 2>&1 || fail 'docker is not available.'
   if ! docker compose version >/dev/null 2>&1; then
-    fail 'docker compose is not working. Show logs with: docker compose logs backend worker'
+    fail 'docker compose is not working; install the Compose plugin.'
   fi
   command -v curl >/dev/null 2>&1 || fail 'curl is not available.'
   command -v openssl >/dev/null 2>&1 || fail 'openssl is not available.'
@@ -102,20 +132,20 @@ if [ -e .env ] || [ -L .env ]; then
   fi
   printf 'init: empty or missing: none\n'
 
-  if [ "$MODE" = local ]; then
-    django_env=$(awk '
-      {
-        line = $0
-        sub(/\r$/, "", line)
-        if (index(line, "DJANGO_ENV=") == 1) {
-          value = substr(line, length("DJANGO_ENV=") + 1)
-          gsub(/^[ \t]+|[ \t]+$/, "", value)
-          last = value
-          seen = 1
-        }
+  django_env=$(awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (index(line, "DJANGO_ENV=") == 1) {
+        value = substr(line, length("DJANGO_ENV=") + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", value)
+        last = value
+        seen = 1
       }
-      END { if (seen) print last }
-    ' .env)
+    }
+    END { if (seen) print last }
+  ' .env)
+  if [ "$MODE" = local ]; then
     if [ "$django_env" != local ]; then
       fail 'this .env is not a local trial; use scripts/release.sh'
     fi
@@ -127,8 +157,12 @@ if [ -e .env ] || [ -L .env ]; then
     printf 'init: Using the existing .env\n'
     ENV_EXISTS=1
   else
+    if [ "$django_env" = local ]; then
+      fail 'this .env is a local trial: set DJANGO_ENV=production and remove the other local trial lines. Nothing was changed.'
+    fi
     printf 'init: .env already exists; it is kept and was not modified.\n'
     printf 'Nothing was started (--production).\n'
+    print_production_todo
     exit 0
   fi
 fi
@@ -143,7 +177,9 @@ if [ "$ENV_EXISTS" = 0 ]; then
     fi
     PROJECT_NAME=${PROJECT_NAME:-cartwright-store}
     DB_VOLUME="${PROJECT_NAME}_postgres_data"
-    volumes=$(docker volume ls --format '{{.Name}}' 2>/dev/null || true)
+    # An unreachable daemon must not look like "no old volume".
+    volumes=$(docker volume ls --format '{{.Name}}') ||
+      fail 'cannot list docker volumes; is Docker running? Nothing was written.'
     if printf '%s\n' "$volumes" | grep -Fxq "$DB_VOLUME"; then
       printf 'init: existing database volume found: %s\n' "$DB_VOLUME" >&2
       printf 'init: it belongs to an earlier install with another database password.\n' >&2
@@ -152,13 +188,15 @@ if [ "$ENV_EXISTS" = 0 ]; then
     fi
   fi
 
+  previous_umask=$(umask)
   umask 077
   tmp=$(mktemp ./.env.XXXXXX)
   trap 'if [ -n "${tmp:-}" ]; then rm -f "$tmp"; fi' EXIT
 
-  django_secret_key=$(openssl rand -hex 32)
-  postgres_password=$(openssl rand -hex 16)
-  totp_encryption_key=$(openssl rand -base64 32 | tr '+/' '-_')
+  # tr drops the CR a Windows openssl.exe can print.
+  django_secret_key=$(openssl rand -hex 32 | tr -d '\r')
+  postgres_password=$(openssl rand -hex 16 | tr -d '\r')
+  totp_encryption_key=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '\r')
 
   INIT_MODE="$MODE" \
   INIT_DJANGO_SECRET_KEY="$django_secret_key" \
@@ -221,15 +259,11 @@ if [ "$ENV_EXISTS" = 0 ]; then
   chmod 600 "$tmp"
   mv -f "$tmp" .env
   tmp=""
+  umask "$previous_umask"
 
   if [ "$MODE" = production ]; then
     printf 'Wrote production .env (mode 600).\n'
-    printf '\nStill to fill in .env:\n'
-    printf '  hosts and origins: DJANGO_ALLOWED_HOSTS, CSRF_TRUSTED_ORIGINS, CORS_ALLOWED_ORIGINS, FRONTEND_URL\n'
-    printf '  NUM_PROXIES\n'
-    printf '  SMTP: EMAIL_HOST, EMAIL_PORT, EMAIL_HOST_USER, EMAIL_HOST_PASSWORD, DEFAULT_FROM_EMAIL\n'
-    printf '  SENTRY_DSN, ALERT_RECIPIENTS\n'
-    printf '  payment gateway and webhook: RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET\n'
+    print_production_todo
     exit 0
   fi
 
@@ -262,7 +296,10 @@ while ! curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; do
   sleep 1
 done
 
-if ! docker compose exec -T backend python manage.py seed_shipping_methods; then
+# Only into an empty table: the command keeps edits, but would bring back a
+# method the developer deleted.
+SEED="from django.core.management import call_command; from shipping.models import ShippingMethod; ShippingMethod.objects.exists() or call_command('seed_shipping_methods')"
+if ! docker compose exec -T backend python manage.py shell -v0 -c "$SEED"; then
   printf 'init: warning: seeding shipping methods failed; continuing.\n' >&2
 fi
 
