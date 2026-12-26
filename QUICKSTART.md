@@ -25,13 +25,12 @@ in the address bar on its edit page.
 
 In the gateway dashboard, in test mode, generate API keys and set payment
 capture to **automatic**: the core accepts captured payments only. Then add the
-keys, with the address of the bundled Redis:
+keys:
 
 ```bash
 cat >> .env <<EOF
 RAZORPAY_KEY_ID=<rzp_test_...>
 RAZORPAY_KEY_SECRET=<secret>
-REDIS_URL=redis://redis:6379/0
 EOF
 docker compose up -d
 ```
@@ -104,7 +103,6 @@ root holds the guest session; delete it.
 - [ ] A mail server (`EMAIL_HOST` and the related keys) and `ALERT_RECIPIENTS`.
       Without them registration fails and staff get no payment alerts.
 - [ ] `SENTRY_DSN`; `release.sh` refuses a production install without it.
-- [ ] `REDIS_URL=redis://redis:6379/0`, as in step 3 (or your own Redis).
 - [ ] TLS in front, your hosts and origins, `FRONTEND_URL`, and `NUM_PROXIES`
       equal to the number of proxies:
       [transport hardening](backend/docs/deploy-runbook.md#transport-hardening-in-the-deploy-artifact-spec-22-08-closes-v-06)
