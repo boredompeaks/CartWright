@@ -43,8 +43,9 @@ yourself. It is [required before real orders](#before-real-orders).
 ## 4. Place and pay for an order
 
 Run [A guest order](INTEGRATION.md#a-guest-order) with your product ID, keeping
-the same shell. Its last call replies with `razorpay_order_id`, `amount`,
-`currency` and `key_id`.
+the same shell. Set the API address in that shell first, with
+`API=http://localhost:8000/api/v1`. The last call replies with
+`razorpay_order_id`, `amount`, `currency` and `key_id`.
 
 The core has no payment page. This throwaway one, outside the repository, opens
 the gateway's checkout for that reply:
@@ -97,7 +98,8 @@ root holds the guest session; delete it.
 
 - [ ] Your own `DJANGO_SECRET_KEY`, `POSTGRES_PASSWORD` and
       `TOTP_ENCRYPTION_KEY`, unique to this deployment and stored safely.
-- [ ] A deployment `.env`, not the local trial one: run
+- [ ] A deployment `.env`, not the local trial one: on the server, from a fresh
+      checkout (the script refuses a local-trial `.env`), run
       `./scripts/init.sh --production`, fill in `.env`, then run
       `bash scripts/release.sh`; see [A real deployment](INSTALL.md#a-real-deployment).
 - [ ] Gateway live keys and automatic capture.
@@ -135,7 +137,8 @@ advice. You need the install above with the worker and scheduler running
 3. Sell out from under it: in the admin, "Adjust stock" the product by `-1`.
 4. Pay in the test page (`python3 -m http.server` as above) and send the verify
    call. It answers `409`, because the order cannot be filled.
-5. Check that, without further action:
+5. The worker makes the refund, so give it a minute, then check that, without
+   further action:
    - the order reads `"payment_status": "refunded"` and `"status": "pending"`
      (step 5 above);
    - Admin → Refunds shows one refund of the full amount, `Processed`;
