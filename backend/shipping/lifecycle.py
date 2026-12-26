@@ -418,13 +418,10 @@ def _decrement_cod_sale_stock(
 ):
     """Take the order's units off stock, once per shipment (note-probed).
 
-    Mirrors the prepaid sale ledger shape (one SALE row per
-    product/variant group) without ``commit_order_sale``: its eligibility
-    refusals must never roll back a scan that already happened at the
-    door, so a failure here is logged at ERROR and the collection stands.
-    The deterministic note is the idempotency key a poll/webhook replay
-    probes before any second decrement. Returns the names of the lines
-    whose stock could not be taken.
+    ``commit_order_sale`` is not used: its refusals would roll back a scan that
+    already happened at the door. A stock refusal is logged and the scan
+    stands; database errors propagate so the whole scan rolls back and is
+    retried. Returns the names of the lines whose stock could not be taken.
     """
     # Staff can deliver an order that has no parcel.
     reference = shipment.tracking_number if shipment else f"order-{order.pk}"
@@ -448,9 +445,7 @@ def _decrement_cod_sale_stock(
         key = (item.product_id, item.variant_id)
         groups[key] = groups.get(key, 0) + item.quantity
         names[key] = item.product_name
-    # Per-group probe + per-group failure isolation: one short group logs
-    # and is skipped, later groups still decrement, and a replay retries
-    # only the groups the ledger does not yet show for this shipment.
+    # A short group is skipped on its own; later groups still decrement.
     for (product_id, variant_id), quantity in sorted(
         groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
     ):
@@ -476,7 +471,7 @@ def _decrement_cod_sale_stock(
                 variant=variant,
                 order=order,
             )
-        except Exception:
+        except ValueError:
             logger.exception(
                 "COD stock decrement failed for order %s "
                 "(shipment %s, product %s variant %s); the scan stands, "
@@ -562,6 +557,7 @@ def collect_cod_on_delivery(order, *, actor=None, shipment=None):
     """
     if order.payment_status != "cod_pending":
         return []
+    lock_for_cod_delivery([order])
     _set_cod_payment_status(order, "cod_collected")
     return _record_cod_collection_side_effects(order, shipment, actor)
 
@@ -630,6 +626,7 @@ def _apply_cod_scan_outcome(shipment, carrier_status, *, actor=None):
         return
     if carrier_status != "rto":
         return
+    lock_for_cod_delivery([order])
     _set_cod_payment_status(order, "cod_refused")
     if order.payment_status != "cod_refused":
         return

@@ -61,7 +61,26 @@ export type CheckoutPayload = {
   coupon_code?: string;
   /** Server-priced method CODE; the client never sends money. */
   shipping_method?: string;
+  /** Absent means online. */
+  payment_method?: "cod";
+  /** The total the shopper was shown; a different one answers 409. */
+  expected_total?: string;
 };
+
+/** What a COD checkout would charge now; null means COD is not on offer. */
+export async function fetchCodQuote(
+  state: string,
+  pincode: string,
+  shippingMethod?: string,
+): Promise<{ total: string; currency: string } | null> {
+  const params = new URLSearchParams({ state, pincode, cod: "1" });
+  if (shippingMethod) params.set("shipping_method", shippingMethod);
+  const body = await apiFetch<{ currency: string; cod?: { total: string } | null }>(
+    `/api/v1/store/shipping/estimate/?${params}`,
+    { auth: true },
+  );
+  return body.cod ? { total: body.cod.total, currency: body.currency } : null;
+}
 
 type CheckoutResponse = Order & {
   /** Read-if-present; the current backend never mints this. */

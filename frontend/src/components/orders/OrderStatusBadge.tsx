@@ -19,6 +19,9 @@ export const paymentLabels: Record<string, string> = {
   failed: "Failed",
   partially_refunded: "Partially refunded",
   refunded: "Refunded",
+  cod_pending: "Due on delivery",
+  cod_collected: "Paid in cash",
+  cod_refused: "Cash refused",
 };
 
 export const fulfilmentLabels: Record<string, string> = {
@@ -91,7 +94,9 @@ export default function OrderStatusBadge({
           muted ? "border border-hairline text-ink-secondary" : "bg-ink text-paper"
         }`}
       >
-        {labels[status]}
+        {status === "pending" && paymentStatus?.startsWith("cod_")
+          ? "Placed"
+          : labels[status]}
       </span>
       {payment && (
         <span className={chipClass}>Payment: {payment}</span>

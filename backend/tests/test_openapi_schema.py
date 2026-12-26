@@ -1035,9 +1035,9 @@ class S12AnnotationContractTests(SimpleTestCase):
     def test_shipping_estimate_requires_state_and_pincode(self):
         op = self._op("/api/v1/store/shipping/estimate/", "get")
         params = {p["name"]: p for p in op["parameters"] if p["in"] == "query"}
-        self.assertEqual(set(params), {"state", "pincode"})
-        self.assertTrue(params["state"]["required"])
-        self.assertTrue(params["pincode"]["required"])
+        self.assertEqual(set(params), {"state", "pincode", "cod", "shipping_method"})
+        required = {name for name, p in params.items() if p.get("required")}
+        self.assertEqual(required, {"state", "pincode"})
         self.assertEqual(_ref_schema(op["responses"], 400), ERROR_REF)
 
     def test_inventory_adjust_reason_vocabulary_and_int_delta(self):
