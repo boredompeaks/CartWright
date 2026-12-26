@@ -3,11 +3,19 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
+import {
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useCart } from "@/lib/use-cart";
-import { formatINR } from "@/lib/money";
-import { checkout } from "@/lib/orders-api";
+import { formatINR, formatMoney } from "@/lib/money";
+import {
+  checkout,
+  fetchCodQuote,
+  type CheckoutPayload,
+} from "@/lib/orders-api";
 import { templateConfig } from "@/lib/template.config";
 import {
   loadShipping,
@@ -102,6 +110,20 @@ export function newAttemptKey(): string {
     : `ck-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+/** Whether a replayed attempt returned the order these details describe. */
+export function sameAsAsked(order: Order, asked: CheckoutPayload): boolean {
+  const fields = ["full_name", "phone", "address", "city", "state"] as const;
+  return (
+    (order.payment_method === "cod") === (asked.payment_method === "cod") &&
+    fields.every((field) => order[field] === asked[field]) &&
+    order.pincode === asked.pincode.trim() &&
+    (!asked.shipping_method ||
+      order.shipping_method_code === asked.shipping_method) &&
+    (order.coupon ?? "").toLowerCase() ===
+      (asked.coupon_code ?? "").toLowerCase()
+  );
+}
+
 /** Response fields beyond `Order`, read off the response, never derived. */
 type CreatedOrder = Order & {
   order_number: string;
@@ -135,6 +157,11 @@ export default function CheckoutView() {
   const [creationError, setCreationError] = useState<string | null>(null);
   const [refused, setRefused] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [payBy, setPayBy] = useState<"online" | "cod">("online");
+  // Method of an attempt whose reply was lost: its order may already exist.
+  const [unresolved, setUnresolved] = useState<"online" | "cod" | null>(null);
+  const [earlierOrder, setEarlierOrder] = useState(false);
+  const queryClient = useQueryClient();
 
   // One slot per destination: a repeat blur does not refetch, a failure
   // clears the slot, and a response for an abandoned destination is dropped.
@@ -157,6 +184,40 @@ export default function CheckoutView() {
     previousStep.current = step;
     stepHeading.current?.focus();
   }, [step]);
+
+  // Asked again whenever anything that moves the total changes.
+  const codQuery = useQuery({
+    queryKey: [
+      "cod-quote",
+      authStatus,
+      shipping?.state,
+      shipping?.pincode,
+      selectedMethod,
+      couponCode,
+      cart?.coupon_code,
+      cart?.items.map((item) => `${item.id}:${item.quantity}`).join(),
+    ],
+    queryFn: () =>
+      fetchCodQuote(
+        shipping!.state.trim(),
+        shipping!.pincode.trim(),
+        selectedMethod ?? undefined,
+      ),
+    enabled:
+      step === "review" &&
+      shipping !== null &&
+      authStatus === "authenticated" &&
+      unresolved !== "cod",
+    // The last quote stays up while the next one loads.
+    placeholderData: (previous) => previous,
+    retry: false,
+  });
+  // A failed refetch keeps the old data; that total is stale.
+  const codQuote = codQuery.isError ? null : (codQuery.data ?? null);
+  const codOffered = codQuote !== null;
+  const codThrottled =
+    codQuery.error instanceof ApiError && codQuery.error.status === 429;
+  const byCod = payBy === "cod" && codOffered;
 
   // Anonymous visitors go to the register door before any guest branch paints.
   // `replace` keeps Back from bounce-landing here; the ref fires once per
@@ -218,7 +279,8 @@ export default function CheckoutView() {
     );
   }
 
-  if (cart.items.length === 0 && !order) {
+  // A lost COD reply leaves the cart empty; keep the retry on screen.
+  if (cart.items.length === 0 && !order && unresolved !== "cod") {
     return (
       <div className="border border-hairline p-10 text-center">
         <p className="font-display text-2xl tracking-tight">
@@ -230,16 +292,26 @@ export default function CheckoutView() {
         >
           Shop fragrances
         </Link>
+        <p className="mt-4 text-small text-ink-secondary">
+          Just placed an order?{" "}
+          <Link href="/orders" className="underline underline-offset-4">
+            Check your orders
+          </Link>
+          .
+        </p>
       </div>
     );
   }
+
+  const codOrder = order?.payment_method === "cod";
+  const cashOnDelivery = order ? codOrder : byCod;
 
   const clientSubtotal = cart.items.reduce(
     (sum, item) => sum + Number(item.product.price) * item.quantity,
     0,
   );
-  const cartItemCount = cart.items.reduce(
-    (total, item) => total + item.quantity,
+  const itemCount = (order ?? cart).items.reduce(
+    (total: number, item: { quantity: number }) => total + item.quantity,
     0,
   );
 
@@ -303,27 +375,56 @@ export default function CheckoutView() {
     setCreationError(null);
     setRefused(false);
     setCreating(true);
-    checkout(
-      {
-        full_name: details.full_name,
-        phone: details.phone.replace(/[\s-]/g, ""),
-        address: details.address,
-        city: details.city,
-        state: details.state,
-        pincode: details.pincode,
-        coupon_code: couponCode ?? cart.coupon_code ?? undefined,
-        shipping_method: selectedMethod ?? undefined,
-      },
-      attemptKey.current || undefined,
-    )
+    const method = byCod ? "cod" : "online";
+    // A lost online attempt kept the cart, so COD is a new purchase.
+    if (unresolved === "online" && byCod) attemptKey.current = newAttemptKey();
+    const payload: CheckoutPayload = {
+      full_name: details.full_name,
+      phone: details.phone.replace(/[\s-]/g, ""),
+      address: details.address,
+      city: details.city,
+      state: details.state,
+      pincode: details.pincode,
+      coupon_code: couponCode ?? cart.coupon_code ?? undefined,
+      shipping_method: selectedMethod ?? undefined,
+      ...(byCod
+        ? { payment_method: "cod" as const, expected_total: codQuote.total }
+        : {}),
+    };
+    checkout(payload, attemptKey.current || undefined)
       .then((created) => {
+        const replayed = unresolved !== null && !sameAsAsked(created, payload);
+        setEarlierOrder(replayed);
+        setUnresolved(null);
         setOrder(created as CreatedOrder);
         setShipping(details);
         saveShipping(details); // saves PII only once a working order exists
         setStep("pay");
+        if (created.payment_method !== "cod") return;
+        // The order took the cart's lines.
+        queryClient.invalidateQueries({ queryKey: ["cart"] });
+        queryClient.invalidateQueries({ queryKey: ["orders"] });
+        if (!replayed) router.replace(`/orders/${created.id}`);
       })
       .catch((err: unknown) => {
-        if (err instanceof ApiError) {
+        const answered = err instanceof ApiError && err.status < 500;
+        setUnresolved((prev) =>
+          answered ? null : prev === "cod" ? "cod" : method,
+        );
+        if (answered) {
+          queryClient.invalidateQueries({ queryKey: ["cod-quote"] });
+        }
+        if (err instanceof ApiError && err.extras?.code === "total_changed") {
+          queryClient.invalidateQueries({ queryKey: ["cart"] });
+          const total = formatMoney(
+            String(err.extras.total),
+            String(err.extras.currency),
+          );
+          setRefused(false);
+          setCreationError(
+            `The total is now ${total}. Check it and place your order again.`,
+          );
+        } else if (err instanceof ApiError) {
           // The backend's uniform guest 403 becomes a sign-in hand-off; its
           // own message is the copy.
           setRefused(rawAuthStatus === "anonymous" && err.status === 403);
@@ -433,7 +534,8 @@ export default function CheckoutView() {
                 afterFields={deliveryEstimate}
                 onSubmit={(details) => {
                   setShipping(details);
-                  attemptKey.current = newAttemptKey(); // one key per attempt
+                  // One key per attempt; an unanswered COD one keeps its key.
+                  if (unresolved !== "cod") attemptKey.current = newAttemptKey();
                   setStep("review");
                 }}
               />
@@ -498,6 +600,70 @@ export default function CheckoutView() {
               </div>
             </div>
 
+            {(codOffered || payBy === "cod") && (
+              <fieldset className="mt-8 border-t border-hairline pt-6">
+                <legend className="text-eyebrow text-ink-secondary">
+                  Payment method
+                </legend>
+                {(["online", "cod"] as const).map((method) => (
+                  <label
+                    key={method}
+                    className="mt-3 flex cursor-pointer items-center gap-3 text-sm"
+                  >
+                    <input
+                      type="radio"
+                      name="payment-method"
+                      value={method}
+                      checked={(byCod ? "cod" : "online") === method}
+                      disabled={method === "cod" && !codOffered}
+                      onChange={() => {
+                        setPayBy(method);
+                        setCreationError(null);
+                      }}
+                      className="accent-ink"
+                      data-testid={`payment-method-${method}`}
+                    />
+                    {method === "cod" ? "Cash on delivery" : "Pay online"}
+                  </label>
+                ))}
+              </fieldset>
+            )}
+            <div aria-live="polite">
+              {byCod && !codQuery.isFetching && (
+                <p className="mt-4 text-body" data-testid="cod-amount">
+                  You&apos;ll pay{" "}
+                  <span className="tabular-nums">
+                    {formatMoney(codQuote.total, codQuote.currency)}
+                  </span>{" "}
+                  in cash on delivery
+                </p>
+              )}
+              {payBy === "cod" &&
+                !codOffered &&
+                !codThrottled &&
+                !codQuery.isFetching && (
+                <p className="mt-4 text-sm text-danger">
+                  Cash on delivery isn&apos;t available for this order. You can
+                  pay online instead.
+                </p>
+              )}
+              {codThrottled && !codQuery.isFetching && (
+                <p className="mt-4 text-sm text-danger">
+                  We couldn&apos;t check cash on delivery just now. Wait a
+                  moment, then{" "}
+                  <button
+                    type="button"
+                    data-testid="retry-cod-quote"
+                    onClick={() => codQuery.refetch()}
+                    className="underline underline-offset-4"
+                  >
+                    try again
+                  </button>
+                  .
+                </p>
+              )}
+            </div>
+
             {creationError && refused && (
               <div role="alert" className="mt-4 border border-hairline p-5">
                 <p className="text-sm text-danger">{creationError}</p>
@@ -515,6 +681,19 @@ export default function CheckoutView() {
                 {creationError}
               </p>
             )}
+            {creationError && payBy === "cod" && (
+              <button
+                type="button"
+                data-testid="switch-to-online"
+                onClick={() => {
+                  setPayBy("online");
+                  setCreationError(null);
+                }}
+                className="mt-2 text-sm underline underline-offset-4"
+              >
+                Pay online instead
+              </button>
+            )}
 
             <div className="mt-6 flex gap-3">
               <button
@@ -531,10 +710,10 @@ export default function CheckoutView() {
                 type="button"
                 data-testid="create-order"
                 onClick={() => createOrder(shipping)}
-                disabled={creating}
+                disabled={creating || (byCod && codQuery.isFetching)}
                 className="bg-ink px-8 py-4 text-label text-paper transition-colors hover:bg-bronze disabled:opacity-60"
               >
-                Create order
+                {byCod ? "Place order" : "Create order"}
               </button>
             </div>
           </section>
@@ -549,8 +728,17 @@ export default function CheckoutView() {
               tabIndex={-1}
               className="mt-1 font-display text-h2 tracking-tight"
             >
+              {codOrder && "Order Placed"}
+              {!codOrder && <>
               Payment Authorization
+              </>}
             </h2>
+            {earlierOrder && (
+              <p role="alert" className="mt-4 text-sm text-danger">
+                Your earlier attempt had already placed this order, so your later
+                changes were not applied.
+              </p>
+            )}
             {/* D1 screen's reference box: a ruled two-column header carrying
                 the SERVER's reference and total (never derived here), then
                 the shipping line and the freeze note it shows around the
@@ -602,14 +790,29 @@ export default function CheckoutView() {
                 </span>
               </p>
               <InclusiveTaxNote order={order} />
-              <p className="mt-2 text-small text-ink-secondary">
-                The cart is now frozen into this order. Editing it on the cart
-                page won&apos;t change this amount.
-              </p>
+              {!codOrder && (
+                <p className="mt-2 text-small text-ink-secondary">
+                  The cart is now frozen into this order. Editing it on the cart
+                  page won&apos;t change this amount.
+                </p>
+              )}
             </div>
 
             <div className="mt-6">
-              {rawAuthStatus === "anonymous" ? (
+              {codOrder ? (
+                <div className="border border-hairline p-5" role="status">
+                  <p className="text-body" data-testid="cod-due">
+                    {orderMoney(order)(order.total_amount)} is due in cash on
+                    delivery.
+                  </p>
+                  <Link
+                    href={`/orders/${order.id}`}
+                    className="mt-4 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
+                  >
+                    View order
+                  </Link>
+                </div>
+              ) : rawAuthStatus === "anonymous" ? (
                 /* Payment calls require a JWT: a guest gets this hand-off, so
                    no session is faked and their order is left payable. */
                 <div
@@ -656,46 +859,58 @@ export default function CheckoutView() {
           Summary
         </h2>
         <div className="mt-4 space-y-4 border-b border-hairline pb-4">
-          {cart.items.map((item) => (
-            <div key={item.id} className="flex items-center gap-4">
-              <div className="relative h-20 w-16 shrink-0 border border-hairline bg-hairline">
-                <ProductImage
-                  src={item.product.image}
-                  alt={item.product.name}
-                  sizes="64px"
-                />
-              </div>
-              <div className="min-w-0 flex-1">
-                {item.product.category ? (
-                  <span className="block text-eyebrow text-bronze">
-                    {item.product.category}
+          {/* A placed order is what was bought, not the live cart. */}
+          {order
+            ? order.items.map((item) => (
+                <div key={item.id} className="flex items-baseline gap-4">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-display text-body">
+                      {item.product_name}
+                    </p>
+                    <p className="text-small text-ink-secondary">
+                      Qty {item.quantity}
+                    </p>
+                  </div>
+                  <span className="text-money tabular-nums">
+                    {money(item.subtotal)}
                   </span>
-                ) : null}
-                <p className="truncate font-display text-body">
-                  {item.product.name}
-                </p>
-                <p className="text-small text-ink-secondary">
-                  {item.product.size} ml · Qty {item.quantity}
-                </p>
-              </div>
-              <span className="text-money tabular-nums">
-                {money(Number(item.product.price) * item.quantity)}
-              </span>
-            </div>
-          ))}
+                </div>
+              ))
+            : cart.items.map((item) => (
+                <div key={item.id} className="flex items-center gap-4">
+                  <div className="relative h-20 w-16 shrink-0 border border-hairline bg-hairline">
+                    <ProductImage
+                      src={item.product.image}
+                      alt={item.product.name}
+                      sizes="64px"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    {item.product.category ? (
+                      <span className="block text-eyebrow text-bronze">
+                        {item.product.category}
+                      </span>
+                    ) : null}
+                    <p className="truncate font-display text-body">
+                      {item.product.name}
+                    </p>
+                    <p className="text-small text-ink-secondary">
+                      {item.product.size} ml · Qty {item.quantity}
+                    </p>
+                  </div>
+                  <span className="text-money tabular-nums">
+                    {money(Number(item.product.price) * item.quantity)}
+                  </span>
+                </div>
+              ))}
         </div>
         <div className="mt-4 space-y-1 text-small text-ink-secondary">
           <div className="flex items-baseline justify-between gap-3">
             <span>
-              Subtotal ({cartItemCount}{" "}
-              {cartItemCount === 1 ? "item" : "items"})
+              Subtotal ({itemCount} {itemCount === 1 ? "item" : "items"})
             </span>
             <span className="tabular-nums text-ink">
-              {money(
-                order && exclusiveTax(order).length > 0
-                  ? itemsSubtotal(order)
-                  : clientSubtotal,
-              )}
+              {money(order ? itemsSubtotal(order) : clientSubtotal)}
             </span>
           </div>
           {courierValue && (
@@ -723,13 +938,14 @@ export default function CheckoutView() {
             {order ? "Confirmed Total" : "Estimated Total"}
           </span>
           <span className="font-display text-h3 tabular-nums">
-            {money(order ? order.total_amount : clientSubtotal)}
+            {money(order?.total_amount ?? (byCod ? codQuote.total : clientSubtotal))}
           </span>
         </div>
         {order && <InclusiveTaxNote order={order} />}
         <p className="mt-4 border-t border-hairline pt-4 text-small text-ink-secondary">
-          Processed securely via Razorpay. Card credentials never reach our
-          servers.
+          {cashOnDelivery
+            ? "Nothing is charged now. You pay in cash when the order arrives."
+            : "Processed securely via Razorpay. Card credentials never reach our servers."}
         </p>
       </aside>
     </div>
