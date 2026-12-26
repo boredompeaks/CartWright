@@ -87,7 +87,7 @@ in, and how to extend.
 ## Packaging and compatibility
 
 - Container: `ghcr.io/<owner>/<repo>-backend:vX.Y.Z` (see `RELEASING.md`).
-- CLI: `pip install cartwright-cli` (the PyPI name `cartwright` is already taken).
+- CLI: `pip install ./cli` from a source checkout (not on PyPI yet).
 - No SDK is published. The REST contract is the interface; generate a client from
   the committed `backend/docs/openapi.yaml` (or the live staff-only
   `/api/v1/schema/`) if you need one rather than depending on a hand-written

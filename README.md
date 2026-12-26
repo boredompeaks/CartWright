@@ -80,8 +80,21 @@ docker compose exec backend python manage.py createsuperuser
 docker compose exec backend python manage.py enroll_superuser_mfa <username>
 ```
 
+Checkout needs a shipping method; this creates two, whose amounts you can
+change in the admin:
+
+```bash
+docker compose exec backend python manage.py seed_shipping_methods
+```
+
 Sign in at `http://localhost:8000/admin/` with the password and the current
-code. The catalogue starts empty: add a product there. Other staff accounts
+code. The catalogue starts empty: add a product, then give it stock by selecting
+it in the product list and running "Adjust stock". A product with two or more
+variants is stocked through `POST /api/v1/admin/inventory/adjustments/` with a
+`variant_id`, by an account that has the `admin` or `inventory` staff role
+(being a superuser is not enough).
+
+After changing `.env`, run `docker compose up -d` again. Other staff accounts
 enrol through `/api/v1/account/mfa/setup/` and `confirm/`
 (`backend/docs/openapi.yaml`).
 
@@ -106,6 +119,26 @@ The directory is created private to you, and so are the dumps. The second
 command restores the newest dump into a temporary database and compares it with
 the counts taken at backup time. Scheduling, off-server copies and a real
 restore: `backend/docs/deploy-runbook.md` ("Backups").
+
+## Upgrading
+
+From a source checkout, as a normal user:
+
+1. Back up (above), and pause catalogue and variant edits.
+2. `git fetch --tags && git checkout <version>`
+3. `bash scripts/release.sh` - migrates before the new web code starts.
+4. `curl http://localhost:8000/health/`
+
+`docker compose up -d --build` skips the migrations. `release.sh` always builds
+from the checkout, even when `CARTWRIGHT_IMAGE` names a published image, so
+with a published image use the CLI (`pip install ./cli`) instead:
+
+```bash
+cartwright pull --tag <version>
+cartwright up --tag <version> --migrate
+```
+
+Rolling back: `backend/docs/deploy-runbook.md`.
 
 ## Run the reference storefront (optional)
 
@@ -236,12 +269,13 @@ including the `:latest` policy.
 Pushing an annotated `vX.Y.Z` tag runs `.github/workflows/release.yml`, which
 publishes the image and creates the GitHub Release.
 
-The container is the product. `cartwright-cli` (PyPI `cartwright-cli`, command
-`cartwright`) is the thin launcher that pulls and runs a pinned image:
+The container is the product. `cartwright-cli` (command `cartwright`) is the
+thin launcher that pulls and runs a pinned image. It is not on PyPI; install it
+from the checkout, in a virtualenv:
 
 ```bash
-pip install cartwright-cli
-cartwright up --tag v0.1.0
+pip install ./cli
+cartwright up --tag <version>
 ```
 
 ## Integrating
