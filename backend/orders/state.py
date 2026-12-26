@@ -439,6 +439,9 @@ def joint_guard_failures(
 # The names the payment gateway sends in its event header. An event outside
 # this vocabulary is still RECORDED (the trail must never discard a delivery the
 # provider says happened) - it simply moves nothing.
+# Payment statuses a stranded capture can still be applied from.
+STRANDED_PAYMENT_STATUSES = ("pending", "failed")
+
 WEBHOOK_EVENT_CAPTURED = "payment.captured"
 WEBHOOK_EVENT_AUTHORIZED = "payment.authorized"
 WEBHOOK_EVENT_FAILED = "payment.failed"

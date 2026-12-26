@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.core import mail
 from django.core.cache import caches
 from django.db import OperationalError
@@ -369,6 +370,9 @@ class BacklogAgeAlertTests(TestCase):
             event_type=event_type,
             payload={},
             outcome=outcome or PaymentEvent.Outcome.RECORDED,
+            order=Order.objects.create(
+                user=User.objects.create_user(event_id), total_amount=10
+            ),
         )
         PaymentEvent.objects.filter(pk=event.pk).update(
             created_at=NOW - timedelta(seconds=age_seconds)

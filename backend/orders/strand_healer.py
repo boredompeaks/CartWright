@@ -57,6 +57,7 @@ from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
     PAYMENT_METHOD_PREPAID,
+    STRANDED_PAYMENT_STATUSES,
     WEBHOOK_EVENT_CAPTURED,
     WEBHOOK_REFUND_EVENTS,
     payment_transition_allowed,
@@ -83,8 +84,6 @@ PROBE_CURSOR_KEY = "strand-healer:cursor"
 # left unbound is retried after reopening, without an every-tick audit storm.
 RETRY_CACHE_PREFIX = "strand-healer:retry:"
 
-# Statuses the capture handler can legally move to a sale/captured state from.
-STRANDED_PAYMENT_STATUSES = ("pending", "failed")
 # Order statuses a stranded capture can still be resolved on: an open order,
 # or a cancelled one whose captured money must become a held refund.
 STRANDED_ORDER_STATUSES = ("pending", "cancelled")
@@ -237,6 +236,9 @@ def _candidate_orders(now):
         order=OuterRef("pk"),
         event_type=WEBHOOK_EVENT_CAPTURED,
     ).exclude(gateway_payment_id="")
+    waiting_capture = PaymentEvent.waiting_captures().filter(
+        claimed_order_id=OuterRef("razorpay_order_id")
+    )
     eligible = (
         Order.objects.filter(
             status__in=STRANDED_ORDER_STATUSES,
@@ -248,6 +250,7 @@ def _candidate_orders(now):
             Q(created_at__gte=oldest)
             | (Q(razorpay_payment_id__isnull=False) & ~Q(razorpay_payment_id=""))
             | Exists(captured_event)
+            | Exists(waiting_capture)
         )
         .exclude(razorpay_order_id__isnull=True)
         .exclude(razorpay_order_id="")
@@ -270,6 +273,15 @@ def _local_evidence(order):
     gateway payment id is the local record of one. No provider call is made
     here; the caller decides whether one is needed.
     """
+    # First: an older linked event must not shadow money still unapplied.
+    waiting = list(
+        PaymentEvent.waiting_captures()
+        .filter(claimed_order_id=order.razorpay_order_id)
+        .order_by("id")
+        .values_list("gateway_payment_id", flat=True)
+    )
+    if waiting:
+        return ("waiting", waiting)
     event = (
         order.payment_events.filter(
             event_type=WEBHOOK_EVENT_CAPTURED,
@@ -507,7 +519,7 @@ def _retry_refused_capture(order, event, summary, budget):
                 return
             locked.outcome = PaymentEvent.Outcome.RECORDED
             locked.save(update_fields=["outcome"])
-            outcome = replay_recorded_event(locked)
+            outcome = replay_recorded_event(locked, gateway_checked=True)
     except Exception:
         # The marker is refreshed later; a rolled-back attempt changed nothing.
         cache.delete(marker)
@@ -528,10 +540,10 @@ def _retry_refused_capture(order, event, summary, budget):
     return
 
 
-def _resume_existing(event, order_pk):
+def _resume_existing(event, order_pk, gateway_checked=False):
     """Continue a row another run (or the real webhook) already owns."""
     if event.outcome == PaymentEvent.Outcome.RECORDED:
-        outcome = replay_recorded_event(event)
+        outcome = replay_recorded_event(event, gateway_checked=gateway_checked)
         resolution = _resolution_for(
             order_pk,
             gateway_payment_id=event.gateway_payment_id,
@@ -570,7 +582,7 @@ def _apply_capture_once(order, body):
             or PaymentEvent.objects.filter(event_id=event_id).first()
         )
         if existing is not None:
-            return _resume_existing(existing, order.pk)
+            return _resume_existing(existing, order.pk, gateway_checked=True)
         event = PaymentEvent.objects.create(
             event_id=event_id,
             dedup_key=dedup_key,
@@ -599,7 +611,7 @@ def _apply_capture(order, body):
         event = PaymentEvent.objects.filter(dedup_key=dedup_key).first()
         if event is None:
             raise
-        return with_deadlock_retries(_resume_existing, event, order.pk)
+        return with_deadlock_retries(_resume_existing, event, order.pk, True)
 
 
 def _handle_local(order, evidence, summary, budget):
@@ -609,6 +621,14 @@ def _handle_local(order, evidence, summary, budget):
     afford, so the caller stops with the cursor still before this order.
     """
     kind, value = evidence
+    if kind == "waiting":
+        for payment_id in value:
+            resolution = _heal_known_payment(order, payment_id, summary, budget)
+            if resolution is None:
+                return False
+            summary.local_events += 1
+            _record_and_alert(summary, resolution, order.pk)
+        return True
     if kind == "replay":
         summary.local_events += 1
         _record_and_alert(summary, _resume_existing(value, order.pk), order.pk)
@@ -741,6 +761,10 @@ def _apply_record(order, record):
         # customer no longer paid for, and the local refund ledger may not
         # even know about the gateway refund yet.
         refunded_minor, refund_status = _refunded_minor(record)
+        # Settle a waiting row, or it would block cancelling this order.
+        PaymentEvent.waiting_captures().filter(
+            claimed_order_id=order.razorpay_order_id, gateway_payment_id=record.id
+        ).update(order=order, outcome=PaymentEvent.Outcome.REFUSED)
         return Resolution(
             RESOLUTION_UNRESOLVED,
             str(record.id or ""),

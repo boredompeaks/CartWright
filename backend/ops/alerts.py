@@ -348,6 +348,7 @@ def check_recorded_capture_backlog(now=None):
         PaymentEvent.objects.filter(
             event_type=WEBHOOK_EVENT_CAPTURED,
             outcome=PaymentEvent.Outcome.RECORDED,
+            order__isnull=False,
             created_at__lt=cutoff,
         ).order_by("created_at", "id")
     )

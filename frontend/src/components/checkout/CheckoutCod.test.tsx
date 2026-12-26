@@ -337,3 +337,19 @@ describe("after a placement that did not go through", () => {
     expect(key(1)).toBe(key(0));
   });
 });
+
+describe("a quote that fails to refresh", () => {
+  it("withdraws COD and its stale total until a retry succeeds", async () => {
+    await toReview();
+    await click("payment-method-cod");
+    mocks.fetchCodQuote.mockRejectedValueOnce(new ApiError(429, "Slow down"));
+    await act(() => client.refetchQueries({ queryKey: ["cod-quote"] }));
+    await settle();
+    expect(find("cod-amount")).toBeNull();
+    expect((find("payment-method-cod") as HTMLInputElement).disabled).toBe(true);
+    expect(find("create-order")!.textContent).toBe("Create order");
+    await click("retry-cod-quote");
+    expect(find("cod-amount")!.textContent).toContain("₹1,050.00");
+    expect(find("create-order")!.textContent).toBe("Place order");
+  });
+});

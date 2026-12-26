@@ -252,6 +252,25 @@ What you must never do: edit `Order.status` or payment columns with direct SQL
 delete an `OrderStatusEvent`/`AuditEvent` row (both are append-only by
 construction, and the admin refuses even the superuser).
 
+**Captures refused because no order was known.** Before captures could wait
+for their order, one that arrived early was refused for good. Such rows are
+payment events with outcome `refused` and no order; each has a
+`payment.order_not_found` audit row carrying `gateway_order_id` and
+`gateway_payment_id`. The purge deletes payment events after 30 days
+(`PAYMENT_EVENT_RETENTION_DAYS`), so list them soon after deploying:
+
+```sh
+docker compose exec backend python manage.py shell -c 'from orders.models import PaymentEvent as E; print(*E.objects.filter(event_type="payment.captured", outcome="refused", order=None).values_list("created_at", "gateway_payment_id", "amount"), sep="\n")'
+```
+
+For each, first look for an order carrying that payment id: if it is paid, the
+browser callback applied it and there is nothing to do. Otherwise open the
+payment in the gateway dashboard. If it is still captured and belongs to this
+store (another store may share the account), refund it there and cancel any
+unpaid order holding that gateway order id. Nothing applies these rows
+automatically. A capture still waiting (outcome `recorded`, no order) whose
+order never appears is handled the same way; no alert is sent for it.
+
 ### 3c. Duplicate charge / replayed checkout
 
 Checkout is protected by the SPEC-21-1 pending-order fingerprint guard and the

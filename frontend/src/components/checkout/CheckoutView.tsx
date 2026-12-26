@@ -257,7 +257,8 @@ export default function CheckoutView() {
     placeholderData: (previous) => previous,
     retry: false,
   });
-  const codQuote = codQuery.data ?? null;
+  // A failed refetch keeps the old data; that total is stale.
+  const codQuote = codQuery.isError ? null : (codQuery.data ?? null);
   const codOffered = codQuote !== null;
   const codThrottled =
     codQuery.error instanceof ApiError && codQuery.error.status === 429;

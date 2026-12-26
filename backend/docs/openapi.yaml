@@ -3415,7 +3415,8 @@ paths:
 
         Answers 200 for every delivery recorded (applied, refused, recorded only or
         a replay) so the provider stops retrying; 400 for one it will never accept;
-        503 while no webhook secret is configured.
+        503 while no webhook secret is configured, or (with Retry-After) for a
+        recent capture whose order is not yet known.
       parameters:
       - in: header
         name: X-Razorpay-Event-Id
