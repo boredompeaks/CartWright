@@ -6,8 +6,9 @@ Extra payment:    {{ extra_payment_id }}
 Not refunded:     {{ amount }}
 
 The store has changed and refunded nothing. Check both payments on the gateway
-dashboard, then refund the extra one there. Do not refund the order from the
-admin: that returns the order's own payment. Steps: docs/held-payments.md,
-step 5.
+dashboard, then refund the extra one there. An admin refund of the order does
+not return the extra payment: it returns the order's own payment. Steps:
+docs/held-payments.md, step 5. If the order is also on the held list, its own
+payment is owed back too: steps 1 to 4.
 
 This alert is sent once for each extra payment.
