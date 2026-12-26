@@ -2,6 +2,8 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,10 +12,13 @@ import tomllib
 from pathlib import Path
 
 import yaml
-from django.test import SimpleTestCase
+from cryptography.fernet import Fernet
+from django.core.checks import ERROR
+from django.test import SimpleTestCase, override_settings
 from dotenv import dotenv_values
 
 from common import metrics_store
+from ops.checks import _transport_settings_check
 from tests.test_settings_security import run_settings_import
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -78,9 +83,8 @@ NON_DEBUG_REQUIRED_KEYS = (
     "TOTP_ENCRYPTION_KEY",
 )
 
-# Fixed at-rest Fernet key every non-debug boot must carry (urlsafe base64 of
-# 32 "A" bytes), never a deployment's key; shared by the boot env below.
-TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
+# Generated per run: a literal here would be a published key.
+TOTP_ENV = {"TOTP_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii")}
 
 # Inert placeholders for the two alerting channels the production guard
 # requires; shared so literals cannot drift, sending no event or mail.
@@ -93,7 +97,7 @@ INERT_ALERTING_ENV = {
 def production_boot_env(workdir, database_name="runtime.sqlite3", **overrides):
     """Production-shaped boot env shared by the compose and TLS contracts."""
     env = {
-        "DJANGO_SECRET_KEY": "x" * 50,
+        "DJANGO_SECRET_KEY": secrets.token_hex(32),
         "DJANGO_DEBUG": "false",
         "DJANGO_ENV": "production",
         "DJANGO_ALLOWED_HOSTS": "shop.example.test",
@@ -120,8 +124,7 @@ RUNTIME_BOOT_SNIPPET = (
 )
 
 
-def dockerfile_build_env():
-    """Parsed out of the Dockerfile, not restated, so a pin cannot agree with a stale copy of the RUN line."""
+def dockerfile_collectstatic_layer():
     logical, buffer = [], ""
     for raw in read("backend/Dockerfile").splitlines():
         line = raw.rstrip()
@@ -134,12 +137,32 @@ def dockerfile_build_env():
         line for line in logical if line.startswith("RUN ") and "collectstatic" in line
     ]
     assert len(layers) == 1, f"expected one collectstatic layer, got {layers}"
+    return layers[0]
+
+
+def dockerfile_build_tokens():
     env = {}
-    for token in layers[0].split()[1:]:
+    for token in shlex.split(dockerfile_collectstatic_layer())[1:]:
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
             break
         key, _, value = token.partition("=")
         env[key] = value
+    return env
+
+
+def dockerfile_build_env():
+    """Parsed out of the Dockerfile, not restated, so a pin cannot agree with a stale copy of the RUN line."""
+    env = dockerfile_build_tokens()
+    path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
+    for key, value in env.items():
+        if value.startswith("$("):
+            env[key] = subprocess.run(
+                ["sh", "-c", f'printf %s "{value}"'],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={"PATH": path},
+            ).stdout
     return env
 
 
@@ -458,6 +481,118 @@ class ReleaseScriptTests(SimpleTestCase):
         for forbidden in ("set -x", "cat .env", "printenv", "env |", "echo $"):
             with self.subTest(token=forbidden):
                 self.assertNotIn(forbidden, self.code)
+
+
+class ReleaseFailureMessageTests(SimpleTestCase):
+    """release.sh runs against a stub docker that fails one manage.py command."""
+
+    MISSING_MIGRATION = "without committed migrations"
+
+    def release_with_failing(self, command):
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("a POSIX bash is required to stub docker")
+        with tempfile.TemporaryDirectory() as workdir:
+            root = Path(workdir)
+            (root / "scripts").mkdir()
+            shutil.copy(REPO_ROOT / RELEASE, root / "scripts/release.sh")
+            (root / "docker-compose.yml").touch()
+            (root / ".env").touch()
+            docker = root / "docker"
+            docker.write_bytes(
+                b'#!/usr/bin/env bash\n! [[ " $* " =~ " manage.py "($FAILING)" " ]]\n'
+            )
+            docker.chmod(0o755)
+            return subprocess.run(
+                [bash, "scripts/release.sh"],
+                capture_output=True,
+                text=True,
+                cwd=workdir,
+                env={
+                    **os.environ,
+                    "PATH": f"{workdir}{os.pathsep}{os.environ['PATH']}",
+                    "FAILING": command,
+                },
+                timeout=30,
+            )
+
+    def test_a_failed_system_check_is_not_reported_as_a_missing_migration(self):
+        # A settings or check error fails every manage.py command that runs them.
+        result = self.release_with_failing("check|makemigrations")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("system checks failed", result.stderr)
+        self.assertNotIn(self.MISSING_MIGRATION, result.stderr)
+        self.assertNotIn("migrate: apply migrations", result.stdout)
+
+    def test_a_failed_migration_review_still_names_missing_migrations(self):
+        result = self.release_with_failing("makemigrations")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(self.MISSING_MIGRATION, result.stderr)
+        self.assertNotIn("migrate: apply migrations", result.stdout)
+
+
+class LocalTrialSettingsTests(SimpleTestCase):
+    CONSOLE = "django.core.mail.backends.console.EmailBackend"
+
+    def boot(self, **env):
+        with tempfile.TemporaryDirectory() as workdir:
+            return run_backend(
+                [sys.executable, "-c", "import config.wsgi"],
+                production_boot_env(workdir, **env),
+            )
+
+    def assert_refused(self, result, setting):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(setting, result.stderr)
+
+    def test_local_is_refused_for_a_host_off_this_machine(self):
+        self.assert_refused(self.boot(DJANGO_ENV="local"), "DJANGO_ENV=local")
+
+    def test_local_on_loopback_with_console_mail_is_allowed(self):
+        result = self.boot(
+            DJANGO_ENV="local",
+            DJANGO_ALLOWED_HOSTS="localhost,127.0.0.1",
+            EMAIL_BACKEND=self.CONSOLE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_console_mail_is_refused_in_production(self):
+        self.assert_refused(self.boot(EMAIL_BACKEND=self.CONSOLE), "EMAIL_BACKEND")
+
+
+class TransportSettingsWarningTests(SimpleTestCase):
+    RELAXED = {
+        "SECURE_SSL_REDIRECT": False,
+        "SECURE_HSTS_SECONDS": 0,
+        "REST_FRAMEWORK": {"NUM_PROXIES": 0},
+    }
+
+    def warnings(self, **overrides):
+        with override_settings(DEBUG=False, **overrides):
+            return _transport_settings_check(None)
+
+    def test_each_relaxed_setting_is_named_in_a_warning(self):
+        (warning,) = self.warnings(DJANGO_ENV="production", **self.RELAXED)
+        self.assertEqual(warning.id, "ops.W001")
+        self.assertLess(warning.level, ERROR)
+        for name in ("SECURE_SSL_REDIRECT", "SECURE_HSTS_SECONDS", "NUM_PROXIES=0"):
+            self.assertIn(name, warning.msg)
+
+    def test_the_production_values_and_a_local_trial_are_silent(self):
+        hardened = {
+            "SECURE_SSL_REDIRECT": True,
+            "SECURE_HSTS_SECONDS": 31536000,
+            "REST_FRAMEWORK": {"NUM_PROXIES": 2},
+        }
+        self.assertEqual(self.warnings(DJANGO_ENV="production", **hardened), [])
+        self.assertEqual(self.warnings(DJANGO_ENV="local", **self.RELAXED), [])
+
+    def test_check_prints_the_warning_and_still_passes(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            env = production_boot_env(workdir, SECURE_SSL_REDIRECT="false")
+            result = manage("check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ops.W001", result.stderr)
 
 
 class SingleMigratePathTests(SimpleTestCase):
@@ -799,7 +934,9 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
         )
 
     def test_build_layer_bakes_no_secret_and_names_no_real_database(self):
-        self.assertIn("not-a-real-secret", self.build_env["DJANGO_SECRET_KEY"])
+        tokens = dockerfile_build_tokens()
+        for key in ("DJANGO_SECRET_KEY", "TOTP_ENCRYPTION_KEY"):
+            self.assertTrue(tokens[key].startswith("$("), f"{key} is a literal")
         database_url = self.build_env["DATABASE_URL"]
         self.assertTrue(database_url.startswith("sqlite:///"), database_url)
         self.assertNotIn("@", database_url)
@@ -1318,7 +1455,7 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         )
         res = run_settings_import(
             {
-                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_SECRET_KEY": secrets.token_hex(32),
                 "DJANGO_ENV": "production",
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "shop.example.test",
@@ -1343,7 +1480,9 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
             "print('HSTS', s.SECURE_HSTS_SECONDS);"
             "print('PROXY_HEADER', s.SECURE_PROXY_SSL_HEADER)"
         )
-        res = run_settings_import({"DJANGO_DEBUG": "true"}, snippet=snippet)
+        res = run_settings_import(
+            {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}, snippet=snippet
+        )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("DEBUG True", res.stdout)
         self.assertIn("REDIRECT False", res.stdout)
@@ -1352,7 +1491,7 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
 
     def test_settings_defaults_are_untouched_by_the_deploy_layer(self):
         res = run_settings_import(
-            {"DJANGO_DEBUG": "true"},
+            {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"},
             snippet=(
                 "import config.settings as s;"
                 "print('REDIRECT', s.SECURE_SSL_REDIRECT);"
@@ -1442,6 +1581,7 @@ class ClientIpProxyContractTests(SimpleTestCase):
         res = run_settings_import(
             {
                 "DJANGO_DEBUG": "true",
+                "DJANGO_ENV": "local",
                 "NUM_PROXIES": self.compose_default("NUM_PROXIES"),
             },
             snippet=(
@@ -1547,7 +1687,7 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         )
         res = run_settings_import(
             {
-                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_SECRET_KEY": secrets.token_hex(32),
                 "DJANGO_ENV": "production",
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "shop.example.test",

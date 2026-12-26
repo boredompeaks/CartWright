@@ -49,14 +49,80 @@ RAZORPAY_WEBHOOK_SECRET = (os.getenv("RAZORPAY_WEBHOOK_SECRET") or "").strip()
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "unsafe-development-key-change-me")
+def _host_list(raw):
+    """Split a comma-separated host/origin list, tolerating padding and blanks;
+    an untrimmed entry would match nothing."""
+    return [entry.strip() for entry in raw.split(",") if entry.strip()]
 
-# Fails CLOSED: an absent DJANGO_DEBUG means DEBUG=False, so an unconfigured
-# deployment lands hardened and must set a real DJANGO_SECRET_KEY.
+
+# Fails CLOSED: an absent DJANGO_DEBUG means DEBUG=False.
 DEBUG = os.getenv("DJANGO_DEBUG", "false").lower() == "true"
 
-if not DEBUG and not os.getenv("DJANGO_SECRET_KEY"):
-    raise RuntimeError("DJANGO_SECRET_KEY must be set when DJANGO_DEBUG is false.")
+# "testserver" is what the test runner appends to ALLOWED_HOSTS.
+THIS_MACHINE_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "testserver"})
+
+_DEVELOPMENT_SECRET_KEY = "unsafe-development-key-change-me"
+# Example and test values this repository has published. A value containing a
+# marker is refused; a word is too short to match inside a real value.
+_PUBLISHED_MARKERS = (
+    "change-me",
+    "unsafe-development-key",
+    "not-a-real-secret",
+    "label-transition-test-secret",
+    "test-only-dummy",
+    "fake-adapter",
+    "ci-dummy",
+    "concurrency-secret",
+    "canary-secret",
+    "q-s3-challenge-secret",
+    "TESTINGONLY",
+    "uat-sink-only",
+    "whsec-dlh",
+    "whsec_matrix_secret",
+    "rzp_test_CI_DUMMY",
+    "rzp_test_CONCURRENCY",
+)
+_PUBLISHED_WORDS = frozenset(
+    {"whsec", "secret", "token-1", "rzp_test_abc", "rzp_live_abc", "rzp_live_x"}
+)
+
+
+def _is_published(value):
+    value = value.strip().strip("\"'")
+    return value in _PUBLISHED_WORDS or any(m in value for m in _PUBLISHED_MARKERS)
+
+
+def _allows_weak_secrets(debug, argv):
+    """A test run, or a debug boot that declares local/ci and names only this
+    machine. Nothing left unset grants it."""
+    if argv[1:2] == ["test"]:
+        return True
+    declared = (os.getenv("DJANGO_ENV") or "").strip().lower()
+    hosts = _host_list(os.getenv("DJANGO_ALLOWED_HOSTS") or "localhost")
+    return debug and declared in {"local", "ci"} and set(hosts) <= THIS_MACHINE_HOSTS
+
+
+def _is_weak_secret_key(key):
+    key = key.strip()
+    return (
+        len(key) < 32
+        or len(set(key)) < 5
+        or _is_published(key)
+        or "django-insecure-" in key
+    )
+
+
+_WEAK_SECRETS_ALLOWED = _allows_weak_secrets(DEBUG, sys.argv)
+
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY") or ""
+if _WEAK_SECRETS_ALLOWED:
+    SECRET_KEY = SECRET_KEY or _DEVELOPMENT_SECRET_KEY
+elif _is_weak_secret_key(SECRET_KEY):
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY is missing, shorter than 32 characters, or a "
+        "placeholder. Set a unique key, for example the output of: "
+        "openssl rand -hex 32"
+    )
 
 
 # The environment this deployment separates itself from; declared, validated and
@@ -90,12 +156,11 @@ def _deployment_environment(debug):
 
 
 DJANGO_ENV = _deployment_environment(DEBUG)
-
-
-def _host_list(raw):
-    """Split a comma-separated host/origin list, tolerating padding and blanks;
-    an untrimmed entry would match nothing."""
-    return [entry.strip() for entry in raw.split(",") if entry.strip()]
+if DEBUG and DJANGO_ENV == "production":
+    raise ImproperlyConfigured(
+        "DJANGO_DEBUG=true with DJANGO_ENV=production would publish tracebacks "
+        "and settings. Set DJANGO_DEBUG=false."
+    )
 
 
 def _env_hosts(name, default, debug):
@@ -479,6 +544,21 @@ EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "true").lower() == "true"
+# A local-trial .env must not start as a deployment. Refused here, not by a
+# system check: web and worker processes never run checks.
+if not DEBUG:
+    if DJANGO_ENV == "local" and set(ALLOWED_HOSTS) - THIS_MACHINE_HOSTS:
+        raise ImproperlyConfigured(
+            "DJANGO_ENV=local is only for a store reached on this machine, but "
+            "DJANGO_ALLOWED_HOSTS names other hosts. For a deployment set "
+            "DJANGO_ENV=production and remove the local trial lines from .env."
+        )
+    if DJANGO_ENV == "production" and EMAIL_BACKEND.endswith(".console.EmailBackend"):
+        raise ImproperlyConfigured(
+            "EMAIL_BACKEND is the console backend in production: no mail is sent "
+            "and reset links are written to the logs. Remove EMAIL_BACKEND from "
+            ".env and set the EMAIL_* SMTP keys."
+        )
 # The SMTP socket wait is bounded: an unset value means no timeout, and an
 # inline send holds select_for_update row locks for the whole stall, blocking
 # checkouts. 10s is several times a healthy handshake and still a bounded failure.
@@ -1802,6 +1882,31 @@ TOTP_ENCRYPTION_KEY = _totp_encryption_key(
     DEBUG,
     _is_test_run(),
 )
+# A key of near-identical bytes is a placeholder, never 32 random ones.
+if (
+    not _WEAK_SECRETS_ALLOWED
+    and len(set(base64.urlsafe_b64decode(TOTP_ENCRYPTION_KEY))) < 5
+):
+    raise ImproperlyConfigured(
+        "TOTP_ENCRYPTION_KEY is a placeholder. Set a unique key, for example "
+        "the output of: openssl rand -base64 32 | tr '+/' '-_'"
+    )
+
+# Blank means "not configured" and stays allowed.
+if not _WEAK_SECRETS_ALLOWED:
+    for _name, _value in (
+        ("RAZORPAY_KEY_ID", RAZORPAY_KEY_ID),
+        ("RAZORPAY_KEY_SECRET", RAZORPAY_KEY_SECRET),
+        ("RAZORPAY_WEBHOOK_SECRET", RAZORPAY_WEBHOOK_SECRET),
+        ("SHIPROCKET_WEBHOOK_TOKEN", SHIPROCKET_WEBHOOK_TOKEN),
+        ("DELHIVERY_WEBHOOK_TOKEN", DELHIVERY_WEBHOOK_TOKEN),
+        ("ACCOUNT_CHALLENGE_SECRET", ACCOUNT_CHALLENGE_SECRET),
+    ):
+        if _is_published(_value or ""):
+            raise ImproperlyConfigured(
+                f"{_name} is an example or test value published in this "
+                "repository. Set your own, or leave it empty."
+            )
 
 CORS_ALLOW_CREDENTIALS = True
 

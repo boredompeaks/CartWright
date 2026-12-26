@@ -1762,7 +1762,13 @@ class DeploymentAlertingCheckTests(TestCase):
     runs against the base tree, where the check is not registered yet.
     """
 
-    PRODUCTION = {"DJANGO_ENV": "production", "DEBUG": False}
+    PRODUCTION = {
+        "DJANGO_ENV": "production",
+        "DEBUG": False,
+        "SECURE_SSL_REDIRECT": True,
+        "SECURE_HSTS_SECONDS": 31536000,
+        "REST_FRAMEWORK": {**settings.REST_FRAMEWORK, "NUM_PROXIES": 2},
+    }
     FAKE_DSN = "https://not-a-real-key@o0.ingest.us.example.invalid/0"
     FAKE_RECIPIENT = "ops@example.test"
 

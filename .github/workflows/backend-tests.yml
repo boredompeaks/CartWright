@@ -125,6 +125,7 @@ jobs:
       # No real .env is read; the dummy Razorpay values prove the suite never
       # depends on live credentials.
       DJANGO_DEBUG: "true"
+      DJANGO_ENV: ci
       RAZORPAY_KEY_ID: rzp_test_CI_DUMMY
       RAZORPAY_KEY_SECRET: ci-dummy-secret
       # settings.py falls back to SQLite silently on an unset/unparseable

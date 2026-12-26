@@ -44,7 +44,7 @@ cod_on = override_settings(COD_ENABLED=True)
 @tag("orders")
 class CodSwitchSettingTests(ApiTestCase):
     def read(self, value):
-        env = {"DJANGO_DEBUG": "true"}
+        env = {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}
         if value is not None:
             env["COD_ENABLED"] = value
         with mock.patch.dict(os.environ):

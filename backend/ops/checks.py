@@ -1,4 +1,4 @@
-"""Deployment checks for the two alerting channels that fail closed (AUD-006).
+"""Deployment checks: alerting channels (AUD-006) and transport settings.
 
 Registered from ``ops.apps.OpsConfig.ready``. A production-shaped boot with
 neither an error-tracking DSN nor an alert recipient currently looks healthy;
@@ -12,7 +12,7 @@ host may deliberately bypass them with ``SILENCED_SYSTEM_CHECKS`` or
 """
 
 from django.conf import settings
-from django.core.checks import Error, register
+from django.core.checks import Error, Warning, register
 
 from common import notifications
 
@@ -91,3 +91,33 @@ def _alerting_configuration_check(app_configs, **kwargs):
             )
         )
     return errors
+
+
+@register()
+def _transport_settings_check(app_configs, **kwargs):
+    """Warn, never refuse: a proxy in front may own TLS and the redirect."""
+    if not _production_shaped():
+        return []
+
+    relaxed = [
+        name
+        for name, off in (
+            ("SECURE_SSL_REDIRECT=false", not settings.SECURE_SSL_REDIRECT),
+            ("SECURE_HSTS_SECONDS=0", not settings.SECURE_HSTS_SECONDS),
+            ("NUM_PROXIES=0", not settings.REST_FRAMEWORK["NUM_PROXIES"]),
+        )
+        if off
+    ]
+    if not relaxed:
+        return []
+    return [
+        Warning(
+            f"Local-trial transport settings in a deployment: {', '.join(relaxed)}.",
+            hint=(
+                "Remove them from .env unless your proxy redirects to HTTPS and "
+                "sends HSTS. Behind a proxy NUM_PROXIES=0 puts every customer "
+                "in one rate limit."
+            ),
+            id="ops.W001",
+        )
+    ]

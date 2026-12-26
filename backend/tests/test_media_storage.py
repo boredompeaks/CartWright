@@ -1,10 +1,12 @@
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from unittest import mock
 
+from cryptography.fernet import Fernet
 from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
 from django.test import SimpleTestCase
@@ -17,13 +19,13 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 S3_BACKEND_PATH = "storages.backends.s3.S3Storage"
 
 _NON_DEBUG_ENV = {
-    "DJANGO_SECRET_KEY": "x" * 50,
+    "DJANGO_SECRET_KEY": secrets.token_hex(32),
     "DJANGO_ENV": "production",
     "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
     "DJANGO_ALLOWED_HOSTS": "example.test",
     "CSRF_TRUSTED_ORIGINS": "https://example.test",
     # PRISTINE-13d2a: required by every non-debug boot (at-rest encryption).
-    "TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=",
+    "TOTP_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii"),
 }
 
 # Every S3 env var is declared EMPTY: load_dotenv() may have injected real values, and the builder treats empty like unset.
