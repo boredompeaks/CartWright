@@ -123,7 +123,8 @@ refusing admin refunds for this order.
 ## 5. The gateway has money but the store does not show the order as paid
 
 Do not refund yet. With the worker and beat running and maintenance mode off,
-the store applies a capture by itself, within about an hour at worst. To run it
+the store applies a capture by itself, usually within about an hour; a large
+backlog can delay it. To run it
 now:
 
 ```sh
