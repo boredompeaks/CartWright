@@ -9,7 +9,7 @@ from django.contrib import messages
 from django.contrib.auth.models import User
 from django.contrib.messages import get_messages
 from django.db import connection, models
-from django.test import Client, TransactionTestCase, tag
+from django.test import Client, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -128,6 +128,7 @@ def _warnings(response):
 
 
 @tag("orders")
+@override_settings(COD_ENABLED=True)
 class CodHandDeliveryTests(_Shop, ApiTestCase):
     def setUp(self):
         self._stock_product(stock=5)
@@ -408,6 +409,7 @@ class CodHandDeliveryTests(_Shop, ApiTestCase):
 
 
 @tag("orders")
+@override_settings(COD_ENABLED=True)
 @ApiSettings
 class CodHandDeliveryRaceTests(_Shop, TransactionTestCase):
     reset_sequences = True
