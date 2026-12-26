@@ -64,7 +64,10 @@ python scripts/changelog_figures.py check --base <base-sha>
 ```
 
 `doc_claims` is stdlib-only. The nightly `doc-claims-nightly` workflow repeats
-it over the whole corpus and also trends comment/doc volume.
+it over the whole corpus and also trends comment/doc volume. The ledgers live in
+`backend/docs/`: `spec-run-state.md` (status and certified-floor index), `run/`
+(per-section evidence files), `changes.md` (append-only, one row per task) and
+`conventions.md`.
 
 ## Branches and pull requests
 
@@ -138,6 +141,25 @@ owner's `semver:major-approved` label. See `RELEASING.md`.
   `refactor:`, `style:`), with a scope when it helps: `fix(orders): ...`.
 - Never commit `.env`, `db.sqlite3`, `media/`, or `venv/` (all git-ignored; CI
   also scans for secrets).
+
+## Deploys
+
+**Backend** — `.github/workflows/deploy.yml`, gated on a green `backend-tests`
+run and a green `secret-scan` on the same commit, opt-in via the
+`DEPLOY_ENABLED` repository variable. One ssh call executes the repo's release
+script on the deploy host: `scripts/release-uat.sh` (the UAT flow over the
+`cartwright-net` network; tracked executable, selected by deploy.yml's `-x`
+test) when present, `scripts/release.sh` otherwise. `scripts/release.sh` is
+also the manual/local release path, and its sequence is: build the image →
+start db and redis (health-gated) → migration review (fail-closed
+`makemigrations --check`) → migrate → collectstatic → recreate the backend
+and wait for `/health/` → recreate worker and beat on the released image.
+
+**Reference storefront** — `.github/workflows/frontend-deploy.yml` after a successful
+`frontend-tests` push run on `spec-comp`/`integration` or `main` that touches
+`frontend/**` or the workflow file itself: OpenNext build, then
+`wrangler deploy` to the Cloudflare worker. It is not part of
+`docker-compose.yml`; the backend compose stack never serves the storefront.
 
 ## Licensing
 
