@@ -16,8 +16,8 @@ from django.utils import timezone
 from cart.services import consume_sold_lines
 from common.models import AuditEvent
 from orders.events import notify_transition
-from orders.inventory import coupon_committed_uses
-from orders.models import Coupon, Order, OrderStatusEvent
+from orders.inventory import coupon_committed_uses, lock_product_rows
+from orders.models import Coupon, Order, OrderItem, OrderStatusEvent
 from orders.state import (
     PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_CHANGE_FORM,
@@ -409,18 +409,25 @@ def _rto_terminal(shipment):
 
 
 def _decrement_cod_sale_stock(
-    order, shipment, *, reason=StockMovement.Reason.SALE, prefix="cod-sale"
+    order,
+    shipment,
+    *,
+    actor=None,
+    reason=StockMovement.Reason.SALE,
+    prefix="cod-sale",
 ):
     """Take the order's units off stock, once per shipment (note-probed).
 
-    Mirrors the prepaid sale ledger shape (one SALE row per
-    product/variant group) without ``commit_order_sale``: its eligibility
-    refusals must never roll back a scan that already happened at the
-    door, so a failure here is logged at ERROR and the collection stands.
-    The deterministic note is the idempotency key a poll/webhook replay
-    probes before any second decrement.
+    ``commit_order_sale`` is not used: its refusals would roll back a scan that
+    already happened at the door. A stock refusal is logged and the scan
+    stands; database errors propagate so the whole scan rolls back and is
+    retried. Returns the names of the lines whose stock could not be taken.
     """
-    note = f"{prefix}:{shipment.tracking_number}"
+    # Staff can deliver an order that has no parcel.
+    reference = shipment.tracking_number if shipment else f"order-{order.pk}"
+    note = f"{prefix}:{reference}"
+    short: list[str] = []
+    names: dict[tuple[int, int | None], str] = {}
     groups: dict[tuple[int, int | None], int] = {}
     for item in order.items.all().order_by("pk"):
         if item.product_id is None:
@@ -429,17 +436,16 @@ def _decrement_cod_sale_stock(
             # never reach the sort against numeric product ids.
             logger.warning(
                 "COD collection decrement skipped deleted-product line "
-                "item %s on order %s (shipment %s)",
+                "item %s on order %s (%s)",
                 item.pk,
                 order.pk,
-                shipment.tracking_number,
+                reference,
             )
             continue
         key = (item.product_id, item.variant_id)
         groups[key] = groups.get(key, 0) + item.quantity
-    # Per-group probe + per-group failure isolation: one short group logs
-    # and is skipped, later groups still decrement, and a replay retries
-    # only the groups the ledger does not yet show for this shipment.
+        names[key] = item.product_name
+    # A short group is skipped on its own; later groups still decrement.
     for (product_id, variant_id), quantity in sorted(
         groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
     ):
@@ -458,23 +464,25 @@ def _decrement_cod_sale_stock(
         )
         try:
             Product.objects.get(pk=product_id).adjust_stock(
-                None,
+                actor,
                 -quantity,
                 reason,
                 note,
                 variant=variant,
                 order=order,
             )
-        except Exception:
+        except ValueError:
             logger.exception(
                 "COD stock decrement failed for order %s "
                 "(shipment %s, product %s variant %s); the scan stands, "
                 "stock needs review",
                 order.pk,
-                shipment.tracking_number,
+                reference,
                 product_id,
                 variant_id,
             )
+            short.append(names[(product_id, variant_id)])
+    return short
 
 
 def _end_cod_holds(order, status):
@@ -484,7 +492,7 @@ def _end_cod_holds(order, status):
     )
 
 
-def _record_cod_collection_side_effects(order, shipment):
+def _record_cod_collection_side_effects(order, shipment, actor):
     """The sale-commit bookkeeping collection owes and capture normally pays.
 
     ``commit_order_sale`` cannot run here: its stock/coupon refusals would roll
@@ -492,7 +500,7 @@ def _record_cod_collection_side_effects(order, shipment):
     cod_pending->cod_collected transition, so replays cannot repeat it.
     """
     consume_sold_lines(order)
-    _decrement_cod_sale_stock(order, shipment)
+    short = _decrement_cod_sale_stock(order, shipment, actor=actor)
     _end_cod_holds(order, StockReservation.Status.CONVERTED)
     if order.coupon_id is not None:
         coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
@@ -517,9 +525,81 @@ def _record_cod_collection_side_effects(order, shipment):
                 coupon.usage_limit,
                 coupon.used_count,
             )
+    return short
 
 
-def _apply_cod_scan_outcome(shipment, carrier_status):
+# Shown wherever staff can mark a delivery by hand.
+COD_DELIVERY_NOTE = (
+    "Marking a cash-on-delivery order delivered records the cash as received "
+    "and takes the units off stock."
+)
+
+
+def lock_for_cod_delivery(orders):
+    """Lock what collecting ``orders`` writes, in one pass over all of them.
+
+    The caller holds every order lock. Taking the rows order by order would
+    invert the canonical lock order between two multi-order writers.
+    """
+    due = [order for order in orders if order.payment_status == "cod_pending"]
+    if not due:
+        return
+    lock_product_rows(list(OrderItem.objects.filter(order__in=due)))
+    coupon_ids = {order.coupon_id for order in due if order.coupon_id}
+    list(Coupon.objects.select_for_update().filter(pk__in=coupon_ids).order_by("pk"))
+
+
+def collect_cod_on_delivery(order, *, actor=None, shipment=None):
+    """Record the cash of a delivered COD order as received, exactly once.
+
+    The caller holds the order lock and passes the row read under it. Returns
+    the names of lines whose stock could not be taken.
+    """
+    if order.payment_status != "cod_pending":
+        return []
+    lock_for_cod_delivery([order])
+    _set_cod_payment_status(order, "cod_collected")
+    return _record_cod_collection_side_effects(order, shipment, actor)
+
+
+def collect_cod_for_parcel(shipment, *, actor):
+    """A parcel marked delivered by staff settles as a delivered scan would.
+
+    Runs before the order sync: an order already delivered is left as it is.
+    """
+    order = Order.objects.select_for_update().get(pk=shipment.order_id)
+    if order.status == "delivered":
+        return []
+    return _apply_cod_scan_outcome(shipment, "delivered", actor=actor) or []
+
+
+def cod_delivery_refusal(order):
+    """Why staff may not yet mark a parcel of ``order`` delivered, or None.
+
+    The order could not follow to delivered, so the cash would be recorded on an
+    order that never closes. A cancelled order collects nothing.
+    """
+    if (
+        order.payment_method == PAYMENT_METHOD_COD
+        and order.payment_status == "cod_pending"
+        and order.status != "cancelled"
+        and not transition_allowed(order.status, ORDER_DELIVERED)
+    ):
+        return (
+            "Cash on delivery: confirm the order and mark it shipped before "
+            "marking a parcel delivered."
+        )
+    return None
+
+
+def cod_stock_warning(order_id, names):
+    return (
+        f"Order #{order_id}: cash recorded, but stock was not taken for "
+        f"{', '.join(names)}. Count the shelf and adjust stock."
+    )
+
+
+def _apply_cod_scan_outcome(shipment, carrier_status, *, actor=None):
     """COD money follows the carrier word, honestly and recoverably.
 
     Delivered collects (the carrier took the cash on that scan, whatever
@@ -559,16 +639,13 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
             _park_cod_multi_parcel(order, shipment, carrier_status, collectables)
             return
     if carrier_status == "delivered":
-        was_pending = order.payment_status == "cod_pending"
-        _set_cod_payment_status(order, "cod_collected")
-        if was_pending and order.payment_status == "cod_collected":
-            _record_cod_collection_side_effects(order, shipment)
-        return
+        return collect_cod_on_delivery(order, actor=actor, shipment=shipment)
     if carrier_status == "exception":
         _flag_cod_qc_hold(shipment)
         return
     if carrier_status != "rto":
         return
+    lock_for_cod_delivery([order])
     _set_cod_payment_status(order, "cod_refused")
     if order.payment_status != "cod_refused":
         return

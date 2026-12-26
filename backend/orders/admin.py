@@ -2,6 +2,7 @@ import csv
 import logging
 import uuid
 from decimal import Decimal
+from functools import partial
 
 from django import forms
 from django.conf import settings
@@ -427,6 +428,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         ]
         return custom + urls
 
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if db_field.name == "status":
+            kwargs["help_text"] = shipping_lifecycle.COD_DELIVERY_NOTE
+        field = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if db_field.name == "status" and field is not None:
+            # The changelist grid renders no help text.
+            field.widget.attrs["title"] = shipping_lifecycle.COD_DELIVERY_NOTE
+        return field
+
     def changelist_view(self, request, extra_context=None):
         """The grid a scoped viewer lands on IS the fulfilment queue.
 
@@ -435,9 +445,35 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         ``SavedFilterMixin``, whose write endpoints gate on a view permission
         this role deliberately lacks.
         """
+        if request.method == "POST" and "_save" in request.POST:
+            with transaction.atomic():
+                self._lock_grid_deliveries(request)
+                return self._changelist(request, extra_context)
+        # Not wrapped: the cancel action calls carriers after its own commit.
+        return self._changelist(request, extra_context)
+
+    def _changelist(self, request, extra_context):
         if not self.is_scoped_viewer(request):
             return super().changelist_view(request, extra_context)
         return RoleAwareModelAdmin.changelist_view(self, request, extra_context)
+
+    def _lock_grid_deliveries(self, request):
+        """Take a grid save's locks up front, across all of its rows.
+
+        ``save_model`` runs row by row, so a delivery would otherwise hold one
+        row's products while waiting for the next row's order.
+        """
+        posted = {
+            int(value): request.POST.get(f"{key[: -len('-id')]}-status")
+            for key, value in request.POST.items()
+            if key.startswith("form-") and key.endswith("-id") and value.isdecimal()
+        }
+        if "delivered" not in posted.values():
+            return
+        orders = list(self._locked_orders(self.get_queryset(request), posted))
+        shipping_lifecycle.lock_for_cod_delivery(
+            [order for order in orders if posted[order.pk] == "delivered"]
+        )
 
     def _status_change_blocked(self, request, obj, old):
         """Whether the machine or its preconditions refuse this admin move.
@@ -562,16 +598,31 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     obj.stock_reservations.filter(
                         status=StockReservation.Status.ACTIVE
                     ).update(status=StockReservation.Status.RELEASED)
+                if obj.status == "delivered":
+                    self._collect_cod(
+                        request, Order.objects.select_for_update().get(pk=obj.pk)
+                    )
                 # The side-effect hook rides the same atomic block, after the
                 # transition and its audit row.
                 notify_transition(obj, old, obj.status)
-        # F2: after the cancel transaction commits, tell each parcel's
-        # carrier (best-effort inside the helper: a carrier outage is
-        # logged, never a rollback of the cancellation just committed).
-        # PR215-delta1: only the transition fires carrier cancel, not re-saves.
+        # The admin views are atomic, and a grid save may hold stock locks for
+        # another row, so carriers are called only once it all commits. Only
+        # the transition fires, not re-saves.
         if change and old != obj.status and obj.status == "cancelled":
             for shipment in obj.shipments.all():
-                shipping_lifecycle.cancel_shipment_booking(shipment)
+                transaction.on_commit(
+                    partial(shipping_lifecycle.cancel_shipment_booking, shipment),
+                    robust=True,
+                )
+
+    def _collect_cod(self, request, order):
+        short = shipping_lifecycle.collect_cod_on_delivery(order, actor=request.user)
+        if short:
+            self.message_user(
+                request,
+                shipping_lifecycle.cod_stock_warning(order.pk, short),
+                messages.WARNING,
+            )
 
     @staticmethod
     def _locked_orders(queryset, pks):
@@ -611,7 +662,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 # out-of-set row can never be written, only counted as skipped.
                 # Per-row saves also append one audit event each and fire
                 # auto_now.
-                for order in self._locked_orders(queryset, matched_pks):
+                orders = list(self._locked_orders(queryset, matched_pks))
+                if new_status == "delivered":
+                    shipping_lifecycle.lock_for_cod_delivery(
+                        [order for order in orders if order.status in allowed_from]
+                    )
+                for order in orders:
                     if order.status not in allowed_from:
                         continue
                     # The precondition check under the row lock: a row that
@@ -635,6 +691,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     order.save(
                         update_fields=["status", "fulfilment_status", "updated_at"]
                     )
+                    if new_status == "delivered":
+                        self._collect_cod(request, order)
                     # The side-effect hook rides the same atomic block; skips
                     # never reach it.
                     notify_transition(order, previous_status, new_status)
@@ -676,7 +734,9 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     def mark_shipped(self, request, queryset):
         self._bulk_set_status(request, queryset, "shipped")
 
-    @admin.action(description="Mark selected as delivered")
+    @admin.action(
+        description="Mark selected as delivered (COD: records the cash as received)"
+    )
     def mark_delivered(self, request, queryset):
         self._bulk_set_status(request, queryset, "delivered")
 
