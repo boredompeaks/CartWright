@@ -3,7 +3,7 @@
 ## Overview
 
 Cartwright is a headless commerce core: an API-only Django 6.1 / DRF service
-(no server-rendered pages beyond `/admin/`) plus a separate Next.js storefront.
+(no server-rendered pages beyond `/admin/`) plus a separate Next.js reference storefront.
 The backend is the source of truth for catalog, cart, pricing, orders,
 payments, inventory, shipping, returns and audit.
 
