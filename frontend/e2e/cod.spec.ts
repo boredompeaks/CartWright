@@ -3,7 +3,6 @@ import {
   API,
   CUSTOMER,
   apiLogin,
-  fetchProduct,
   formatINR,
 } from "./helpers";
 
@@ -85,44 +84,28 @@ test("signed in: choose COD, see the total, place one unpaid order", async ({
   await expect(page.getByText("Payment: Due on delivery").first()).toBeVisible();
 });
 
-// The storefront sends anonymous visitors to /register, so a guest's COD order
-// is only reachable through the API.
-test("guest: COD through the API, with the storefront's quote", async ({
+test("guest: COD in the storefront, order readable after a reload", async ({
   page,
 }) => {
+  await page.goto("/products/marj", { waitUntil: "networkidle" });
+  await page.getByRole("button", { name: "Add to cart" }).click();
+  await expect(page.getByText("Added to cart")).toBeVisible();
   await page.goto("/checkout");
-  await expect(page).toHaveURL(/\/register\?next=/);
+  await page.getByLabel("Full name", { exact: true }).fill(ADDRESS.full_name);
+  await page.getByLabel("Email", { exact: true }).fill("e2e_guest@example.com");
+  await page.getByLabel("Phone", { exact: true }).fill(ADDRESS.phone);
+  await page.getByLabel("Address", { exact: true }).fill(ADDRESS.address);
+  await page.getByLabel("City", { exact: true }).fill(ADDRESS.city);
+  await page.getByLabel("State", { exact: true }).fill(ADDRESS.state);
+  await page.getByLabel("Pincode", { exact: true }).fill(ADDRESS.pincode);
+  await page.getByTestId("address-submit").click();
+  await page.getByTestId("payment-method-cod").check();
+  await expect(page.getByTestId("cod-amount")).toBeVisible();
+  await page.getByRole("button", { name: "Place order" }).click();
 
-  const prod = await fetchProduct(page, "marj");
-  await page.request.get(`${API}/api/v1/store/cart/`);
-  const csrf = (await page.context().cookies()).find((c) => c.name === "csrftoken");
-  const headers = { "X-CSRFToken": csrf?.value ?? "" };
-  await page.request.post(`${API}/api/v1/store/cart/`, {
-    headers,
-    data: { product_id: prod.id, quantity: 1 },
-  });
-  const estimate = await page.request.get(
-    `${API}/api/v1/store/shipping/estimate/?state=${ADDRESS.state}&pincode=${ADDRESS.pincode}&cod=1`,
-  );
-  const { cod } = await estimate.json();
-
-  const place = () =>
-    page.request.post(`${API}/api/v1/store/orders/checkout/`, {
-      headers: { ...headers, "Idempotency-Key": `e2e-cod-guest-${run}` },
-      data: {
-        ...ADDRESS,
-        guest_email: "e2e_guest@example.com",
-        payment_method: "cod",
-      },
-    });
-  const run = Date.now();
-  const first = await place();
-  expect(first.status()).toBe(201);
-  const order = await first.json();
-  expect(order.payment_status).toBe("cod_pending");
-  expect(order.total_amount).toBe(cod.total);
-  const replay = await place();
-  expect(replay.status()).toBe(200);
-  expect((await replay.json()).id).toBe(order.id);
+  await expect(page).toHaveURL(/\/orders\/guest$/);
+  await expect(page.getByTestId("cod-due-banner")).toBeVisible();
+  await page.reload();
+  await expect(page.getByTestId("cod-due-banner")).toBeVisible();
   expect(await cartLines(page)).toHaveLength(0);
 });

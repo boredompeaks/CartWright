@@ -25,6 +25,7 @@ from rest_framework.response import Response
 
 from cart.models import CartItem
 from cart.services import claim_cart_lines, locked_cart, resolve_cart
+from common import notifications
 from common.models import AuditEvent
 from common.money import quantize_money
 from config.openapi import ERROR_ENVELOPE_REF
@@ -1912,7 +1913,7 @@ def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
 
 
 def _record_order_trail(user, order, cart_items, coupon, shipping):
-    """The ORDER_CREATED business-event row, the atomic block's last writer.
+    """The ORDER_CREATED business-event row.
 
     [R-7.20] Business-event trail: the order's creation is recorded in
     the same transaction as the order rows, so a rolled-back checkout
@@ -2400,6 +2401,9 @@ def _create_order_atomically(
             _reserve_coupon(coupon, order)
 
             _record_order_trail(user, order, cart_items, coupon, shipping)
+
+            if user is None and payment_method == PAYMENT_METHOD_COD:
+                notifications.enqueue_durable("order.cod_placed", {"order": order})
 
     except IntegrityError:
         # #82: two cross-session guest checkouts carrying the same
