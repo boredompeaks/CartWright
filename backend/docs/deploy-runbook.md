@@ -1127,6 +1127,8 @@ service (`postgres:17-alpine`) already carries `pg_dump`, and inside that
 container `POSTGRES_USER`/`POSTGRES_DB` are already in the environment, so
 no credential is passed on any command line:
 
+Run it as the backup directory's owner; stop if that owner is root.
+
 ```bash
 cd /srv/cartwright-store
 umask 077
@@ -1135,7 +1137,7 @@ docker compose exec -T db sh -c \
   'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
   > "$dump"
 # then apply the same retention policy with the same code:
-docker compose run --rm -T --user "$(stat -c %u:%g "$BACKUP_DIR")" \
+docker compose run --rm -T --user "$(stat -L -c %u:%g "$BACKUP_DIR")" \
   -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
   backend python manage.py backup_db --prune-only
 ```

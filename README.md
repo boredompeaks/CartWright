@@ -161,6 +161,7 @@ with a published image use the CLI (`pip install ./cli`) instead:
 ```bash
 cartwright pull --tag <version>
 cartwright up --tag <version> --migrate
+docker compose exec backend python manage.py backfill_totp_encryption
 ```
 
 ### Replacing a placeholder secret key
@@ -187,7 +188,8 @@ printf '\nTOTP_ENCRYPTION_KEY=%s\n' "$NEW" >> .env
 ```
 
 Then upgrade with the steps above. MFA sign-in fails between the rotation and
-the end of `release.sh`. A blank key means it was derived from
+the end of `release.sh`. No staff member should enrol or reset MFA
+in that window. A blank key means it was derived from
 `DJANGO_SECRET_KEY`, so do this before changing that one too.
 
 Rolling back: `backend/docs/deploy-runbook.md`.
