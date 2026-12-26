@@ -110,6 +110,13 @@ class CodOffTests(_Shopper):
                 self.assertEqual(response.json(), REFUSAL)
                 self.assertEqual(self.written(client), before)
 
+    def test_a_refused_cod_order_asks_no_carrier(self):
+        self.seed_session_cart([(self.product, 1)])
+        with mock.patch.object(checkout, "adapter_shipping_amount") as carrier:
+            response = self.place(self.client, {})
+        self.assertEqual(response.json(), REFUSAL)
+        carrier.assert_not_called()
+
     def test_a_loosely_spelled_method_is_refused_too(self):
         self.seed_session_cart([(self.product, 1)])
         response = self.checkout(payment_method=" CoD ")
