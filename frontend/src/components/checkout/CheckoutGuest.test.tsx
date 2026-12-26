@@ -307,15 +307,18 @@ describe("guest checkout", () => {
     expect(q("payment-launcher")).not.toBeNull();
   });
 
-  it("a replay without the token offers recovery, not payment", async () => {
-    mocks.checkout.mockResolvedValue(placed({ guest_token: undefined }));
-    mocks.fetchGuestOrder.mockRejectedValue(new ApiError(404, "Order not found"));
-    await mount();
-    await click("continue-details");
-    await click("create-order");
-    expect(q("guest-recovery")).not.toBeNull();
-    expect(q("payment-launcher")).toBeNull();
-  });
+  it.each([404, 500])(
+    "a replay whose token check answers %i offers recovery, not payment",
+    async (status) => {
+      mocks.checkout.mockResolvedValue(placed({ guest_token: undefined }));
+      mocks.fetchGuestOrder.mockRejectedValue(new ApiError(status, "Refused"));
+      await mount();
+      await click("continue-details");
+      await click("create-order");
+      expect(q("guest-recovery")).not.toBeNull();
+      expect(q("payment-launcher")).toBeNull();
+    },
+  );
 
   it("reload resumes the unpaid order without placing another", async () => {
     setGuestToken("tok-1");
