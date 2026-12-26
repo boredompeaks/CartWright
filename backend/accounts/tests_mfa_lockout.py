@@ -164,7 +164,11 @@ class EntryPointTests(LockoutCase):
 
     def test_a_stranger_without_the_password_cannot_count(self):
         self.enroll()
-        wrong_password = {"username": "staff", "password": "not-it", "code": WRONG}
+        wrong_password = {
+            "username": "staff",
+            "password": PASSWORD + "-wrong",
+            "code": WRONG,
+        }
         for _ in range(6):
             self.post("login", {**wrong_password, "totp": WRONG})
             self.post("mfa/setup", wrong_password)
@@ -172,7 +176,7 @@ class EntryPointTests(LockoutCase):
             self.post("mfa/disable", {"code": WRONG})
             self.post("mfa/trust", {"code": WRONG})
             self.post("mfa/setup", {"code": WRONG})
-            self.assertFalse(self.admin_attempt(WRONG, password="not-it"))
+            self.assertFalse(self.admin_attempt(WRONG, password=PASSWORD + "-wrong"))
         # The right password with a device active: the bootstrap stays closed.
         for path in ("mfa/setup", "mfa/confirm"):
             res = self.post(path, {**self.credentials(), "code": WRONG})
