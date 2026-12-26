@@ -24,12 +24,14 @@ in the address bar on its edit page.
 ## 3. Set the gateway test keys
 
 In the gateway dashboard, in test mode, generate API keys and set payment
-capture to **automatic**: the core accepts captured payments only. Then:
+capture to **automatic**: the core accepts captured payments only. Then add the
+keys, with the address of the bundled Redis:
 
 ```bash
 cat >> .env <<EOF
 RAZORPAY_KEY_ID=<rzp_test_...>
 RAZORPAY_KEY_SECRET=<secret>
+REDIS_URL=redis://redis:6379/0
 EOF
 docker compose up -d
 ```
@@ -83,11 +85,12 @@ curl -s -c jar -b jar -X POST $API/store/orders/payment/verify/ \
 ## 5. Check it
 
 ```bash
-curl -s $API/store/orders/<id>/ -H "X-Guest-Order-Token: <guest_token>"
+curl -s $API/store/orders/guest/ -H "X-Guest-Order-Token: <guest_token>"
 ```
 
-`payment_status` is `paid`. The order is also in the admin. Stop the page server
-with Ctrl-C.
+`status` is `confirmed` and `payment_status` is `captured`. The order is also in
+the admin. Stop the page server with Ctrl-C. The `jar` file in the repository
+root holds the guest session; delete it.
 
 ## Before real orders
 
@@ -101,6 +104,7 @@ with Ctrl-C.
 - [ ] A mail server (`EMAIL_HOST` and the related keys) and `ALERT_RECIPIENTS`.
       Without them registration fails and staff get no payment alerts.
 - [ ] `SENTRY_DSN`; `release.sh` refuses a production install without it.
+- [ ] `REDIS_URL=redis://redis:6379/0`, as in step 3 (or your own Redis).
 - [ ] TLS in front, your hosts and origins, `FRONTEND_URL`, and `NUM_PROXIES`
       equal to the number of proxies:
       [transport hardening](backend/docs/deploy-runbook.md#transport-hardening-in-the-deploy-artifact-spec-22-08-closes-v-06)
@@ -128,13 +132,15 @@ advice. You need the install above with the worker and scheduler running
 2. Give the product a stock of 1, then run step 4's guest order up to the
    payment call. Do not pay yet.
 3. Sell out from under it: in the admin, "Adjust stock" the product by `-1`.
-4. Pay in the test page and send the verify call. It answers `409`, because
-   the order cannot be filled.
+4. Pay in the test page (`python3 -m http.server` as above) and send the verify
+   call. It answers `409`, because the order cannot be filled.
 5. Check that, without further action:
-   - the order reads `"payment_status": "refunded"` (step 5 above);
+   - the order reads `"payment_status": "refunded"` and `"status": "pending"`
+     (step 5 above);
    - Admin → Refunds shows one refund of the full amount, `Processed`;
    - the gateway dashboard shows that one refund.
-6. Send the same verify call again. There is still one refund.
+6. Send the same verify call again. It answers `400` (already processed) and
+   there is still one refund.
 7. Turn it off: remove the line from `.env`, then `docker compose up -d`.
 
 To exercise the webhook too, the gateway needs to reach your install over public
