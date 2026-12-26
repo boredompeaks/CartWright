@@ -10,10 +10,11 @@ import tomllib
 from pathlib import Path
 
 import yaml
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from dotenv import dotenv_values
 
 from common import metrics_store
+from ops.checks import _local_trial_settings_check
 from tests.test_settings_security import run_settings_import
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -458,6 +459,88 @@ class ReleaseScriptTests(SimpleTestCase):
         for forbidden in ("set -x", "cat .env", "printenv", "env |", "echo $"):
             with self.subTest(token=forbidden):
                 self.assertNotIn(forbidden, self.code)
+
+
+class ReleaseFailureMessageTests(SimpleTestCase):
+    """release.sh runs against a stub docker that fails one manage.py command."""
+
+    MISSING_MIGRATION = "without committed migrations"
+
+    def release_with_failing(self, command):
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("a POSIX bash is required to stub docker")
+        with tempfile.TemporaryDirectory() as workdir:
+            root = Path(workdir)
+            (root / "scripts").mkdir()
+            shutil.copy(REPO_ROOT / RELEASE, root / "scripts/release.sh")
+            (root / "docker-compose.yml").touch()
+            (root / ".env").touch()
+            docker = root / "docker"
+            docker.write_bytes(
+                b'#!/usr/bin/env bash\n! [[ " $* " =~ " manage.py "($FAILING)" " ]]\n'
+            )
+            docker.chmod(0o755)
+            return subprocess.run(
+                [bash, "scripts/release.sh"],
+                capture_output=True,
+                text=True,
+                cwd=workdir,
+                env={
+                    **os.environ,
+                    "PATH": f"{workdir}{os.pathsep}{os.environ['PATH']}",
+                    "FAILING": command,
+                },
+                timeout=30,
+            )
+
+    def test_a_failed_system_check_is_not_reported_as_a_missing_migration(self):
+        # A settings or check error fails every manage.py command that runs them.
+        result = self.release_with_failing("check|makemigrations")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("system checks failed", result.stderr)
+        self.assertNotIn(self.MISSING_MIGRATION, result.stderr)
+        self.assertNotIn("migrate: apply migrations", result.stdout)
+
+    def test_a_failed_migration_review_still_names_missing_migrations(self):
+        result = self.release_with_failing("makemigrations")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(self.MISSING_MIGRATION, result.stderr)
+        self.assertNotIn("migrate: apply migrations", result.stdout)
+
+
+class LocalTrialSettingsCheckTests(SimpleTestCase):
+    CONSOLE = "django.core.mail.backends.console.EmailBackend"
+
+    def ids(self, **overrides):
+        with override_settings(DEBUG=False, **overrides):
+            return [error.id for error in _local_trial_settings_check(None)]
+
+    def test_local_is_refused_for_a_host_off_this_machine(self):
+        self.assertEqual(
+            self.ids(DJANGO_ENV="local", ALLOWED_HOSTS=["shop.example.com"]),
+            ["ops.E003"],
+        )
+
+    def test_local_on_loopback_with_console_mail_is_allowed(self):
+        self.assertEqual(
+            self.ids(
+                DJANGO_ENV="local",
+                ALLOWED_HOSTS=["localhost", "127.0.0.1"],
+                EMAIL_BACKEND=self.CONSOLE,
+            ),
+            [],
+        )
+
+    def test_console_mail_is_refused_in_production(self):
+        self.assertEqual(
+            self.ids(
+                DJANGO_ENV="production",
+                ALLOWED_HOSTS=["shop.example.com"],
+                EMAIL_BACKEND=self.CONSOLE,
+            ),
+            ["ops.E004"],
+        )
 
 
 class SingleMigratePathTests(SimpleTestCase):

@@ -1038,8 +1038,13 @@ because it is a host path the *script* needs before any container exists.
 One-time setup on the host:
 
 ```bash
-sudo install -d -o 10001 -g 10001 /srv/cartwright-store/backups   # the app's uid (backend/Dockerfile)
+sudo install -d -m 700 -o <cron-user> /srv/cartwright-store/backups
 ```
+
+The backup and drill containers run as the directory's owner, so dumps (mode
+0600) belong to that user. Do not make the directory root-owned or
+world-writable. A directory already owned by 10001 keeps working; `chown -R` it
+to the cron user if that user must read the dumps, e.g. for the off-server copy.
 
 The systemd-timer equivalent, if the host prefers timers, is the same script
 under a `.timer` unit (`OnCalendar=daily`, `Persistent=true` so a host that was
@@ -1106,12 +1111,14 @@ no credential is passed on any command line:
 
 ```bash
 cd /srv/cartwright-store
+umask 077
 dump="$BACKUP_DIR/cartwright-$(date -u +%Y%m%dT%H%M%SZ).dump"
 docker compose exec -T db sh -c \
   'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
   > "$dump"
 # then apply the same retention policy with the same code:
-docker compose run --rm -T -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
+docker compose run --rm -T --user "$(stat -c %u:%g "$BACKUP_DIR")" \
+  -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
   backend python manage.py backup_db --prune-only
 ```
 

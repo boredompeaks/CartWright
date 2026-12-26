@@ -1,11 +1,14 @@
 # Cartwright
 
-Cartwright is a headless commerce core: a monorepo with two deployables that
-ship independently through their own CI paths — a Django/DRF commerce API
-(accounts, catalog, session cart, orders, coupons, payments through a
-swappable provider, shipping, returns, audit) and a Next.js storefront on
-Cloudflare. The core is meant to be extended, not forked: storefronts and
-integrations sit on top of the API. Configuration is environment-driven
+Cartwright is a headless commerce core: a Django/DRF commerce API (accounts,
+catalog, session cart, orders, coupons, payments through a swappable provider,
+shipping, returns, audit) with its admin.
+
+**The core is what you deploy.** The Next.js storefront in `frontend/` is a
+reference client to read, copy or replace; the core runs without it.
+
+The core is meant to be extended, not forked: storefronts and integrations sit
+on top of the API. Configuration is environment-driven
 (`.env` at runtime; the `.env.example` files and `backend/.env.reference` document
 the keys); no secret or
 deployment URL lives in code.
@@ -18,7 +21,7 @@ deployment URL lives in code.
   API docs: the committed OpenAPI schema at `backend/docs/openapi.yaml`
   (staff-only live UI at `/api/v1/schema/swagger-ui/`); CI fails when the
   file no longer matches the generator output.
-- **`frontend/`** — Next.js 16 storefront deployed to Cloudflare. Start at
+- **`frontend/`** — reference storefront (Next.js 16). Start at
   `frontend/PLAN.md` (route map, API surface, money rules).
 - **`backend/docs/`** — the documentation ledger set (see
   [Documentation gates & ledgers](#documentation-gates--ledgers)).
@@ -37,7 +40,82 @@ deployment URL lives in code.
 | Async | Celery 5.6.3 worker + beat on Redis; client pinned redis 8.1.0 | `backend/requirements.lock`, `backend/config/celery.py` |
 | Cache/throttle | LocMem by default; Redis when `REDIS_URL` is declared (one knob: broker, result backend, DRF throttle cache) | `backend/.env.example`, `backend/config/settings.py` |
 | Static files | whitenoise, collected into the image at build time | `backend/Dockerfile` |
-| Storefront | Next.js 16 + OpenNext → Cloudflare Worker (`test.boredompeaks.me`) | `frontend/wrangler.jsonc` |
+| Reference storefront | Next.js 16 + OpenNext → Cloudflare Worker (`test.boredompeaks.me`) | `frontend/wrangler.jsonc` |
+
+## Install the core
+
+A trial on your own machine. Needs Docker with Compose, `openssl`, `curl` and a
+bash shell (Git Bash on Windows).
+
+```bash
+# from the repo root. .env is git-ignored; never commit it
+cp backend/.env.example .env
+
+# LOCAL TRIAL ONLY: plain HTTP, mail printed to the logs, throwaway secrets.
+# A later line wins over an earlier one with the same key.
+cat >> .env <<EOF
+DJANGO_ENV=local
+SECURE_SSL_REDIRECT=false
+SECURE_HSTS_SECONDS=0
+NUM_PROXIES=0
+EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
+DJANGO_SECRET_KEY=$(openssl rand -hex 32)
+POSTGRES_PASSWORD=$(openssl rand -hex 16)
+TOTP_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
+EOF
+
+bash scripts/release.sh                 # build, migrate, start the core
+curl http://localhost:8000/health/
+docker compose ps
+```
+
+`docker compose up` on its own never migrates the database; run
+`scripts/release.sh` for the first start and after every update.
+
+Admin sign-in needs a second factor. Create the superuser, then enroll it with
+the same username, and add the printed secret to an authenticator app:
+
+```bash
+docker compose exec backend python manage.py createsuperuser
+docker compose exec backend python manage.py enroll_superuser_mfa <username>
+```
+
+Sign in at `http://localhost:8000/admin/` with the password and the current
+code. The catalogue starts empty: add a product there. Other staff accounts
+enrol through `/api/v1/account/mfa/setup/` and `confirm/`
+(`backend/docs/openapi.yaml`).
+
+Customer verification and password-reset mails are printed by
+`docker compose logs backend worker`. Their links point at `FRONTEND_URL`, your
+storefront.
+
+For a real deployment, do not append the local block. Fill in the keys in
+`.env`, including SMTP, `SENTRY_DSN` and `ALERT_RECIPIENTS`, and keep
+`DJANGO_ENV=production`; see `backend/docs/deploy-runbook.md`.
+
+### Back up and check the backup
+
+As a normal (not root) user, from the repo root:
+
+```bash
+BACKUP_DIR="$HOME/cartwright-backups" ./scripts/backup.sh
+BACKUP_DIR="$HOME/cartwright-backups" ./scripts/restore-drill.sh
+```
+
+The directory is created private to you, and so are the dumps. The second
+command restores the newest dump into a temporary database and compares it with
+the counts taken at backup time. Scheduling, off-server copies and a real
+restore: `backend/docs/deploy-runbook.md` ("Backups").
+
+## Run the reference storefront (optional)
+
+With the core running, and Node 22:
+
+```bash
+# from frontend/
+npm install
+npm run dev        # http://localhost:3000
+```
 
 ## Local development
 
@@ -55,25 +133,6 @@ copy .env.example .env                          # app keys; settings loads .env 
 # PostgreSQL only and asserts the engine before it runs the suite.
 venv\Scripts\python manage.py migrate
 venv\Scripts\python manage.py runserver
-```
-
-### Whole stack with compose
-
-```powershell
-# from the repo root: create a root .env from the ENV CONTRACT comment at the
-# top of docker-compose.yml (placeholders only - it is git-ignored, never
-# commit it; scripts/release.sh refuses to run without it)
-docker compose up -d --build
-curl http://localhost:8000/health/
-docker compose ps
-```
-
-### Storefront
-
-```powershell
-# from frontend/
-npm install
-npm run dev
 ```
 
 ## Tests
@@ -126,7 +185,7 @@ start db and redis (health-gated) → migration review (fail-closed
 `makemigrations --check`) → migrate → collectstatic → recreate the backend
 and wait for `/health/` → recreate worker and beat on the released image.
 
-**Storefront** — `.github/workflows/frontend-deploy.yml` after a successful
+**Reference storefront** — `.github/workflows/frontend-deploy.yml` after a successful
 `frontend-tests` push run on `spec-comp`/`integration` or `main` that touches
 `frontend/**` or the workflow file itself: OpenNext build, then
 `wrangler deploy` to the Cloudflare worker. It is not part of

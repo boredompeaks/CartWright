@@ -1,4 +1,4 @@
-"""Deployment checks for the two alerting channels that fail closed (AUD-006).
+"""Deployment checks: alerting channels (AUD-006) and local-only settings.
 
 Registered from ``ops.apps.OpsConfig.ready``. A production-shaped boot with
 neither an error-tracking DSN nor an alert recipient currently looks healthy;
@@ -44,6 +44,9 @@ notifications.register_post_drain_hook(check_backup_age)
 # config would drag its model imports into every boot, and common/ is outside
 # this task's scope.
 _NON_PRODUCTION_ENVIRONMENTS = frozenset({"local", "ci"})
+# "testserver" is what the test runner appends to ALLOWED_HOSTS.
+_THIS_MACHINE_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "testserver"})
+_CONSOLE_EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
 
 
 def _production_shaped() -> bool:
@@ -88,6 +91,42 @@ def _alerting_configuration_check(app_configs, **kwargs):
                     "confirm the mail arrives."
                 ),
                 id="ops.E002",
+            )
+        )
+    return errors
+
+
+@register()
+def _local_trial_settings_check(app_configs, **kwargs):
+    """Stop a local-trial .env from being released as a real deployment."""
+    if settings.DEBUG:
+        return []
+
+    errors = []
+    if settings.DJANGO_ENV == "local" and (
+        set(settings.ALLOWED_HOSTS) - _THIS_MACHINE_HOSTS
+    ):
+        errors.append(
+            Error(
+                "DJANGO_ENV=local is only for a store reached on this machine, "
+                "but DJANGO_ALLOWED_HOSTS names other hosts.",
+                hint=(
+                    "For a real deployment set DJANGO_ENV=production and remove "
+                    "the local trial lines from .env (see README.md)."
+                ),
+                id="ops.E003",
+            )
+        )
+    if (
+        settings.DJANGO_ENV == "production"
+        and settings.EMAIL_BACKEND == _CONSOLE_EMAIL_BACKEND
+    ):
+        errors.append(
+            Error(
+                "EMAIL_BACKEND is the console backend in production: no mail is "
+                "sent and reset links are written to the logs.",
+                hint="Remove EMAIL_BACKEND from .env and set the EMAIL_* SMTP keys.",
+                id="ops.E004",
             )
         )
     return errors

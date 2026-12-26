@@ -34,3 +34,16 @@ select_release_topology() {  # <knob-name> <knob-value>
     COMPOSE_RUN_ARGS+=(--no-deps)
   fi
 }
+
+# The image's own user cannot write a host directory, so the one-shot container
+# runs as the directory's owner. Never as root: a root-owned directory keeps the
+# image user and the write is refused.
+run_as_owner_of() {  # <host-dir>
+  local owner
+  owner=$(stat -c '%u:%g' "$1" 2>/dev/null || stat -f '%u:%g' "$1")
+  if [ "${owner%%:*}" = 0 ]; then
+    printf '%s is owned by root; give it to the user who runs backups.\n' "$1" >&2
+  else
+    COMPOSE_RUN_ARGS+=(--user "$owner")
+  fi
+}

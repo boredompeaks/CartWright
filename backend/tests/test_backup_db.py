@@ -10,7 +10,7 @@ import unittest
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 from unittest.mock import MagicMock, patch
 
 from django import db
@@ -23,6 +23,7 @@ from ops.management.commands.backup_db import (
     DEFAULT_KEEP,
     PREFIX,
     SIGNATURES,
+    Command,
     backup_name,
     is_own_dump,
     pg_dump_binary,
@@ -1108,6 +1109,8 @@ class BackupScriptExecutionTests(SimpleTestCase):
         self.assertEqual(len(calls), 1, calls)
         self.assertIn("compose -f docker-compose.yml run --rm -T", calls[0])
         self.assertIn("backup_db", calls[0])
+        if os.name != "nt" and os.getuid() != 0:
+            self.assertIn(f"--user {os.getuid()}:{os.getgid()}", calls[0])
 
     def test_the_documented_invocation_hands_the_default_retention_to_the_command(self):
         completed, calls = self.run_the_documented_invocation()
@@ -1454,3 +1457,34 @@ class PgSnapshotStatementTimeoutTests(TransactionTestCase):
         finally:
             with connection.cursor() as cursor:
                 cursor.execute("RESET statement_timeout")
+
+
+class BackupOwnershipTests(SimpleTestCase):
+    def test_dump_and_manifest_are_readable_by_their_owner_only(self):
+        if os.name == "nt":
+            self.skipTest("POSIX file modes")
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        with TemporaryDirectory() as directory:
+
+            def dump(command, alias, config, engine, target):
+                path = target / "cartwright-20260101T000000Z.dump"
+                with open(path, "wb") as handle:
+                    handle.write(b"PGDMP")
+                return path, {"tables": {}, "foreign_keys": []}
+
+            def manifest(command, alias, destination, *rest):
+                path = Path(f"{destination}.manifest.json")
+                path.write_text("{}", encoding="utf-8")
+                return path
+
+            with (
+                patch.object(Command, "_dump", dump),
+                patch.object(Command, "_write_manifest", manifest),
+                patch.object(Command, "_record_success"),
+            ):
+                call_command("backup_db", output_dir=directory, stdout=io.StringIO())
+            modes = sorted(p.stat().st_mode & 0o777 for p in Path(directory).iterdir())
+        self.assertEqual(modes, [0o600, 0o600])
+        restored = os.umask(0o022)
+        self.assertEqual(restored, 0o022)

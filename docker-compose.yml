@@ -5,13 +5,13 @@
 # (later files win); the monitoring and test files are standalone.
 #
 # Orchestration: backend image, PostgreSQL, and the async substrate (Redis
-# broker, Celery worker, Celery beat). The storefront deploys separately
+# broker, Celery worker, Celery beat). The reference storefront is not part of it
 # (frontend-deploy.yml). env_file passes through the repo-root .env only:
 # backend/.env.example and backend/.env.reference document the keys, and a key from
 # .env.reference takes effect only once copied into .env.
 #
-# Local: docker compose up -d --build; then curl http://localhost:8000/health/
-# Release (migrations): scripts/release.sh - this file never migrates.
+# First start and every update: scripts/release.sh - this file never migrates.
+# Local trial: README.md, "Install the core".
 #
 # A non-debug boot refuses to start without DJANGO_ENV and CSRF_TRUSTED_ORIGINS
 # (compose fails closed on the latter). TLS hardening is ON with production
