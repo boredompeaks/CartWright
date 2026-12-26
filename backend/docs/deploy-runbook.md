@@ -1195,17 +1195,23 @@ so set retention on the far side. Regularly fetch a copy back and run
 ## Cash on delivery
 
 Off by default. To turn it on, set `COD_ENABLED=true` in the backend
-environment (`.env`) and restart the backend; `COD_MAX_ORDER_TOTAL` caps the
-order total. Turning it off again stops new COD orders only: orders already
-placed are still delivered, collected, cancelled, returned and refunded.
+environment (`.env`) and run `docker compose up -d backend`; a restart does not
+reload `.env`. `worker` and `beat` load the same file but do not use this
+setting. `COD_MAX_ORDER_TOTAL` caps the order total. Turning it off again stops
+new COD orders only: orders already placed are still delivered, collected,
+cancelled and returned.
+
+The gateway refund path refuses COD orders. Return COD money to the customer
+outside the store.
 
 A store that takes COD must record deliveries through its courier integration.
 A store without courier tracking should leave COD off for now.
 
 ## Refunds at the gateway
 
-Do not refund part of a payment in the gateway dashboard while its order is
-still unconfirmed. Wait until the order shows as confirmed, then refund.
+Do not refund an order in any amount, full or partial, before the store shows it
+as paid (`Paid at` is filled in). An earlier refund can be booked only after the
+payment is applied, so the order can still be confirmed and its stock sold.
 
 ## Variant-backfill migration (#121): pause catalogue/variant writes
 
