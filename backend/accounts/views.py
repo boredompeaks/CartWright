@@ -1569,9 +1569,16 @@ class MFAConfirmView(APIView):
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        device.confirmed_at = timezone.now()
-        device.enabled = True
-        device.save(update_fields=["confirmed_at", "enabled"])
+        # A setup that rotated the secret since the code matched wins.
+        with transaction.atomic():
+            row = TOTPDevice.objects.select_for_update().filter(pk=device.pk).first()
+            if row is None or row.secret != device.secret:
+                return Response(
+                    {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+                )
+            row.confirmed_at = timezone.now()
+            row.enabled = True
+            row.save(update_fields=["confirmed_at", "enabled"])
         return Response({"enabled": True})
 
 

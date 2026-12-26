@@ -92,11 +92,13 @@ class TOTPDevice(models.Model):
         # durable: a caller's rollback must not be able to erase a counted failure.
         with transaction.atomic(durable=True):
             user = lock_user(self.user)
-            row = type(self).objects.select_for_update().get(pk=self.pk)
+            row = type(self).objects.select_for_update().filter(pk=self.pk).first()
             now = timezone.now()
             # A secret rotated since `self` was read makes `counter` meaningless.
-            if row.secret != self.secret or (
-                row.locked_until is not None and row.locked_until > now
+            if (
+                row is None
+                or row.secret != self.secret
+                or (row.locked_until is not None and row.locked_until > now)
             ):
                 return None
             matched = counter is not None and row.advance_watermark(counter)

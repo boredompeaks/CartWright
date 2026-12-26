@@ -117,6 +117,22 @@ class EntryPointTests(LockoutCase):
         self.enroll(active=False)
         self.assert_limited(self.api_attempt("mfa/confirm", body=self.credentials()))
 
+    def test_confirm_does_not_enable_a_secret_rotated_after_the_code_matched(self):
+        self.enroll(active=False)
+        real_consume = TOTPDevice.consume_code
+
+        def rotate_after(device, code):
+            counter = real_consume(device, code)
+            TOTPDevice.objects.filter(pk=device.pk).update(
+                secret=totp.generate_secret()
+            )
+            return counter
+
+        with mock.patch.object(TOTPDevice, "consume_code", rotate_after):
+            res = self.post("mfa/confirm", {**self.credentials(), "code": right_code()})
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertFalse(TOTPDevice.objects.get().enabled)
+
     def test_a_new_setup_does_not_lift_the_lock(self):
         self.enroll(active=False)
         for _ in range(5):
@@ -229,6 +245,11 @@ class ConcurrencyTests(TransactionTestCase):
         for thread in threads:
             thread.join(timeout=20)
         self.assertEqual(results, [None] * len(codes))
+
+    def test_a_device_erased_since_it_was_read_is_refused(self):
+        device = self.device()
+        TOTPDevice.objects.all().delete()
+        self.assertIsNone(device.consume_code(right_code()))
 
     def test_parallel_wrong_codes_each_count(self):
         self.run_parallel([WRONG] * 4)
