@@ -1,5 +1,8 @@
+from datetime import timedelta
+
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
+from django.utils import timezone
 
 from accounts.fields import LegacyTolerantEncryptedCharField
 
@@ -10,6 +13,13 @@ from accounts.mfa_messages import (  # noqa: F401
     MFA_CODE_REQUIRED,
     MFA_ENROLLMENT_REQUIRED,
 )
+from common import totp
+from common.models import AuditEvent
+from orders.locking import lock_user
+
+MAX_FAILED_CODES = 5
+CODE_LOCKOUT = timedelta(minutes=15)
+MFA_LOCKED_EVENT = "auth.mfa_locked"
 
 
 class TOTPDevice(models.Model):
@@ -35,6 +45,9 @@ class TOTPDevice(models.Model):
     # NULL = never trusted = challenged every login.
     trusted_until = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    # db_default: the previous release inserts rows without these during a deploy.
+    failed_attempts = models.PositiveSmallIntegerField(default=0, db_default=0)
+    locked_until = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         verbose_name = "TOTP device"
@@ -63,6 +76,41 @@ class TOTPDevice(models.Model):
         if updated:
             self.last_used_counter = counter
         return bool(updated)
+
+    def consume_code(self, code):
+        """The only door for a submitted code: return the matched counter, or
+        None when it is wrong, already used, or the device is locked.
+        """
+        if code is None or code == "":
+            return None
+        counter = totp.verify_code(
+            self.secret,
+            code,
+            at_time=totp.now(),
+            last_used_counter=self.last_used_counter,
+        )
+        # durable: a caller's rollback must not be able to erase a counted failure.
+        with transaction.atomic(durable=True):
+            user = lock_user(self.user)
+            row = type(self).objects.select_for_update().get(pk=self.pk)
+            now = timezone.now()
+            # A secret rotated since `self` was read makes `counter` meaningless.
+            if row.secret != self.secret or (
+                row.locked_until is not None and row.locked_until > now
+            ):
+                return None
+            matched = counter is not None and row.advance_watermark(counter)
+            row.failed_attempts = 0 if matched else row.failed_attempts + 1
+            row.locked_until = None
+            if row.failed_attempts >= MAX_FAILED_CODES:
+                row.failed_attempts = 0
+                row.locked_until = now + CODE_LOCKOUT
+                AuditEvent.record(MFA_LOCKED_EVENT, actor=user)
+            row.save(update_fields=["failed_attempts", "locked_until"])
+        if not matched:
+            return None
+        self.last_used_counter = counter
+        return counter
 
     @classmethod
     def active_for(cls, user):

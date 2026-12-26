@@ -428,6 +428,19 @@ confirm re-enabling the factor. There is no bulk force-reset command, and
 step is per-user and coordinated out of band. That tooling gap is recorded
 here, not worked around with raw SQL.
 
+### 3e. Staff account locked after wrong MFA codes
+
+The lock lifts by itself after 15 minutes; prefer waiting. To lift it sooner,
+from `manage shell`:
+
+```python
+TOTPDevice.objects.filter(user__username="<name>").update(failed_attempts=0, locked_until=None)
+```
+
+(`from accounts.models import TOTPDevice`.) An `auth.mfa_locked` audit event the
+account owner cannot explain means their password or session is in other hands:
+reset the password first.
+
 ## 4. Verification (before declaring the incident closed)
 
 1. `GET /health/` → `status: ok`.
