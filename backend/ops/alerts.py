@@ -39,6 +39,7 @@ NOTIFICATION_INTENT_PERSIST_FAILURE = "notification_intent_persist_failure"
 NOTIFICATION_BACKLOG_LINE_LIMIT = 20
 STRANDED_CAPTURE = "stranded_capture"
 BACKUP_STALE = "backup_stale"
+SECOND_CAPTURE = "second_capture"
 
 # The audit trail is the record: every container reads it, and a restored dump
 # holds only successes older than itself. "staff." gives it an audit category.
@@ -249,6 +250,30 @@ def notify_stranded_capture(order_id, gateway_payment_id, resolution, reason):
         cooldown_key=(
             f"{STRANDED_CAPTURE}:{order_id}:{gateway_payment_id}:{resolution}"
         ),
+    )
+
+
+def notify_second_capture(order, extra_payment_id, amount):
+    """A second captured payment on one order; True when a mail left.
+
+    Trigger site: ``manage.py reconcile_payments``. Only ids and the amount go
+    out: no customer or card data.
+    """
+    if not _recipients():
+        return False
+    # Legacy rows have no order number; the id still finds them.
+    number = order.order_number or f"#{order.id}"
+    return _send(
+        SECOND_CAPTURE,
+        {
+            "order_id": order.id,
+            "order_number": number,
+            "bound_payment_id": order.razorpay_payment_id,
+            "extra_payment_id": extra_payment_id,
+            "amount": amount,
+        },
+        f"Order {number} was paid twice",
+        cooldown_key=f"{SECOND_CAPTURE}:{extra_payment_id}",
     )
 
 
