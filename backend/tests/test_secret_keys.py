@@ -103,6 +103,75 @@ class SecretKeyBootTests(SimpleTestCase):
         del unset["DJANGO_SECRET_KEY"]
         self.assert_refused(boot(unset), "")
 
+    def test_surrounding_space_does_not_count_toward_the_length(self):
+        key = secrets.token_hex(16)[:31]
+        self.assert_refused(boot(production_env(DJANGO_SECRET_KEY=f"  {key}  ")), key)
+
+    def test_a_quoted_or_extended_placeholder_is_refused(self):
+        placeholder = "change-me-to-a-long-random-string"
+        for key in (f'"{placeholder}"', f"{placeholder}-2026"):
+            with self.subTest(key=key):
+                self.assert_refused(boot(production_env(DJANGO_SECRET_KEY=key)), key)
+
+    def test_published_integration_secrets_are_refused(self):
+        published = {
+            "RAZORPAY_KEY_ID": "rzp_test_CI_DUMMY",
+            "RAZORPAY_KEY_SECRET": "TESTINGONLYSECRET-DO-NOT-USE",
+            "RAZORPAY_WEBHOOK_SECRET": "'TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE'",
+            "SHIPROCKET_WEBHOOK_TOKEN": "whsec",
+            "DELHIVERY_WEBHOOK_TOKEN": "whsec-dlh",
+            "ACCOUNT_CHALLENGE_SECRET": "canary-secret-2",
+        }
+        for name, value in published.items():
+            with self.subTest(name):
+                result = boot(production_env(**{name: value}))
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(f"{name} is an example", output)
+                self.assertNotIn(value, output)
+
+    def test_genuine_and_blank_integration_secrets_boot(self):
+        for env in (
+            {
+                "RAZORPAY_KEY_ID": "rzp_test_Xk3mP9qLr2TvB7",
+                "RAZORPAY_KEY_SECRET": secrets.token_hex(12),
+                "RAZORPAY_WEBHOOK_SECRET": "whsec_" + secrets.token_hex(16),
+                "SHIPROCKET_WEBHOOK_TOKEN": secrets.token_hex(16),
+            },
+            dict.fromkeys(
+                (
+                    "RAZORPAY_KEY_ID",
+                    "RAZORPAY_KEY_SECRET",
+                    "RAZORPAY_WEBHOOK_SECRET",
+                    "SHIPROCKET_WEBHOOK_TOKEN",
+                    "DELHIVERY_WEBHOOK_TOKEN",
+                    "ACCOUNT_CHALLENGE_SECRET",
+                ),
+                "",
+            ),
+        ):
+            with self.subTest(env=sorted(env)):
+                result = boot(production_env(**env))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_debug_in_production_is_refused_even_with_a_unique_key(self):
+        result = boot(production_env(DJANGO_DEBUG="true"))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("DJANGO_DEBUG=true", result.stderr)
+
+    def test_field_keys_need_five_distinct_bytes(self):
+        def key(pattern):
+            return base64.urlsafe_b64encode((pattern * 32)[:32]).decode("ascii")
+
+        four = key(bytes([1, 2, 3, 4]))
+        self.assert_refused(
+            boot(production_env(TOTP_ENCRYPTION_KEY=four)),
+            four,
+            setting="TOTP_ENCRYPTION_KEY",
+        )
+        result = boot(production_env(TOTP_ENCRYPTION_KEY=key(bytes([1, 2, 3, 4, 5]))))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_unique_key_of_32_characters_boots(self):
         result = boot(production_env(DJANGO_SECRET_KEY=secrets.token_hex(16)))
         self.assertEqual(result.returncode, 0, result.stderr)

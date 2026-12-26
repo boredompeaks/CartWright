@@ -62,15 +62,34 @@ DEBUG = os.getenv("DJANGO_DEBUG", "false").lower() == "true"
 THIS_MACHINE_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "testserver"})
 
 _DEVELOPMENT_SECRET_KEY = "unsafe-development-key-change-me"
-# Every key long enough to pass the length rule that this repository has published.
-_PUBLISHED_SECRET_KEYS = frozenset(
-    {
-        _DEVELOPMENT_SECRET_KEY,
-        "change-me-to-a-long-random-string",
-        "collectstatic-build-only-not-a-real-secret",
-        "label-transition-test-secret-key",
-    }
+# Example and test values this repository has published. A value containing a
+# marker is refused; a word is too short to match inside a real value.
+_PUBLISHED_MARKERS = (
+    "change-me",
+    "unsafe-development-key",
+    "not-a-real-secret",
+    "label-transition-test-secret",
+    "test-only-dummy",
+    "fake-adapter",
+    "ci-dummy",
+    "concurrency-secret",
+    "canary-secret",
+    "q-s3-challenge-secret",
+    "TESTINGONLY",
+    "uat-sink-only",
+    "whsec-dlh",
+    "whsec_matrix_secret",
+    "rzp_test_CI_DUMMY",
+    "rzp_test_CONCURRENCY",
 )
+_PUBLISHED_WORDS = frozenset(
+    {"whsec", "secret", "token-1", "rzp_test_abc", "rzp_live_abc", "rzp_live_x"}
+)
+
+
+def _is_published(value):
+    value = value.strip().strip("\"'")
+    return value in _PUBLISHED_WORDS or any(m in value for m in _PUBLISHED_MARKERS)
 
 
 def _allows_weak_secrets(debug, argv):
@@ -88,8 +107,8 @@ def _is_weak_secret_key(key):
     return (
         len(key) < 32
         or len(set(key)) < 5
-        or key in _PUBLISHED_SECRET_KEYS
-        or key.startswith("django-insecure-")
+        or _is_published(key)
+        or "django-insecure-" in key
     )
 
 
@@ -137,6 +156,11 @@ def _deployment_environment(debug):
 
 
 DJANGO_ENV = _deployment_environment(DEBUG)
+if DEBUG and DJANGO_ENV == "production":
+    raise ImproperlyConfigured(
+        "DJANGO_DEBUG=true with DJANGO_ENV=production would publish tracebacks "
+        "and settings. Set DJANGO_DEBUG=false."
+    )
 
 
 def _env_hosts(name, default, debug):
@@ -1864,6 +1888,22 @@ if (
         "TOTP_ENCRYPTION_KEY is a placeholder. Set a unique key, for example "
         "the output of: openssl rand -base64 32 | tr '+/' '-_'"
     )
+
+# Blank means "not configured" and stays allowed.
+if not _WEAK_SECRETS_ALLOWED:
+    for _name, _value in (
+        ("RAZORPAY_KEY_ID", RAZORPAY_KEY_ID),
+        ("RAZORPAY_KEY_SECRET", RAZORPAY_KEY_SECRET),
+        ("RAZORPAY_WEBHOOK_SECRET", RAZORPAY_WEBHOOK_SECRET),
+        ("SHIPROCKET_WEBHOOK_TOKEN", SHIPROCKET_WEBHOOK_TOKEN),
+        ("DELHIVERY_WEBHOOK_TOKEN", DELHIVERY_WEBHOOK_TOKEN),
+        ("ACCOUNT_CHALLENGE_SECRET", ACCOUNT_CHALLENGE_SECRET),
+    ):
+        if _is_published(_value or ""):
+            raise ImproperlyConfigured(
+                f"{_name} is an example or test value published in this "
+                "repository. Set your own, or leave it empty."
+            )
 
 CORS_ALLOW_CREDENTIALS = True
 

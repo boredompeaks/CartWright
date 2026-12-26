@@ -119,6 +119,7 @@ Skip the local trial step and fill in `.env`: your hosts and origins, SMTP,
 `SENTRY_DSN` and `ALERT_RECIPIENTS`, with `DJANGO_ENV=production`. `NUM_PROXIES`
 is the number of proxies in front (compose assumes 2). At 0 behind a proxy all
 customers share one rate limit. See `backend/docs/deploy-runbook.md`.
+Use strong database and Grafana passwords; Redis has none, so never publish it.
 
 **Required before taking real orders:** the payment gateway keys and the payment
 webhook ([how](INTEGRATION.md#payments-before-taking-real-orders)).
@@ -169,19 +170,24 @@ that used a shorter or example value no longer starts. Put a new one in `.env`
 
 A new key signs everyone out: access and refresh tokens, admin sessions,
 remembered MFA devices, and emailed verification and password-reset links stop
-working. Accounts, passwords, orders and MFA enrollments are kept, because
-`TOTP_ENCRYPTION_KEY` is separate. Do not change that one here.
+working. Accounts, passwords, orders, carts and MFA enrollments are kept, because
+`TOTP_ENCRYPTION_KEY` is separate. Change that one only as below.
 
-Only if you ran with `DJANGO_DEBUG=true` and no `TOTP_ENCRYPTION_KEY`, the MFA
-secrets are encrypted with a key derived from the old `DJANGO_SECRET_KEY`.
-Re-encrypt them when you change it, from `backend/`, with the new values
-already in the environment:
+### Replacing a blank or example `TOTP_ENCRYPTION_KEY`
+
+It encrypts the MFA secrets, so re-encrypt them **before** upgrading, on the
+running install. Back up first, then, from the repo root:
 
 ```bash
-export TOTP_ROTATION_OLD_KEY=$(OLD_SECRET='<old DJANGO_SECRET_KEY>' python -c 'import base64,hashlib,os; print(base64.urlsafe_b64encode(hashlib.sha256(b"cartwright-store/totp-encryption-key/v1:" + os.environ["OLD_SECRET"].encode()).digest()).decode())')
-export TOTP_ROTATION_NEW_KEY="$TOTP_ENCRYPTION_KEY"
-python manage.py rotate_totp_encryption_key --apply
+OLD=$(docker compose exec -T backend python manage.py shell -v0 -c 'from django.conf import settings; print(settings.TOTP_ENCRYPTION_KEY)')
+NEW=$(openssl rand -base64 32 | tr '+/' '-_')
+docker compose exec -e TOTP_ROTATION_OLD_KEY="$OLD" -e TOTP_ROTATION_NEW_KEY="$NEW" backend python manage.py rotate_totp_encryption_key --apply
+printf '\nTOTP_ENCRYPTION_KEY=%s\n' "$NEW" >> .env
 ```
+
+Then upgrade with the steps above. MFA sign-in fails between the rotation and
+the end of `release.sh`. A blank key means it was derived from
+`DJANGO_SECRET_KEY`, so do this before changing that one too.
 
 Rolling back: `backend/docs/deploy-runbook.md`.
 
