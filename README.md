@@ -1,11 +1,14 @@
 # Cartwright
 
-Cartwright is a headless commerce core: a monorepo with two deployables that
-ship independently through their own CI paths — a Django/DRF commerce API
-(accounts, catalog, session cart, orders, coupons, payments through a
-swappable provider, shipping, returns, audit) and a Next.js storefront on
-Cloudflare. The core is meant to be extended, not forked: storefronts and
-integrations sit on top of the API. Configuration is environment-driven
+Cartwright is a headless commerce core: a Django/DRF commerce API (accounts,
+catalog, session cart, orders, coupons, payments through a swappable provider,
+shipping, returns, audit) with its admin.
+
+**The core is what you deploy.** The Next.js storefront in `frontend/` is a
+reference client to read, copy or replace; the core runs without it.
+
+The core is meant to be extended, not forked: storefronts and integrations sit
+on top of the API. Configuration is environment-driven
 (`.env` at runtime; the `.env.example` files and `backend/.env.reference` document
 the keys); no secret or
 deployment URL lives in code.
@@ -18,7 +21,7 @@ deployment URL lives in code.
   API docs: the committed OpenAPI schema at `backend/docs/openapi.yaml`
   (staff-only live UI at `/api/v1/schema/swagger-ui/`); CI fails when the
   file no longer matches the generator output.
-- **`frontend/`** — Next.js 16 storefront deployed to Cloudflare. Start at
+- **`frontend/`** — reference storefront (Next.js 16). Start at
   `frontend/PLAN.md` (route map, API surface, money rules).
 - **`backend/docs/`** — the documentation ledger set (see
   [Documentation gates & ledgers](#documentation-gates--ledgers)).
@@ -37,7 +40,169 @@ deployment URL lives in code.
 | Async | Celery 5.6.3 worker + beat on Redis; client pinned redis 8.1.0 | `backend/requirements.lock`, `backend/config/celery.py` |
 | Cache/throttle | LocMem by default; Redis when `REDIS_URL` is declared (one knob: broker, result backend, DRF throttle cache) | `backend/.env.example`, `backend/config/settings.py` |
 | Static files | whitenoise, collected into the image at build time | `backend/Dockerfile` |
-| Storefront | Next.js 16 + OpenNext → Cloudflare Worker (`test.boredompeaks.me`) | `frontend/wrangler.jsonc` |
+| Reference storefront | Next.js 16 + OpenNext → Cloudflare Worker (`test.boredompeaks.me`) | `frontend/wrangler.jsonc` |
+
+## Install the core
+
+A trial on your own machine. Needs Docker with Compose, `openssl`, `curl` and a
+bash shell (Git Bash on Windows).
+
+```bash
+# from the repo root. .env is git-ignored; never commit it
+cp backend/.env.example .env
+
+# Secrets, for every install. A later line wins over an earlier one.
+cat >> .env <<EOF
+DJANGO_SECRET_KEY=$(openssl rand -hex 32)
+POSTGRES_PASSWORD=$(openssl rand -hex 16)
+TOTP_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
+EOF
+```
+
+**Local trial only**, on your own machine: plain HTTP, mail printed to the logs.
+A real deployment skips this step.
+
+```bash
+cat >> .env <<EOF
+DJANGO_ENV=local
+SECURE_SSL_REDIRECT=false
+SECURE_HSTS_SECONDS=0
+NUM_PROXIES=0
+EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
+EOF
+```
+
+Then, for both:
+
+```bash
+bash scripts/release.sh                 # build, migrate, start the core
+curl http://localhost:8000/health/
+docker compose ps
+```
+
+`docker compose up` on its own never migrates the database; run
+`scripts/release.sh` for the first start and after every update.
+
+Admin sign-in needs a second factor. Create the superuser, then enroll it with
+the same username, and add the printed secret to an authenticator app:
+
+```bash
+docker compose exec backend python manage.py createsuperuser
+docker compose exec backend python manage.py enroll_superuser_mfa <username>
+```
+
+Checkout needs a shipping method; this creates two, whose amounts you can
+change in the admin:
+
+```bash
+docker compose exec backend python manage.py seed_shipping_methods
+```
+
+Sign in at `http://localhost:8000/admin/` with the password and the current
+code. The catalogue starts empty: add a product, then give it stock by selecting
+it in the product list and running "Adjust stock". A product with two or more
+variants is stocked
+[through the API](INTEGRATION.md#staff-roles-and-variant-stock), by an account
+with the `inventory` or `admin` staff role.
+
+After changing `.env`, run `docker compose up -d` again. Other staff accounts
+enrol through `/api/v1/account/mfa/setup/` and `confirm/`
+(`backend/docs/openapi.yaml`).
+
+Customer verification and password-reset mails are printed by
+`docker compose logs backend worker`. Their links point at `FRONTEND_URL`, your
+storefront.
+
+### A real deployment
+
+Skip the local trial step and fill in `.env`: your hosts and origins, SMTP,
+`SENTRY_DSN` and `ALERT_RECIPIENTS`, with `DJANGO_ENV=production`. `NUM_PROXIES`
+is the number of proxies in front (compose assumes 2). At 0 behind a proxy all
+customers share one rate limit. See `backend/docs/deploy-runbook.md`.
+Use strong database and Grafana passwords; Redis has none, so never publish it.
+
+**Required before taking real orders:** the payment gateway keys, the payment
+webhook ([how](INTEGRATION.md#payments-before-taking-real-orders)), and SMTP with
+`ALERT_RECIPIENTS`; with either blank, staff get no payment alerts.
+
+Without a storefront, `INTEGRATION.md` shows
+[staff sign-in](INTEGRATION.md#staff-second-factor),
+[roles and variant stock](INTEGRATION.md#staff-roles-and-variant-stock) and
+[a guest order](INTEGRATION.md#a-guest-order) by API.
+
+### Back up and check the backup
+
+As a normal (not root) user, from the repo root:
+
+```bash
+BACKUP_DIR="$HOME/cartwright-backups" ./scripts/backup.sh
+BACKUP_DIR="$HOME/cartwright-backups" ./scripts/restore-drill.sh
+```
+
+The directory is created private to you, and so are the dumps. The second
+command restores the newest dump into a temporary database and compares it with
+the counts taken at backup time. Scheduling, off-server copies and a real
+restore: `backend/docs/deploy-runbook.md` ("Backups").
+
+## Upgrading
+
+From a source checkout, as a normal user:
+
+1. Pause catalogue and variant edits.
+2. `git fetch --tags && git checkout <version>`
+3. Back up (above), with the new version's script. The old containers keep running.
+4. `bash scripts/release.sh` - migrates before the new web code starts.
+5. `curl http://localhost:8000/health/`
+
+`docker compose up -d --build` skips the migrations. `release.sh` always builds
+from the checkout, even when `CARTWRIGHT_IMAGE` names a published image, so
+with a published image use the CLI (`pip install ./cli`) instead:
+
+```bash
+cartwright pull --tag <version>
+cartwright up --tag <version> --migrate
+docker compose exec backend python manage.py backfill_totp_encryption
+```
+
+### Replacing a placeholder secret key
+
+The app needs its own `DJANGO_SECRET_KEY` of 32 or more characters; an install
+that used a shorter or example value no longer starts. Put a new one in `.env`
+(`openssl rand -hex 32`) after the backup and before `release.sh`.
+
+A new key signs everyone out: access and refresh tokens, admin sessions,
+remembered MFA devices, and emailed verification and password-reset links stop
+working. Accounts, passwords, orders, carts and MFA enrollments are kept, because
+`TOTP_ENCRYPTION_KEY` is separate. Change that one only as below.
+
+### Replacing a blank or example `TOTP_ENCRYPTION_KEY`
+
+It encrypts the MFA secrets, so re-encrypt them **before** upgrading, on the
+running install. Back up first, then, from the repo root:
+
+```bash
+OLD=$(docker compose exec -T backend python manage.py shell -v0 -c 'from django.conf import settings; print(settings.TOTP_ENCRYPTION_KEY)')
+NEW=$(openssl rand -base64 32 | tr '+/' '-_')
+docker compose exec -e TOTP_ROTATION_OLD_KEY="$OLD" -e TOTP_ROTATION_NEW_KEY="$NEW" backend python manage.py rotate_totp_encryption_key --apply
+printf '\nTOTP_ENCRYPTION_KEY=%s\n' "$NEW" >> .env
+```
+
+Then upgrade with the steps above. MFA sign-in fails between the rotation and
+the end of `release.sh`. No staff member should enrol or reset MFA
+in that window. A blank key means it was derived from
+`DJANGO_SECRET_KEY`, so do this before changing that one too.
+
+Rolling back: `backend/docs/deploy-runbook.md`.
+
+## Run the reference storefront (optional)
+
+With the core running, and Node 22:
+
+```bash
+# from frontend/
+npm install
+npm run dev        # http://localhost:3000
+```
 
 ## Local development
 
@@ -48,6 +213,8 @@ deployment URL lives in code.
 python -m venv venv
 venv\Scripts\pip install -r requirements.lock   # pinned + hash-checked; CI installs the same file
 copy .env.example .env                          # app keys; settings loads .env through dotenv
+# Then either set DJANGO_SECRET_KEY and TOTP_ENCRYPTION_KEY, or, for debugging
+# on this machine only, DJANGO_DEBUG=true and DJANGO_ENV=local.
 # PostgreSQL is authoritative. Point DATABASE_URL at a reachable PG 17 -
 # for a host run that is your own container/instance with a published port
 # (the compose `db` service is reachable only on the compose network).
@@ -55,25 +222,6 @@ copy .env.example .env                          # app keys; settings loads .env 
 # PostgreSQL only and asserts the engine before it runs the suite.
 venv\Scripts\python manage.py migrate
 venv\Scripts\python manage.py runserver
-```
-
-### Whole stack with compose
-
-```powershell
-# from the repo root: create a root .env from the ENV CONTRACT comment at the
-# top of docker-compose.yml (placeholders only - it is git-ignored, never
-# commit it; scripts/release.sh refuses to run without it)
-docker compose up -d --build
-curl http://localhost:8000/health/
-docker compose ps
-```
-
-### Storefront
-
-```powershell
-# from frontend/
-npm install
-npm run dev
 ```
 
 ## Tests
@@ -126,7 +274,7 @@ start db and redis (health-gated) → migration review (fail-closed
 `makemigrations --check`) → migrate → collectstatic → recreate the backend
 and wait for `/health/` → recreate worker and beat on the released image.
 
-**Storefront** — `.github/workflows/frontend-deploy.yml` after a successful
+**Reference storefront** — `.github/workflows/frontend-deploy.yml` after a successful
 `frontend-tests` push run on `spec-comp`/`integration` or `main` that touches
 `frontend/**` or the workflow file itself: OpenNext build, then
 `wrangler deploy` to the Cloudflare worker. It is not part of
@@ -177,12 +325,13 @@ including the `:latest` policy.
 Pushing an annotated `vX.Y.Z` tag runs `.github/workflows/release.yml`, which
 publishes the image and creates the GitHub Release.
 
-The container is the product. `cartwright-cli` (PyPI `cartwright-cli`, command
-`cartwright`) is the thin launcher that pulls and runs a pinned image:
+The container is the product. `cartwright-cli` (command `cartwright`) is the
+thin launcher that pulls and runs a pinned image. It is not on PyPI; install it
+from the checkout, in a virtualenv:
 
 ```bash
-pip install cartwright-cli
-cartwright up --tag v0.1.0
+pip install ./cli
+cartwright up --tag <version>
 ```
 
 ## Integrating

@@ -4,7 +4,7 @@ Cartwright uses [Semantic Versioning](https://semver.org/) and tags releases
 `vMAJOR.MINOR.PATCH` (annotated tags, on the promoted commit).
 
 Distribution is two layers: the **container image** is the product, and
-**`cartwright-cli`** (PyPI) is the thin launcher that pulls and runs it. There
+**`cartwright-cli`** (`cli/`, not yet on PyPI) is the thin launcher that pulls and runs it. There
 is no SDK yet; see `INTEGRATION.md`.
 
 ## Version sources of truth

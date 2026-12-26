@@ -230,6 +230,14 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        # Dumps and manifests hold customer data: owner-only.
+        previous_umask = os.umask(0o077)
+        try:
+            self._run(options)
+        finally:
+            os.umask(previous_umask)
+
+    def _run(self, options):
         alias = options["database"]
         config = self._connection(alias)
         keep = options["keep"]

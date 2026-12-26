@@ -176,7 +176,7 @@ class IndiaPostDisabledTests(ApiTestCase):
 
 class IndiaPostBeatTests(SimpleTestCase):
     def test_default_beat_schedule_carries_no_tracking_poll(self):
-        env = {**os.environ, "DJANGO_DEBUG": "true"}
+        env = {**os.environ, "DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}
         for name in (
             "SHIPPING_PROVIDER_ADAPTERS",
             "SHIPROCKET_ENABLED",

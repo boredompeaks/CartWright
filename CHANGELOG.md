@@ -13,6 +13,7 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Changed
 
+- Require a unique secret key outside local use: the app no longer starts when `DJANGO_SECRET_KEY` is missing, shorter than 32 characters or a published value, or when `TOTP_ENCRYPTION_KEY`, a gateway or courier webhook secret or the challenge secret holds an example value, or when `DJANGO_DEBUG=true` in production. See "Upgrading" in `README.md`.
 - fix(ops): search is shed before cart and checkout. Waiting requests are served money, auth, cart, listing, then search; search never takes the last general slot unless it is the only one; no waiting request holds the last free thread; the default is 6 web threads; `ADMISSION_SEARCH_WAIT_MS` (0 to 600, default 250) is an optional override. The product listing retries one shed read and keeps the previous results meanwhile.
 - feat(ops): web and Celery concurrency size themselves from PostgreSQL's connection limits, cores and memory; `GUNICORN_*` and `CELERY_WORKER_CONCURRENCY` are optional overrides.
 - fix(ops): `migrate` waits at most 200 ms for a table lock and retries with backoff, so a release no longer stalls cart, checkout and catalogue behind a long query.

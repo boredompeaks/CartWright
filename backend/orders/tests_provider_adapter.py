@@ -792,6 +792,7 @@ class SettingsEnvTests(SimpleTestCase):
         env = {
             **os.environ,
             "DJANGO_DEBUG": "true",
+            "DJANGO_ENV": "local",
             "PAYMENT_PROVIDER_ADAPTER": "orders.tests_provider_adapter.FakeAdapter",
         }
         code = (
@@ -953,7 +954,7 @@ class WsgiPreflightTests(SimpleTestCase):
     """
 
     def _boot_wsgi(self, adapter_path):
-        env = {**os.environ, "DJANGO_DEBUG": "true"}
+        env = {**os.environ, "DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}
         env.pop("PAYMENT_PROVIDER_ADAPTER", None)
         if adapter_path is not None:
             env["PAYMENT_PROVIDER_ADAPTER"] = adapter_path
@@ -996,6 +997,7 @@ class WsgiPreflightTests(SimpleTestCase):
         env = {
             **os.environ,
             "DJANGO_DEBUG": "true",
+            "DJANGO_ENV": "local",
             "PAYMENT_PROVIDER_ADAPTER": "orders.provider.RazorpaAdapter",
         }
         code = (

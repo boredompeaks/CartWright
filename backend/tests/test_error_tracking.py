@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
+from cryptography.fernet import Fernet
 from django.test import SimpleTestCase
 
 import config.settings as config_settings
@@ -21,14 +23,14 @@ FAKE_DSN = "https://not-a-real-key@o0.ingest.us.example.invalid/0"
 
 # PRISTINE-13d2a: the fixed at-rest Fernet key a non-debug boot must carry
 # (urlsafe base64 of 32 "A" bytes), spread into the env shapes below.
-TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
+TOTP_ENV = {"TOTP_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii")}
 
 # The stub the "with a DSN" path is given instead of the real SDK. `init` is
 # recorded, never called through to a transport.
 STUB_INIT_CALLS = []
 
 PROD_BOOT_ENV = {
-    "DJANGO_SECRET_KEY": "x" * 50,
+    "DJANGO_SECRET_KEY": secrets.token_hex(32),
     "DJANGO_ENV": "production",
     "DJANGO_ALLOWED_HOSTS": "shop.example.test",
     "CSRF_TRUSTED_ORIGINS": "https://shop.example.test",
@@ -144,7 +146,7 @@ class ErrorTrackingInertWithoutADsnTests(SimpleTestCase):
             }
             env.update(
                 {
-                    "DJANGO_SECRET_KEY": "x" * 50,
+                    "DJANGO_SECRET_KEY": secrets.token_hex(32),
                     "DJANGO_ENV": "production",
                     "DJANGO_ALLOWED_HOSTS": "shop.example.test",
                     "CSRF_TRUSTED_ORIGINS": "https://shop.example.test",
@@ -192,7 +194,7 @@ class ErrorTrackingInertWithoutADsnTests(SimpleTestCase):
         )
         res = run_settings_import(
             {
-                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_SECRET_KEY": secrets.token_hex(32),
                 "DJANGO_ENV": "staging",
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "example.test",

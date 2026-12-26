@@ -21,10 +21,6 @@ show_missing = true
 exclude_lines =
     pragma: no cover
     if TYPE_CHECKING:
-    # Guard below runs in a subprocess (tests/test_settings_security.py), so
-    # in-process coverage cannot see it. Quote-agnostic: ruff normalizes
-    # strings to double quotes, and a missed pattern becomes a coverage miss.
-    if not DEBUG and not os.getenv\(["']DJANGO_SECRET_KEY["']\)
 
 [html]
 directory = htmlcov
