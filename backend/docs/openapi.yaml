@@ -701,7 +701,7 @@ paths:
         this call re-proves the factor with a FRESH code. That second proof is
         deliberate: a stolen session must not be able to convert itself into
         thirty days of challenge-free logins, and the fresh code goes through
-        the same replay-guarded ``_consume_code`` as every other code, so
+        the same ``TOTPDevice.consume_code`` as every other code, so
         granting trust spends a one-time code exactly once.
 
         Gated and throttled exactly like its siblings (IsMfaRequired, 'auth'),
@@ -4068,12 +4068,9 @@ components:
         user with no confirmed device is blocked at login (mandatory means
         mandatory) with the enrollment path named in the message.
 
-        SPEC-20-8: the ONLY change to the rule above is the guard around it —
-        a device the user explicitly trusted, whose TTL has not lapsed, and that
-        this very request is coming from, skips the challenge. Everything inside
-        that guard (require a code, verify, consume the replay counter) is
-        byte-for-byte the pre-SPEC-20-8 code path, so an untrusted device cannot
-        be made to skip a code, and trust can never make a code replayable.
+        A device the user explicitly trusted skips the challenge
+        (:func:`accounts.mfa_trust.is_trusted_device`); otherwise the code goes
+        through :meth:`TOTPDevice.consume_code`.
       properties:
         totp:
           type: string

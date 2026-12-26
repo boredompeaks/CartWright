@@ -61,7 +61,6 @@ from accounts import mfa_trust
 from accounts.admin import ADMIN_LOGIN_THROTTLE_MESSAGE, AdminLoginThrottle
 from accounts.models import TOTPDevice
 from accounts.serializers import StorefrontTokenObtainPairSerializer
-from accounts.views import _consume_code
 from common import permissions as common_permissions
 from common import qr, totp
 from common.models import AuditEvent
@@ -2065,7 +2064,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
         def consume_from_thread():
             try:
                 fresh = TOTPDevice.objects.get(pk=device.pk)
-                outcome = _consume_code(fresh, code)
+                outcome = fresh.consume_code(code)
                 results.append(outcome)
                 pairs.append((fresh, outcome))
             except Exception as exc:  # surfaced by the assertion below
@@ -2095,7 +2094,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
                 )
             else:
                 stale_pair = [TOTPDevice.objects.get(pk=device.pk) for _ in range(2)]
-                pairs = [(stale, _consume_code(stale, code)) for stale in stale_pair]
+                pairs = [(stale, stale.consume_code(code)) for stale in stale_pair]
                 results = [outcome for _, outcome in pairs]
 
             self.assertEqual(results.count(race_counter), 1, results)
@@ -2107,23 +2106,23 @@ class TOTPConsumeRaceTests(TransactionTestCase):
 
             # Blind probes: replay and wrong code rejected, watermark unmoved.
             fresh = TOTPDevice.objects.get(pk=device.pk)
-            self.assertIsNone(_consume_code(fresh, code))
+            self.assertIsNone(fresh.consume_code(code))
             fresh = TOTPDevice.objects.get(pk=device.pk)
             wrong = totp.hotp(device.secret, race_counter + 5)
-            self.assertIsNone(_consume_code(fresh, wrong))
+            self.assertIsNone(fresh.consume_code(wrong))
             device.refresh_from_db()
             self.assertEqual(device.last_used_counter, race_counter)
 
             # Other device unaffected: its own code still consumes once.
             other_code = totp.hotp(other.secret, race_counter)
             fresh_other = TOTPDevice.objects.get(pk=other.pk)
-            self.assertEqual(_consume_code(fresh_other, other_code), race_counter)
+            self.assertEqual(fresh_other.consume_code(other_code), race_counter)
 
         # Watermark monotonic: the next step's code advances it, never back.
         with mock.patch.object(totp, "now", return_value=at_time + totp.STEP):
             next_code = totp.hotp(device.secret, race_counter + 1)
             fresh = TOTPDevice.objects.get(pk=device.pk)
-            self.assertEqual(_consume_code(fresh, next_code), race_counter + 1)
+            self.assertEqual(fresh.consume_code(next_code), race_counter + 1)
             device.refresh_from_db()
             self.assertEqual(device.last_used_counter, race_counter + 1)
 
