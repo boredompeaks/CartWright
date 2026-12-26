@@ -2,6 +2,8 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import tomllib
 from pathlib import Path
 
 import yaml
+from cryptography.fernet import Fernet
 from django.test import SimpleTestCase, override_settings
 from dotenv import dotenv_values
 
@@ -79,9 +82,8 @@ NON_DEBUG_REQUIRED_KEYS = (
     "TOTP_ENCRYPTION_KEY",
 )
 
-# Fixed at-rest Fernet key every non-debug boot must carry (urlsafe base64 of
-# 32 "A" bytes), never a deployment's key; shared by the boot env below.
-TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
+# Generated per run: a literal here would be a published key.
+TOTP_ENV = {"TOTP_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii")}
 
 # Inert placeholders for the two alerting channels the production guard
 # requires; shared so literals cannot drift, sending no event or mail.
@@ -94,7 +96,7 @@ INERT_ALERTING_ENV = {
 def production_boot_env(workdir, database_name="runtime.sqlite3", **overrides):
     """Production-shaped boot env shared by the compose and TLS contracts."""
     env = {
-        "DJANGO_SECRET_KEY": "x" * 50,
+        "DJANGO_SECRET_KEY": secrets.token_hex(32),
         "DJANGO_DEBUG": "false",
         "DJANGO_ENV": "production",
         "DJANGO_ALLOWED_HOSTS": "shop.example.test",
@@ -121,8 +123,7 @@ RUNTIME_BOOT_SNIPPET = (
 )
 
 
-def dockerfile_build_env():
-    """Parsed out of the Dockerfile, not restated, so a pin cannot agree with a stale copy of the RUN line."""
+def dockerfile_collectstatic_layer():
     logical, buffer = [], ""
     for raw in read("backend/Dockerfile").splitlines():
         line = raw.rstrip()
@@ -135,12 +136,32 @@ def dockerfile_build_env():
         line for line in logical if line.startswith("RUN ") and "collectstatic" in line
     ]
     assert len(layers) == 1, f"expected one collectstatic layer, got {layers}"
+    return layers[0]
+
+
+def dockerfile_build_tokens():
     env = {}
-    for token in layers[0].split()[1:]:
+    for token in shlex.split(dockerfile_collectstatic_layer())[1:]:
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
             break
         key, _, value = token.partition("=")
         env[key] = value
+    return env
+
+
+def dockerfile_build_env():
+    """Parsed out of the Dockerfile, not restated, so a pin cannot agree with a stale copy of the RUN line."""
+    env = dockerfile_build_tokens()
+    path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
+    for key, value in env.items():
+        if value.startswith("$("):
+            env[key] = subprocess.run(
+                ["sh", "-c", f'printf %s "{value}"'],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={"PATH": path},
+            ).stdout
     return env
 
 
@@ -882,7 +903,9 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
         )
 
     def test_build_layer_bakes_no_secret_and_names_no_real_database(self):
-        self.assertIn("not-a-real-secret", self.build_env["DJANGO_SECRET_KEY"])
+        tokens = dockerfile_build_tokens()
+        for key in ("DJANGO_SECRET_KEY", "TOTP_ENCRYPTION_KEY"):
+            self.assertTrue(tokens[key].startswith("$("), f"{key} is a literal")
         database_url = self.build_env["DATABASE_URL"]
         self.assertTrue(database_url.startswith("sqlite:///"), database_url)
         self.assertNotIn("@", database_url)
@@ -1401,7 +1424,7 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         )
         res = run_settings_import(
             {
-                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_SECRET_KEY": secrets.token_hex(32),
                 "DJANGO_ENV": "production",
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "shop.example.test",
@@ -1426,7 +1449,9 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
             "print('HSTS', s.SECURE_HSTS_SECONDS);"
             "print('PROXY_HEADER', s.SECURE_PROXY_SSL_HEADER)"
         )
-        res = run_settings_import({"DJANGO_DEBUG": "true"}, snippet=snippet)
+        res = run_settings_import(
+            {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}, snippet=snippet
+        )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("DEBUG True", res.stdout)
         self.assertIn("REDIRECT False", res.stdout)
@@ -1435,7 +1460,7 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
 
     def test_settings_defaults_are_untouched_by_the_deploy_layer(self):
         res = run_settings_import(
-            {"DJANGO_DEBUG": "true"},
+            {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"},
             snippet=(
                 "import config.settings as s;"
                 "print('REDIRECT', s.SECURE_SSL_REDIRECT);"
@@ -1525,6 +1550,7 @@ class ClientIpProxyContractTests(SimpleTestCase):
         res = run_settings_import(
             {
                 "DJANGO_DEBUG": "true",
+                "DJANGO_ENV": "local",
                 "NUM_PROXIES": self.compose_default("NUM_PROXIES"),
             },
             snippet=(
@@ -1630,7 +1656,7 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         )
         res = run_settings_import(
             {
-                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_SECRET_KEY": secrets.token_hex(32),
                 "DJANGO_ENV": "production",
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "shop.example.test",

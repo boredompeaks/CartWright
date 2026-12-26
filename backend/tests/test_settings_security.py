@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 import smtplib
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import unquote
 
+from cryptography.fernet import Fernet
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
@@ -27,9 +29,8 @@ from common.db_timeouts import option_settings
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
-# PRISTINE-13d2a: the fixed at-rest Fernet key a non-debug boot must carry
-# (urlsafe base64 of 32 "A" bytes), spread into the boot shapes below.
-_TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
+# Generated per run: a literal here would be a published key.
+_TOTP_ENV = {"TOTP_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii")}
 
 # A complete non-debug boot - the production shape. config.settings refuses to
 # import an incomplete one (SPEC-22-03 [R-22.3]): the secret key, a declared
@@ -37,7 +38,7 @@ _TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE
 # required. Every subprocess test that boots that shape starts from here, so
 # each missing key stays visible instead of hiding behind a harness default.
 _NON_DEBUG_ENV = {
-    "DJANGO_SECRET_KEY": "x" * 50,
+    "DJANGO_SECRET_KEY": secrets.token_hex(32),
     "DJANGO_ENV": "production",
     "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
     "DJANGO_ALLOWED_HOSTS": "example.test",
@@ -50,7 +51,7 @@ _NON_DEBUG_ENV = {
 
 _STAGING_ENV = {**_NON_DEBUG_ENV, "DJANGO_ENV": "staging"}
 
-_DEV_ENV = {"DJANGO_DEBUG": "true"}
+_DEV_ENV = {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}
 
 # config.settings calls load_dotenv() at import, so an untracked backend/.env has already injected these names; scrubbing by name keeps the child hermetic. Add a name here whenever a test pins a documented default for it.
 _LEAKED_ENV_NAMES = frozenset(
@@ -491,7 +492,7 @@ class SettingsGuardTests(SimpleTestCase):
         self.assertIn("IMPORT_OK", res.stdout)
 
     def test_debug_true_works_without_secret_key(self):
-        res = run_settings_import({"DJANGO_DEBUG": "true"})
+        res = run_settings_import(_DEV_ENV)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("IMPORT_OK", res.stdout)
 
@@ -511,13 +512,13 @@ class DevFrontendOriginTests(SimpleTestCase):
 
     def test_development_defaults_trust_both_loopback_spellings(self):
         expected = "['http://localhost:3000', 'http://127.0.0.1:3000']"
-        stdout = self._origins({"DJANGO_DEBUG": "true"})
+        stdout = self._origins(_DEV_ENV)
         self.assertIn(f"CORS {expected}", stdout)
         self.assertIn(f"CSRF {expected}", stdout)
 
     def test_an_explicit_origin_list_wins_and_is_stripped(self):
         overrides = {
-            "DJANGO_DEBUG": "true",
+            **_DEV_ENV,
             "CORS_ALLOWED_ORIGINS": " https://shop.example.test , ",
             "CSRF_TRUSTED_ORIGINS": " https://shop.example.test , https://admin.example.test ",
         }
@@ -885,7 +886,7 @@ class NonDebugFailClosedTests(SimpleTestCase):
         return {k: v for k, v in self._BASE.items() if k != key}
 
     _BASE = {
-        "DJANGO_SECRET_KEY": "x" * 50,
+        "DJANGO_SECRET_KEY": secrets.token_hex(32),
         "DJANGO_ENV": "production",
         "DATABASE_URL": "postgres://u:p@h:5432/db",
         "DJANGO_ALLOWED_HOSTS": "example.test",
@@ -971,25 +972,26 @@ class NonDebugFailClosedTests(SimpleTestCase):
         with self.assertRaises(ImproperlyConfigured) as caught:
             config_settings._databases_from_url("mysql://u:p@h/db", False)
         self.assertIn("mysql", str(caught.exception))
-        with self.assertRaises(ImproperlyConfigured) as caught:
-            config_settings._deployment_environment(False)
-        self.assertIn("DJANGO_ENV", str(caught.exception))
-        os.environ["DJANGO_ENV"] = "prod"
-        try:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DJANGO_ENV", None)
+            with self.assertRaises(ImproperlyConfigured) as caught:
+                config_settings._deployment_environment(False)
+            self.assertIn("DJANGO_ENV", str(caught.exception))
+            os.environ["DJANGO_ENV"] = "prod"
             with self.assertRaises(ImproperlyConfigured) as caught:
                 config_settings._deployment_environment(True)
             self.assertIn("'prod'", str(caught.exception))
             os.environ["DJANGO_ENV"] = "staging"
             self.assertEqual(config_settings._deployment_environment(True), "staging")
-        finally:
-            del os.environ["DJANGO_ENV"]
         for resolver in (
             lambda: config_settings._env_hosts("MISSING_HOSTS_TEST", "x", False),
             lambda: config_settings._env_hosts("MISSING_ORIGINS_TEST", "x", False),
         ):
             with self.assertRaises(ImproperlyConfigured):
                 resolver()
-        self.assertEqual(config_settings._deployment_environment(True), "local")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DJANGO_ENV", None)
+            self.assertEqual(config_settings._deployment_environment(True), "local")
         self.assertEqual(
             config_settings._env_hosts("MISSING_HOSTS_TEST", "localhost", True),
             ["localhost"],
@@ -1220,7 +1222,7 @@ class TransportHardeningTests(SimpleTestCase):
         # A plain-HTTP development boot keeps HSTS off: the browser must not pin
         # a scheme the dev server cannot serve.
         dev = run_settings_import(
-            {"DJANGO_DEBUG": "true"},
+            _DEV_ENV,
             snippet=(
                 "import config.settings as s; print('HSTS', s.SECURE_HSTS_SECONDS); print('REDIRECT', s.SECURE_SSL_REDIRECT)"
             ),
@@ -1427,7 +1429,7 @@ class TransportHardeningTests(SimpleTestCase):
 
     def test_cookie_secure_flags_follow_debug_for_local_dev(self):
         res = run_settings_import(
-            {"DJANGO_DEBUG": "true"},
+            _DEV_ENV,
             snippet=(
                 "import config.settings as s; "
                 "print('SESSIONSEC', s.SESSION_COOKIE_SECURE); "

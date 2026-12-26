@@ -15,6 +15,7 @@ uses for the DEBUG and DATABASE_URL guards.
 import base64
 import hashlib
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -55,11 +56,15 @@ def _fernet_round_trip(key: str, payload: bytes) -> bytes:
     return fernet.decrypt(fernet.encrypt(payload))
 
 
+# Generated per run: the boot refuses a published or single-byte key.
+BOOT_SECRET = secrets.token_hex(32)
+BOOT_KEY = Fernet.generate_key().decode("ascii")
+
 # A complete non-debug boot: the shape config.settings refuses to import when
 # any part is missing (SPEC-22-03). TOTP_ENCRYPTION_KEY is deliberately absent
 # from the base so each test adds it explicitly.
 _NON_DEBUG_ENV = {
-    "DJANGO_SECRET_KEY": "x" * 50,
+    "DJANGO_SECRET_KEY": BOOT_SECRET,
     "DJANGO_ENV": "production",
     "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
     "DJANGO_ALLOWED_HOSTS": "example.test",
@@ -193,10 +198,10 @@ class SettingsBootTests(SimpleTestCase):
 
     def test_a_non_debug_boot_resolves_a_supplied_key(self):
         res = run_settings_boot(
-            {**_NON_DEBUG_ENV, "TOTP_ENCRYPTION_KEY": KEY},
+            {**_NON_DEBUG_ENV, "TOTP_ENCRYPTION_KEY": BOOT_KEY},
             snippet=(
                 "import config.settings as s; "
-                f"print('KEY', s.TOTP_ENCRYPTION_KEY == {KEY!r})"
+                f"print('KEY', s.TOTP_ENCRYPTION_KEY == {BOOT_KEY!r})"
             ),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -211,7 +216,7 @@ class SettingsBootTests(SimpleTestCase):
             ),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        expected = config_settings._derive_development_totp_key("x" * 50)
+        expected = config_settings._derive_development_totp_key(BOOT_SECRET)
         self.assertIn(f"KEY {expected}", res.stdout)
 
 

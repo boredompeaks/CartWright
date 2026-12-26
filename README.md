@@ -138,6 +138,28 @@ cartwright pull --tag <version>
 cartwright up --tag <version> --migrate
 ```
 
+### Replacing a placeholder secret key
+
+The app needs its own `DJANGO_SECRET_KEY` of 32 or more characters; an install
+that used a shorter or example value no longer starts. Put a new one in `.env`
+(`openssl rand -hex 32`), then run `bash scripts/release.sh`.
+
+A new key signs everyone out: access and refresh tokens, admin sessions,
+remembered MFA devices, and emailed verification and password-reset links stop
+working. Accounts, passwords, orders and MFA enrollments are kept, because
+`TOTP_ENCRYPTION_KEY` is separate. Do not change that one here.
+
+Only if you ran with `DJANGO_DEBUG=true` and no `TOTP_ENCRYPTION_KEY`, the MFA
+secrets are encrypted with a key derived from the old `DJANGO_SECRET_KEY`.
+Re-encrypt them when you change it, from `backend/`, with the new values
+already in the environment:
+
+```bash
+export TOTP_ROTATION_OLD_KEY=$(OLD_SECRET='<old DJANGO_SECRET_KEY>' python -c 'import base64,hashlib,os; print(base64.urlsafe_b64encode(hashlib.sha256(b"cartwright-store/totp-encryption-key/v1:" + os.environ["OLD_SECRET"].encode()).digest()).decode())')
+export TOTP_ROTATION_NEW_KEY="$TOTP_ENCRYPTION_KEY"
+python manage.py rotate_totp_encryption_key --apply
+```
+
 Rolling back: `backend/docs/deploy-runbook.md`.
 
 ## Run the reference storefront (optional)
@@ -159,6 +181,8 @@ npm run dev        # http://localhost:3000
 python -m venv venv
 venv\Scripts\pip install -r requirements.lock   # pinned + hash-checked; CI installs the same file
 copy .env.example .env                          # app keys; settings loads .env through dotenv
+# Then either set DJANGO_SECRET_KEY and TOTP_ENCRYPTION_KEY, or, for debugging
+# on this machine only, DJANGO_DEBUG=true and DJANGO_ENV=local.
 # PostgreSQL is authoritative. Point DATABASE_URL at a reachable PG 17 -
 # for a host run that is your own container/instance with a published port
 # (the compose `db` service is reachable only on the compose network).

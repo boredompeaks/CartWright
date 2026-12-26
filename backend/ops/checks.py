@@ -44,8 +44,6 @@ notifications.register_post_drain_hook(check_backup_age)
 # config would drag its model imports into every boot, and common/ is outside
 # this task's scope.
 _NON_PRODUCTION_ENVIRONMENTS = frozenset({"local", "ci"})
-# "testserver" is what the test runner appends to ALLOWED_HOSTS.
-_THIS_MACHINE_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "testserver"})
 _CONSOLE_EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
 
 
@@ -104,7 +102,7 @@ def _local_trial_settings_check(app_configs, **kwargs):
 
     errors = []
     if settings.DJANGO_ENV == "local" and (
-        set(settings.ALLOWED_HOSTS) - _THIS_MACHINE_HOSTS
+        set(settings.ALLOWED_HOSTS) - settings.THIS_MACHINE_HOSTS
     ):
         errors.append(
             Error(

@@ -915,7 +915,7 @@ class WsgiShippingPreflightTests(SimpleTestCase):
     """A direct WSGI boot must refuse a bogus shipping adapter (orders parity)."""
 
     def _boot_wsgi(self, adapters_env):
-        env = {**os.environ, "DJANGO_DEBUG": "true"}
+        env = {**os.environ, "DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}
         env.pop("SHIPPING_PROVIDER_ADAPTERS", None)
         env.pop("PAYMENT_PROVIDER_ADAPTER", None)
         if adapters_env is not None:

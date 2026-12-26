@@ -58,9 +58,8 @@ COPY . ./
 #   DJANGO_ENV=ci             a build layer is not a deployment; the runtime
 #                             environment is injected by compose (or the
 #                             platform's env), never inherited from here
-#   DJANGO_SECRET_KEY         a fixed non-secret placeholder, and NOT the key
-#                             the container runs with - that comes from the
-#                             environment as DJANGO_SECRET_KEY at runtime
+#   DJANGO_SECRET_KEY,        generated for this layer alone and discarded; the
+#   TOTP_ENCRYPTION_KEY       runtime keys come from the environment
 #   DATABASE_URL              a throwaway sqlite path under /tmp that nothing
 #                             creates or reads: collectstatic opens no
 #                             connection, but the guard cannot know that, and
@@ -69,22 +68,16 @@ COPY . ./
 #   DJANGO_ALLOWED_HOSTS /    the localhost values the guard would otherwise
 #   CSRF_TRUSTED_ORIGINS      refuse outright; no request is ever served
 #                             while the image is being built
-#   TOTP_ENCRYPTION_KEY       a build-only placeholder (urlsafe base64 of 32
-#                             zero-value bytes) that decrypts nothing, and NOT
-#                             a deployment's key: the at-rest guard refuses a
-#                             non-debug boot without one (PRISTINE-13d2a), and
-#                             this layer is one. The runtime container gets the
-#                             real key from compose/the platform.
 # backend/tests/test_deployment_contract.py pins this layer by parsing it out
 # of this file and booting the app with exactly this env, and by refusing
 # again when any one key is dropped.
 RUN DJANGO_DEBUG=false \
     DJANGO_ENV=ci \
-    DJANGO_SECRET_KEY=collectstatic-build-only-not-a-real-secret \
+    DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')" \
     DJANGO_ALLOWED_HOSTS=localhost \
     CSRF_TRUSTED_ORIGINS=http://localhost:3000 \
     DATABASE_URL=sqlite:////tmp/build.sqlite3 \
-    TOTP_ENCRYPTION_KEY=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE= \
+    TOTP_ENCRYPTION_KEY="$(python -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')" \
     DJANGO_STATIC_ROOT=/app/staticfiles \
     python manage.py collectstatic --noinput
 

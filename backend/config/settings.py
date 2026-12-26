@@ -49,14 +49,61 @@ RAZORPAY_WEBHOOK_SECRET = (os.getenv("RAZORPAY_WEBHOOK_SECRET") or "").strip()
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "unsafe-development-key-change-me")
+def _host_list(raw):
+    """Split a comma-separated host/origin list, tolerating padding and blanks;
+    an untrimmed entry would match nothing."""
+    return [entry.strip() for entry in raw.split(",") if entry.strip()]
 
-# Fails CLOSED: an absent DJANGO_DEBUG means DEBUG=False, so an unconfigured
-# deployment lands hardened and must set a real DJANGO_SECRET_KEY.
+
+# Fails CLOSED: an absent DJANGO_DEBUG means DEBUG=False.
 DEBUG = os.getenv("DJANGO_DEBUG", "false").lower() == "true"
 
-if not DEBUG and not os.getenv("DJANGO_SECRET_KEY"):
-    raise RuntimeError("DJANGO_SECRET_KEY must be set when DJANGO_DEBUG is false.")
+# "testserver" is what the test runner appends to ALLOWED_HOSTS.
+THIS_MACHINE_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "testserver"})
+
+_DEVELOPMENT_SECRET_KEY = "unsafe-development-key-change-me"
+# Every key long enough to pass the length rule that this repository has published.
+_PUBLISHED_SECRET_KEYS = frozenset(
+    {
+        _DEVELOPMENT_SECRET_KEY,
+        "change-me-to-a-long-random-string",
+        "collectstatic-build-only-not-a-real-secret",
+        "label-transition-test-secret-key",
+    }
+)
+
+
+def _allows_weak_secrets(debug, argv):
+    """A test run, or a debug boot that declares local/ci and names only this
+    machine. Nothing left unset grants it."""
+    if argv[1:2] == ["test"]:
+        return True
+    declared = (os.getenv("DJANGO_ENV") or "").strip().lower()
+    hosts = _host_list(os.getenv("DJANGO_ALLOWED_HOSTS") or "localhost")
+    return debug and declared in {"local", "ci"} and set(hosts) <= THIS_MACHINE_HOSTS
+
+
+def _is_weak_secret_key(key):
+    key = key.strip()
+    return (
+        len(key) < 32
+        or len(set(key)) < 5
+        or key in _PUBLISHED_SECRET_KEYS
+        or key.startswith("django-insecure-")
+    )
+
+
+_WEAK_SECRETS_ALLOWED = _allows_weak_secrets(DEBUG, sys.argv)
+
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY") or ""
+if _WEAK_SECRETS_ALLOWED:
+    SECRET_KEY = SECRET_KEY or _DEVELOPMENT_SECRET_KEY
+elif _is_weak_secret_key(SECRET_KEY):
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY is missing, shorter than 32 characters, or a "
+        "placeholder. Set a unique key, for example the output of: "
+        "openssl rand -hex 32"
+    )
 
 
 # The environment this deployment separates itself from; declared, validated and
@@ -90,12 +137,6 @@ def _deployment_environment(debug):
 
 
 DJANGO_ENV = _deployment_environment(DEBUG)
-
-
-def _host_list(raw):
-    """Split a comma-separated host/origin list, tolerating padding and blanks;
-    an untrimmed entry would match nothing."""
-    return [entry.strip() for entry in raw.split(",") if entry.strip()]
 
 
 def _env_hosts(name, default, debug):
@@ -1799,6 +1840,15 @@ TOTP_ENCRYPTION_KEY = _totp_encryption_key(
     DEBUG,
     _is_test_run(),
 )
+# A key of near-identical bytes is a placeholder, never 32 random ones.
+if (
+    not _WEAK_SECRETS_ALLOWED
+    and len(set(base64.urlsafe_b64decode(TOTP_ENCRYPTION_KEY))) < 5
+):
+    raise ImproperlyConfigured(
+        "TOTP_ENCRYPTION_KEY is a placeholder. Set a unique key, for example "
+        "the output of: openssl rand -base64 32 | tr '+/' '-_'"
+    )
 
 CORS_ALLOW_CREDENTIALS = True
 
