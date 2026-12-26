@@ -12,6 +12,7 @@ on:
       - "backend/config/settings.py"
       - "backend/requirements*"
       - "scripts/init.sh"
+      - "backend/ops/management/commands/seed_shipping_methods.py"
       - "scripts/release.sh"
       - ".gitattributes"
       - ".github/workflows/install-smoke.yml"
