@@ -96,7 +96,7 @@ without an `Idempotency-Key` is refused 400 before any order work
 
 Owner sign-off:
 
-Verify: `python backend/manage.py test orders.tests_provider_verify orders.tests_guest_claim orders.test_idempotency`
+Verify: `python backend/manage.py test orders.tests_provider_verify orders.tests_guest_claim orders.test_idempotency.GuestIdempotencyReplayTests`
 (PostgreSQL leg required — the concurrency pins skip without it).
 
 ## 4. Recovery operations — NOT-MET (one item open)
