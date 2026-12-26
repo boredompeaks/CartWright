@@ -82,15 +82,12 @@ services:
       # False).
       DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
       DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
-      # The web process is also a Celery PRODUCER (enqueued shipping
-      # bookings): without a broker default its .delay() would target
-      # redis://localhost (settings fallback) inside this container and
-      # strand jobs. The default chains CELERY_BROKER_URL -> REDIS_URL ->
-      # bundled redis, mirroring settings/worker precedence, so an
-      # operator setting only REDIS_URL still reaches the worker's queue.
-      # Broker only -- REDIS_URL itself deliberately stays unset here so
-      # the throttle cache keeps its LocMem independence above.
+      # Web queues jobs, so it needs the broker AND the result backend: without
+      # either, settings.py falls back to redis://localhost and the publish
+      # fails. Not REDIS_URL: unset, web keeps its cache in memory and serves
+      # while redis is down; set in .env, it shares rate limits across workers.
       CELERY_BROKER_URL: "${CELERY_BROKER_URL:-${REDIS_URL:-redis://redis:6379/0}}"
+      CELERY_RESULT_BACKEND: "${CELERY_RESULT_BACKEND:-${REDIS_URL:-redis://redis:6379/0}}"
       # Static files live inside the image; whitenoise serves them.
       DJANGO_STATIC_ROOT: /app/staticfiles
       # Non-debug boot guards: without both keys the image refuses to import
@@ -219,9 +216,7 @@ services:
       DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       # Defaulted HERE because settings.py falls back to redis://localhost,
       # which inside a container is the container itself - a worker would fail
-      # every publish. A .env value overrides it. backend deliberately gets no
-      # such default: without REDIS_URL it serves on LocMemCache, keeping web
-      # independent of redis' lifecycle.
+      # every publish. A .env value overrides it.
       REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
       # Celery imports the same settings, so it needs the same boot-guard keys.
       DJANGO_ENV: "${DJANGO_ENV:-production}"
