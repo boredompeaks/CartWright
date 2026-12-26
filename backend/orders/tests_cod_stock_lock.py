@@ -11,14 +11,14 @@ from django.test import TransactionTestCase, override_settings, tag
 from rest_framework.test import APIClient
 
 from common.testing import ApiSettings, ApiTestCase
-from orders.models import Order
+from orders.models import Coupon, Order
 from products.models import (
     Product,
     ProductVariant,
     StockMovement,
     StockReservation,
 )
-from shipping.lifecycle import append_carrier_scan
+from shipping.lifecycle import append_carrier_scan, lock_for_cod_delivery
 from shipping.models import Shipment, ShippingProvider
 from shipping.provider import CarrierScan
 from shipping.tasks import poll_shipment_tracking
@@ -46,6 +46,7 @@ class _NoCarrierCalls:
     SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
 )
 class CodStockLockTests(TransactionTestCase):
+    make_coupon = ApiTestCase.make_coupon
     make_product = ApiTestCase.make_product
     make_variant = ApiTestCase.make_variant
     seed_session_cart = ApiTestCase.seed_session_cart
@@ -59,12 +60,15 @@ class CodStockLockTests(TransactionTestCase):
         cache.clear()
         self.product = self.make_product(name="Last Attar", stock=1)
 
-    def _parcel(self, *products, code="shiprocket"):
+    def _parcel(self, *products, code="shiprocket", **payload):
         products = products or (self.product,)
         client = APIClient()
         self.seed_session_cart([(product, 1) for product in products], client=client)
         response = self.checkout(
-            client=client, guest_email="g@example.com", payment_method="cod"
+            client=client,
+            guest_email="g@example.com",
+            payment_method="cod",
+            **payload,
         )
         self.assertEqual(response.status_code, 201, response.data)
         order = Order.objects.get(pk=response.data["id"])
@@ -208,19 +212,49 @@ class CodStockLockTests(TransactionTestCase):
     def test_every_product_is_locked_before_any_variant(self):
         second = self.make_product(name="Second Attar", stock=1)
         parcel = self._parcel(self.product, second)
+        self._assert_locks_products_first(parcel, "delivered", second)
+
+    def test_a_held_return_locks_every_product_before_any_variant(self):
+        second = self.make_product(name="Second Attar", stock=1)
+        parcel = self._parcel(self.product, second)
+        append_carrier_scan(parcel, CarrierScan(status="exception"))
+        self._assert_locks_products_first(parcel, "rto", second)
+
+    def test_the_collection_lock_pass_takes_the_coupon(self):
+        coupon = self.make_coupon()
+        parcel = self._parcel(coupon_code=coupon.code)
+        refused = []
+
+        def take():
+            try:
+                with transaction.atomic():
+                    Coupon.objects.select_for_update(nowait=True).get(pk=coupon.pk)
+            except OperationalError:
+                refused.append(True)
+            finally:
+                connection.close()
+
+        with transaction.atomic():
+            lock_for_cod_delivery([Order.objects.get(pk=parcel.order_id)])
+            thread = threading.Thread(target=take)
+            thread.start()
+            thread.join(30)
+        self.assertEqual(refused, [True])
+
+    def _assert_locks_products_first(self, parcel, status, last_product):
         errors = []
 
-        def deliver():
+        def scan():
             try:
-                append_carrier_scan(parcel, CarrierScan(status="delivered"))
+                append_carrier_scan(parcel, CarrierScan(status=status))
             except Exception as exc:  # noqa: BLE001 - asserted below
                 errors.append(exc)
             finally:
                 connection.close()
 
-        thread = threading.Thread(target=deliver)
+        thread = threading.Thread(target=scan)
         with transaction.atomic():
-            Product.objects.select_for_update(no_key=True).get(pk=second.pk)
+            Product.objects.select_for_update(no_key=True).get(pk=last_product.pk)
             thread.start()
             self._await_lock_waiter()
             ProductVariant.objects.select_for_update(no_key=True, nowait=True).get(
