@@ -257,7 +257,8 @@ export default function CheckoutView() {
     placeholderData: (previous) => previous,
     retry: false,
   });
-  const codQuote = codQuery.data ?? null;
+  // A failed refetch keeps the old data; that total is stale.
+  const codQuote = codQuery.isError ? null : (codQuery.data ?? null);
   const codOffered = codQuote !== null;
   const codThrottled =
     codQuery.error instanceof ApiError && codQuery.error.status === 429;
@@ -435,13 +436,13 @@ export default function CheckoutView() {
     if (isGuest) saveAttempt({ key: attemptKey.current, payload });
     checkout(payload, attemptKey.current || undefined)
       .then(async (created) => {
-        // A replayed reply carries no token; the held one may be another order's.
+        // A replayed reply carries no token; pay only if the held one is shown to open it.
         const lost =
           isGuest &&
           !created.guest_token &&
           (await fetchGuestOrder((created as CreatedOrder).order_number).then(
             () => false,
-            (err: unknown) => err instanceof ApiError && err.status === 404,
+            () => true,
           ));
         saveAttempt(null);
         setPendingAttempt(null);

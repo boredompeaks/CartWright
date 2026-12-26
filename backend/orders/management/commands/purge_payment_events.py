@@ -3,11 +3,12 @@
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
-from orders.models import PaymentEvent
+from orders.models import Order, PaymentEvent
 from orders.replay import recorded_capture_events
-from orders.state import WEBHOOK_REFUND_EVENTS
+from orders.state import STRANDED_PAYMENT_STATUSES, WEBHOOK_REFUND_EVENTS
 from orders.webhooks import _bindable_refund, _entity, _store_money
 
 
@@ -45,7 +46,7 @@ class Command(BaseCommand):
             raise CommandError("--days must be zero or greater.")
 
         cutoff = timezone.now() - timedelta(days=days)
-        # RECORDED captures (replay queue) and reconcilable unbound refunds
+        # RECORDED captures (queued, or waiting for the healer) and reconcilable unbound refunds
         # are unfinished work; incomplete notices past the window expire.
         unbound_refunds = PaymentEvent.objects.filter(
             created_at__lt=cutoff,
@@ -53,6 +54,11 @@ class Command(BaseCommand):
             outcome=PaymentEvent.Outcome.RECORDED,
             order__isnull=True,
         ).only("pk", "gateway_payment_id", "amount", "payload", "created_at")
+        unpaid = Order.objects.filter(
+            razorpay_order_id=OuterRef("claimed_order_id"),
+            payment_status__in=STRANDED_PAYMENT_STATUSES,
+        )
+        waiting = PaymentEvent.waiting_captures().filter(Exists(unpaid))
         pending = (
             recorded_capture_events()
             .values("pk")
@@ -63,7 +69,8 @@ class Command(BaseCommand):
                         for event in unbound_refunds
                         if _reconcilable_unbound_refund(event)
                     ]
-                ).values("pk")
+                ).values("pk"),
+                waiting.order_by().values("pk"),
             )
         )
         stale = PaymentEvent.objects.filter(created_at__lt=cutoff).exclude(

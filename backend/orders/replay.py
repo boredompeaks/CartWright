@@ -21,9 +21,11 @@ logger = logging.getLogger(__name__)
 
 def recorded_capture_events() -> QuerySet[PaymentEvent]:
     """The durable queue: captures recorded but not yet applied or refused."""
+    # An unlinked row arrived before its order: the strand healer's, never a drain's.
     return PaymentEvent.objects.filter(
         event_type=WEBHOOK_EVENT_CAPTURED,
         outcome=PaymentEvent.Outcome.RECORDED,
+        order__isnull=False,
     ).order_by("id")
 
 
