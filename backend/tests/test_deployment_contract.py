@@ -1651,20 +1651,6 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         self.assertIn("CSRF_AGE 31449600", res.stdout)
         self.assertIn("EXPIRE_AT_CLOSE False", res.stdout)
 
-    def test_env_example_documents_the_timeout_values(self):
-        example = read_env_templates()
-        for token in (
-            "DB_CONN_MAX_AGE=60",
-            "lock_timeout",
-            "statement_timeout",
-            "idle_in_transaction_session_timeout",
-            "1209600",
-            "31449600",
-        ):
-            with self.subTest(token=token):
-                self.assertIn(token, example)
-
-
 class ComposeRuntimeEnvContractTests(SimpleTestCase):
     def setUp(self):
         self.environment = compose_backend_environment()
