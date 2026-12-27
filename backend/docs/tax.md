@@ -86,8 +86,9 @@ and COD-refused orders are withheld. Fonts: Noto, SIL OFL (`orders/fonts/`).
 credit notes, one `CN/YY-YY/NNNNNN` note per processed refund
 (`orders/credit_notes.py`). Amount and tax are the refund's stored figures,
 split across the invoice lines, or across the returned items. Notes are keyed
-on the provider's refund id and numbered on first download. A fully refunded
-order needs its invoice to have been issued before the refund.
+on the provider's refund id and numbered on first download. A sale refunded
+before its invoice was downloaded gets the invoice recorded then, still
+withheld from download.
 
 ## GMV and KPIs
 

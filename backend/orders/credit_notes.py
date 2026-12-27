@@ -9,7 +9,6 @@ from decimal import ROUND_FLOOR, Decimal
 from .invoices import InvoiceUnavailable, create_numbered, issue_invoice
 from .models import (
     CreditNote,
-    Invoice,
     Refund,
     RefundRequest,
     RefundRequestStatus,
@@ -25,7 +24,8 @@ def issue_credit_notes(order):
     refunds = list(order.refunds.filter(status=Refund.Status.PROCESSED).order_by("pk"))
     if not refunds:
         raise InvoiceUnavailable("no refund has been processed for this order")
-    invoice = Invoice.objects.filter(order=order).first() or issue_invoice(order)
+    # A sale refunded before anyone downloaded its invoice still needs one on record.
+    invoice = issue_invoice(order, for_credit_note=True)
     for refund in refunds:
         _issue(order, invoice, refund)
     return list(invoice.credit_notes.order_by("financial_year", "sequence"))
@@ -54,25 +54,20 @@ def _issue(order, invoice, refund):
 def _snapshot(order, invoice, refund):
     original = invoice.data
     lines = original["lines"]
+    left, left_tax = _uncredited(invoice)
     named = _named_lines(order, refund.idempotency_key or "")
-    shares = named or {index: (Decimal(1), "") for index in range(len(lines))}
-    picked = [(lines[index], *share) for index, share in sorted(shares.items())]
-
-    amounts = _allocate(
-        refund.amount, [Decimal(line["amount"]) * part for line, part, _ in picked]
-    )
-    taxes = iter(
-        _allocate(
-            refund.tax_amount,
-            [
-                Decimal(tax["amount"]) * part
-                for line, part, _ in picked
-                for tax in line["taxes"]
-            ],
-        )
-    )
+    amounts = _spread(refund.amount, lines, left, named)
+    weights = _tax_weights(amounts, left, left_tax)
+    if refund.tax_amount and named and not any(weights):
+        # The named items carry no tax, so the tax cannot belong to them alone.
+        named = {}
+        amounts = _spread(refund.amount, lines, left, named)
+        weights = _tax_weights(amounts, left, left_tax)
+    if refund.tax_amount and not any(weights):
+        raise InvoiceUnavailable("this refund cannot be split across the invoice")
+    taxes = iter(_allocate(refund.tax_amount, weights))
     credited = []
-    for (line, _, quantity), amount in zip(picked, amounts, strict=True):
+    for index, (line, amount) in enumerate(zip(lines, amounts, strict=True)):
         split = [{**tax, "amount": str(next(taxes))} for tax in line["taxes"]]
         taxable = amount - sum(Decimal(tax["amount"]) for tax in split)
         if taxable < 0:
@@ -81,7 +76,8 @@ def _snapshot(order, invoice, refund):
             credited.append(
                 {
                     **line,
-                    "quantity": quantity,
+                    "line": index,
+                    "quantity": named.get(index, (None, ""))[1],
                     "taxable": str(taxable),
                     "amount": str(amount),
                     "taxes": split,
@@ -98,6 +94,76 @@ def _snapshot(order, invoice, refund):
         "tax_total": str(refund.tax_amount),
         "total": str(refund.amount),
     }
+
+
+def _uncredited(invoice):
+    """What each invoice line, and each of its taxes, has not yet been credited."""
+    lines = invoice.data["lines"]
+    left = [Decimal(line["amount"]) for line in lines]
+    left_tax = [[Decimal(tax["amount"]) for tax in line["taxes"]] for line in lines]
+    for note in invoice.credit_notes.all():
+        for line in note.data["lines"]:
+            left[line["line"]] -= Decimal(line["amount"])
+            for position, tax in enumerate(line["taxes"]):
+                left_tax[line["line"]][position] -= Decimal(tax["amount"])
+    none = Decimal("0.00")
+    return (
+        [max(value, none) for value in left],
+        [[max(value, none) for value in taxes] for taxes in left_tax],
+    )
+
+
+def _spread(total, lines, left, named):
+    """``total`` over the lines: the named items first, then whatever is left.
+
+    A return that completes an order also refunds shipping, which is a line of
+    its own, so money beyond the named items moves on to the other lines.
+    """
+    none = Decimal("0.00")
+    if named:
+        first = [
+            min(
+                room,
+                (Decimal(line["amount"]) * named[index][0]).quantize(_PAISA),
+            )
+            if index in named
+            else none
+            for index, (line, room) in enumerate(zip(lines, left, strict=True))
+        ]
+        others = [none if index in named else room for index, room in enumerate(left)]
+        spare = [
+            room - first[index] if index in named else none
+            for index, room in enumerate(left)
+        ]
+        # A few paise over the named items is rounding, not shipping.
+        tiers = [first, others, spare]
+        if 0 < total - sum(first) <= _PAISA * len(lines):
+            tiers = [first]
+    else:
+        tiers = [left]
+    amounts = [none] * len(lines)
+    rest = total
+    for tier in tiers:
+        take = min(rest, sum(tier))
+        if take:
+            amounts = [
+                a + b for a, b in zip(amounts, _allocate(take, tier), strict=True)
+            ]
+            rest -= take
+    if rest:
+        # The invoice's own rounding line: paise that belong to no line.
+        base = tiers[0] if any(tiers[0]) else [Decimal(x["amount"]) for x in lines]
+        amounts = [a + b for a, b in zip(amounts, _allocate(rest, base), strict=True)]
+    return amounts
+
+
+def _tax_weights(amounts, left, left_tax):
+    """Each tax's part of what is being credited on its line, flattened."""
+    return [
+        tax * amount / room if room else Decimal(0)
+        for amount, room, taxes in zip(amounts, left, left_tax, strict=True)
+        for tax in taxes
+    ]
 
 
 def _named_lines(order, key):
@@ -126,9 +192,11 @@ def _named_lines(order, key):
         if request is None:
             return {}
         named = set(request.items or ())
-        for earlier in requests.filter(
-            status=RefundRequestStatus.APPROVED, pk__lt=request.pk
-        ):
+        # The requests already approved when this refund's tax was computed.
+        approved = requests.filter(status=RefundRequestStatus.APPROVED)
+        if request.decided_at:
+            approved = approved.filter(decided_at__lt=request.decided_at)
+        for earlier in approved.exclude(pk=request.pk):
             named -= set(earlier.items or ())
         return {
             index[item.pk]: (Decimal(1), str(item.quantity))
@@ -142,10 +210,7 @@ def _allocate(total, weights):
     """``total`` split by ``weights`` into paise that add back to it exactly."""
     whole = sum(weights)
     if not whole:
-        return [
-            total if not position else Decimal("0.00")
-            for position in range(len(weights))
-        ]
+        return [Decimal("0.00")] * len(weights)
     exact = [total * weight / whole for weight in weights]
     shares = [value.quantize(_PAISA, rounding=ROUND_FLOOR) for value in exact]
     spare = int((total - sum(shares)) / _PAISA)

@@ -1,14 +1,23 @@
 """GST credit notes: stored refund figures, split so that they add back."""
 
+from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
 from django.urls import reverse
+from django.utils import timezone
 
 from ops.models import InvoiceSettings
-from orders.credit_notes import _allocate, issue_credit_notes
+from orders.credit_notes import _allocate, _named_lines, issue_credit_notes
 from orders.invoices import InvoiceUnavailable, issue_invoice
-from orders.models import CreditNote, Refund, ReturnRequest, ReturnRequestLine
+from orders.models import (
+    CreditNote,
+    Refund,
+    RefundRequest,
+    RefundRequestStatus,
+    ReturnRequest,
+    ReturnRequestLine,
+)
 
 from .tests_tax import TAX_ON, TaxTestCase
 
@@ -101,10 +110,70 @@ class CreditNoteTests(TaxTestCase):
         self.refused("more than the invoice")
         self.assertEqual(CreditNote.objects.count(), 0)
 
-    def test_a_fully_refunded_order_needs_an_invoice_issued_before(self):
+    def test_a_sale_refunded_before_any_download_still_gets_its_note(self):
         self.refund("1000.00", "152.54")
         self.order_row.payment_status = "refunded"
-        self.refused("cancelled, refunded or refused")
+        self.order_row.save(update_fields=["payment_status"])
+        (note,) = issue_credit_notes(self.order_row)
+        self.assertEqual(note.data["total"], note.invoice.data["total"])
+        with self.assertRaisesMessage(InvoiceUnavailable, "refunded"):
+            issue_invoice(self.order_row)
+
+    def test_a_completing_return_credits_the_shipping_line_too(self):
+        invoice = issue_invoice(self.order_row)
+        shipping = {**invoice.data["lines"][0], "description": "Shipping"}
+        shipping.update(amount="100.00", taxable="84.75")
+        shipping["taxes"] = [
+            {**tax, "amount": amount}
+            for tax, amount in zip(shipping["taxes"], ("7.63", "7.62"), strict=True)
+        ]
+        invoice.data["lines"].append(shipping)
+        invoice.data.update(total="1100.00", tax_total="167.79")
+        invoice.save(update_fields=["data"])
+        self.refund("500.00", "76.27")
+        request = ReturnRequest.objects.create(
+            order=self.order_row, reason_code="damaged"
+        )
+        ReturnRequestLine.objects.create(
+            return_request=request,
+            order_item=self.order_row.items.get(),
+            quantity_returned=1,
+        )
+        self.refund(
+            "600.00",
+            "91.52",
+            ref="rfnd_2",
+            idempotency_key=f"return-request-{request.pk}",
+        )
+        notes = issue_credit_notes(self.order_row)
+        self.assertEqual(
+            [line["amount"] for line in notes[1].data["lines"]], ["545.45", "54.55"]
+        )
+        for position, line in enumerate(invoice.data["lines"]):
+            for field in ("amount", "taxable"):
+                credited = sum(
+                    Decimal(row[field])
+                    for note in notes
+                    for row in note.data["lines"]
+                    if row["line"] == position
+                )
+                self.assertEqual(credited, Decimal(line[field]))
+
+    def test_a_request_approved_first_keeps_its_items(self):
+        item = self.order_row.items.get()
+        later, first = (
+            RefundRequest.objects.create(
+                order=self.order_row,
+                requester=self.buyer,
+                reason="r",
+                items=[item.pk],
+                status=RefundRequestStatus.APPROVED,
+                decided_at=timezone.now() + timedelta(minutes=minutes),
+            )
+            for minutes in (5, 1)
+        )
+        self.assertIn(0, _named_lines(self.order_row, f"refund-request-{first.pk}"))
+        self.assertEqual(_named_lines(self.order_row, f"refund-request-{later.pk}"), {})
 
     def test_another_user_gets_a_404(self):
         self.refund("100.00", "15.25")

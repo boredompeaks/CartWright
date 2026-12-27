@@ -44,14 +44,22 @@ class InvoiceUnavailable(Exception):
         self.message = message
 
 
-def issue_invoice(order):
-    """The order's invoice, numbering and freezing it on first use."""
-    if order.status == "cancelled" or order.payment_status in WITHDRAWN_PAYMENTS:
+def issue_invoice(order, *, for_credit_note=False):
+    """The order's invoice, numbering and freezing it on first use.
+
+    ``for_credit_note`` records it for a sale that has since been refunded;
+    the caller must not hand the PDF out.
+    """
+    withdrawn = (
+        order.status == "cancelled" or order.payment_status in WITHDRAWN_PAYMENTS
+    )
+    if withdrawn and not for_credit_note:
         raise InvoiceUnavailable("this order was cancelled, refunded or refused")
     existing = Invoice.objects.filter(order=order).first()
     if existing is not None:
         return existing
-    data = _snapshot(order)
+    sold = INVOICEABLE_PAYMENTS | ({"refunded"} if for_credit_note else set())
+    data = _snapshot(order, sold)
     _check_printable(data)
     return create_numbered(Invoice, "INV", {"order": order}, data=data)
 
@@ -112,12 +120,12 @@ def _seller():
     return seller
 
 
-def _snapshot(order):
+def _snapshot(order, sold_payments):
     """Everything the invoice prints, as strings."""
     if (
         order.status not in INVOICEABLE_STATUSES
         or order.held_for_refund_at is not None
-        or order.payment_status not in INVOICEABLE_PAYMENTS
+        or order.payment_status not in sold_payments
     ):
         raise InvoiceUnavailable("this order is not in an invoiceable state")
     rows = list(order.tax_lines.all())
