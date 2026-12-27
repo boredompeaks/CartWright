@@ -1,6 +1,7 @@
 import copy
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -12,6 +13,7 @@ from django.utils.html import format_html, mark_safe
 from backoffice.export import EXPORT_CHUNK_SIZE, export_csv_response_or_offload
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.saved_filters import SavedFilterMixin
+from tax.regimes import GSTRegime, get_regime, is_registered
 
 from .catalogue import invalidate_catalogue
 from .models import (
@@ -28,6 +30,50 @@ from .serializers import BULK_ITEMS_LIMIT, ProductSerializer
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
 INLINE_STOCK_NOTE = "changelist inline stock edit"
+
+# Tax fields that only a GST-type regime uses; hidden from the admin form
+# under VAT regimes without touching the stored columns.
+GST_ONLY_FIELDS = ("tax_code", "hsn_code")
+HSN_LABEL = "HSN code (GST)"
+
+
+def gst_regime_active():
+    """Whether the configured tax regime is a GST-type (HSN-bearing) one."""
+    code = getattr(settings, "TAX_REGIME", "")
+    if not is_registered(code):
+        return False
+    return isinstance(get_regime(code), GSTRegime)
+
+
+class _GstFieldsMixin:
+    def get_fieldsets(self, request, obj=None):
+        fieldsets = super().get_fieldsets(request, obj)
+        if gst_regime_active():
+            return fieldsets
+        kept = []
+        for title, options in fieldsets:
+            fields = tuple(
+                field for field in options["fields"] if field not in GST_ONLY_FIELDS
+            )
+            if fields:
+                kept.append((title, {**options, "fields": fields}))
+        return tuple(kept)
+
+
+class ProductActiveFilter(admin.SimpleListFilter):
+    """Merchant-titled active filter using Django's existing query parameter."""
+
+    title = "Active?"
+    parameter_name = "is_active__exact"
+
+    def lookups(self, request, model_admin):
+        return (("1", "Yes"), ("0", "No"))
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value in ("1", "0"):
+            return queryset.filter(is_active=value == "1")
+        return queryset
 
 
 class _NonNegativePriceMixin:
@@ -65,7 +111,9 @@ class StockMovementInline(admin.TabularInline):
 
 
 @admin.register(Product)
-class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin):
+class ProductAdmin(
+    _NonNegativePriceMixin, _GstFieldsMixin, SavedFilterMixin, RoleAwareModelAdmin
+):
     # SavedFilterMixin rides first so the saved-filter merge precedes both
     # changelist_view branches. Delete rides ``products.publish``.
     capability_map = {
@@ -125,7 +173,7 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
     # variant rows (REST PATCH routes a sole-variant price, the variant
     # admin edits the rest).
     list_editable = ()
-    list_filter = ("category", "is_active", "created_at")
+    list_filter = ("category", ProductActiveFilter, "created_at")
     search_fields = ("name", "slug", "description")
     ordering = ("-created_at",)
     readonly_fields = ("slug", "created_at", "image_preview")
@@ -182,6 +230,17 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
         ("Tax", {"fields": ("tax_code", "hsn_code")}),
         ("Image", {"fields": ("image", "image_preview")}),
     )
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        labels = dict(kwargs.pop("labels", None) or {})
+        help_texts = dict(kwargs.pop("help_texts", None) or {})
+        labels["slug"] = "URL handle"
+        help_texts["slug"] = "Generated automatically from the name."
+        if gst_regime_active():
+            labels["hsn_code"] = HSN_LABEL
+        return super().get_form(
+            request, obj, change=change, labels=labels, help_texts=help_texts, **kwargs
+        )
 
     def changelist_view(self, request, extra_context=None):
         if self._holds_capability(request, self.inline_stock_capability):
@@ -403,7 +462,7 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
 
 
 @admin.register(ProductVariant)
-class ProductVariantAdmin(_NonNegativePriceMixin, RoleAwareModelAdmin):
+class ProductVariantAdmin(_NonNegativePriceMixin, _GstFieldsMixin, RoleAwareModelAdmin):
     """Role-gated like ProductAdmin; ``stock`` excluded so variant stock
     only moves through the ledger-keyed adjust_stock paths. The parent
     product is read-only on change (re-parenting would move sellable
@@ -419,6 +478,12 @@ class ProductVariantAdmin(_NonNegativePriceMixin, RoleAwareModelAdmin):
     }
 
     exclude = ("stock",)
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        labels = dict(kwargs.pop("labels", None) or {})
+        if gst_regime_active():
+            labels["hsn_code"] = HSN_LABEL
+        return super().get_form(request, obj, change=change, labels=labels, **kwargs)
 
     def get_readonly_fields(self, request, obj=None):
         fields = super().get_readonly_fields(request, obj)

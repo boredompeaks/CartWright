@@ -1,0 +1,14 @@
+{% extends "admin/change_form.html" %}
+{% load help %}
+
+{% block after_field_sets %}
+  {{ block.super }}
+  <div class="module bo-help-panel">
+    <h2>About these fields</h2>
+    <ul>
+      <li>{% help_tip "slug" "The URL handle is generated automatically from the product name." %} <strong>URL handle</strong></li>
+      <li>{% help_tip "hsn" "Tax / HSN codes classify this product for tax. Leave them blank unless your tax regime uses them." %} <strong>Tax &amp; HSN</strong></li>
+      <li>{% help_tip "stock" "Stock changes through the inventory ledger; use Adjust stock from the product list, or edit variant rows." %} <strong>Price &amp; stock</strong></li>
+    </ul>
+  </div>
+{% endblock %}

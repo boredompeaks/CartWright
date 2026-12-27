@@ -1,7 +1,6 @@
 from django import forms
 from django.contrib import admin
 from django.contrib.admin.utils import unquote
-from django.contrib.admin.widgets import FilteredSelectMultiple
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 from django.contrib.auth.forms import UserChangeForm
 from django.contrib.auth.models import Group, User
@@ -9,7 +8,14 @@ from django.core.exceptions import PermissionDenied
 from django.db.models import Count, IntegerField, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
 from django.urls import reverse
+from django.utils.html import format_html, format_html_join
+from django.utils.safestring import mark_safe
 
+from backoffice.role_descriptions import (
+    ROLE_DESCRIPTIONS,
+    role_info,
+    role_label,
+)
 from common.admin import CONFIRM_FIELD, CONFIRMATION_YES, RoleAwareModelAdmin
 from common.audit import log_mutation
 from common.models import AuditEvent
@@ -36,6 +42,58 @@ ROLE_CHANGE_WARNING = (
 )
 
 
+class RoleCardsWidget(forms.CheckboxSelectMultiple):
+    """Render the role options as explanatory cards, posting the same Group pks.
+
+    It keeps ``CheckboxSelectMultiple``'s multi-value handling, so POSTed
+    ``staff_roles`` pks validate exactly as the previous multi-select did.
+    """
+
+    def render(self, name, value, attrs=None, renderer=None):
+        selected = {str(item) for item in (value or ())}
+        cards = []
+        for option_value, option_label in self.choices:
+            info = role_info(str(option_label))
+            input_id = f"id_{name}_{option_value}"
+            surfaces = format_html_join(
+                "",
+                '<li><a href="{}">{}</a></li>',
+                ((surface["url"], surface["label"]) for surface in info["surfaces"]),
+            )
+            surfaces_html = (
+                format_html(
+                    '<ul class="role-surfaces">{}</ul>',
+                    surfaces,
+                )
+                if surfaces
+                else ""
+            )
+            cards.append(
+                format_html(
+                    '<div class="role-card">'
+                    '<label for="{}">'
+                    '<input type="checkbox" name="{}" value="{}" id="{}"{}> '
+                    "<strong>{}</strong>"
+                    "</label>"
+                    '<p class="role-description">{}</p>'
+                    "{}"
+                    "</div>",
+                    input_id,
+                    name,
+                    option_value,
+                    input_id,
+                    mark_safe(" checked") if str(option_value) in selected else "",
+                    info["label"],
+                    info["description"],
+                    surfaces_html,
+                )
+            )
+        return format_html(
+            '<div class="role-picker">{}</div>',
+            mark_safe("".join(cards)),
+        )
+
+
 class StoreUserChangeForm(UserChangeForm):
     """UserChangeForm plus the role-scoped staff management field.
 
@@ -52,7 +110,7 @@ class StoreUserChangeForm(UserChangeForm):
         help_text="The staff roles from the RBAC map (spec 1.1). "
         "Assigning or removing them requires the staff.manage capability; "
         "the superadmin role additionally requires platform.configure.",
-        widget=FilteredSelectMultiple("Staff roles", is_stacked=False),
+        widget=RoleCardsWidget,
     )
 
     def clean(self):
@@ -106,15 +164,15 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         (None, {"fields": ("username", "password")}),
         ("Personal info", {"fields": ("first_name", "last_name", "email")}),
         (
-            "Permissions",
+            "Staff roles",
+            {"fields": ("account_summary", "staff_roles")},
+        ),
+        ("Access", {"fields": ("is_active",)}),
+        (
+            "Advanced (Django permissions)",
             {
-                "fields": (
-                    "is_active",
-                    "is_staff",
-                    "is_superuser",
-                    "staff_roles",
-                    "user_permissions",
-                ),
+                "fields": ("is_staff", "is_superuser", "user_permissions"),
+                "classes": ("collapse",),
             },
         ),
         ("Important dates", {"fields": ("last_login", "date_joined")}),
@@ -139,20 +197,20 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         if obj is not None and not (
             self._map_grants(request, "change") and obj.is_staff
         ):
-            return tuple(
-                (
-                    name,
-                    {
-                        key: (
-                            tuple(f for f in value if f != "staff_roles")
-                            if key == "fields"
-                            else value
-                        )
-                        for key, value in options.items()
-                    },
-                )
-                for name, options in fieldsets
-            )
+            filtered = []
+            for name, options in fieldsets:
+                options = dict(options)
+                if "fields" in options:
+                    fields = tuple(
+                        field
+                        for field in options["fields"]
+                        if field not in ("account_summary", "staff_roles")
+                    )
+                    if not fields:
+                        continue
+                    options["fields"] = fields
+                filtered.append((name, options))
+            return tuple(filtered)
         return fieldsets
 
     def get_form(self, request, obj=None, **kwargs):
@@ -271,10 +329,58 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     PRIVILEGE_FLAGS = ("is_staff", "is_superuser", "user_permissions")
 
     def get_readonly_fields(self, request, obj=None):
-        readonly = super().get_readonly_fields(request, obj)
+        readonly = tuple(super().get_readonly_fields(request, obj)) + (
+            "account_summary",
+        )
         if obj is not None and not request.user.is_superuser:
-            return tuple(readonly) + self.PRIVILEGE_FLAGS
+            return readonly + self.PRIVILEGE_FLAGS
         return readonly
+
+    @admin.display(description="What this account can do")
+    def account_summary(self, obj):
+        """Plain-English summary of the roles held and the superuser bypass."""
+        if obj is None:
+            return ""
+        roles = sorted(
+            obj.groups.filter(name__in=STAFF_ROLES).values_list("name", flat=True)
+        )
+        notes = []
+        if obj.is_superuser:
+            notes.append(
+                mark_safe(
+                    "<p><strong>Django superuser:</strong> full access to the "
+                    "admin, bypassing every role check.</p>"
+                )
+            )
+        elif ROLE_SUPERADMIN in roles:
+            notes.append(
+                mark_safe(
+                    "<p><strong>superadmin role holder:</strong> management tier "
+                    "only (staff, settings and platform configuration). This is "
+                    "not a Django superuser and does not bypass role checks.</p>"
+                )
+            )
+        if roles:
+            role_items = format_html_join(
+                "",
+                "<li><strong>{}</strong> — {}</li>",
+                ((role_label(role), ROLE_DESCRIPTIONS.get(role, "")) for role in roles),
+            )
+            notes.append(
+                format_html(
+                    '<ul class="account-roles">{}</ul>',
+                    role_items,
+                )
+            )
+        else:
+            notes.append(mark_safe("<p>No staff roles assigned.</p>"))
+        notes.append(
+            mark_safe('<p><a href="/admin/onboarding/">View the role matrix</a></p>')
+        )
+        return format_html(
+            '<div class="account-summary">{}</div>',
+            mark_safe("".join(notes)),
+        )
 
     def save_model(self, request, obj, form, change):
         if "staff_roles" in form.cleaned_data and not self._map_grants(

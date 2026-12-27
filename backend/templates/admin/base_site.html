@@ -9,7 +9,9 @@ anonymous callers get no box, so the login page is unchanged.{% endcomment %}
   {{ block.super }}
   {% if user.is_staff and user.is_active %}
     <meta name="backoffice-theme" content="{{ backoffice_theme }}">
+    <link rel="stylesheet" href="{% static 'backoffice/backoffice.css' %}" {% csp_nonce_attr %}>
     <script src="{% static 'backoffice/theme.js' %}" {% csp_nonce_attr %}></script>
+    <script src="{% static 'backoffice/tooltips.js' %}" {% csp_nonce_attr %}></script>
     {% if cl or backoffice_live_refresh %}
       <meta name="backoffice-revision-url" content="{% url 'backoffice:live_revision' %}">
       <meta name="backoffice-poll-seconds" content="25">

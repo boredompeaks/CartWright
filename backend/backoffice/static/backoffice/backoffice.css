@@ -1,0 +1,90 @@
+.bo-tip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.15rem;
+    height: 1.15rem;
+    margin-left: 0.25rem;
+    border-radius: 50%;
+    background: #e8eef7;
+    color: #1f4e8c;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1;
+    vertical-align: middle;
+    cursor: help;
+    user-select: none;
+}
+
+.bo-tip:focus {
+    outline: 2px solid #1f4e8c;
+    outline-offset: 1px;
+}
+
+.bo-tip-popover {
+    position: fixed;
+    z-index: 10000;
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    max-width: 280px;
+    padding: 0.55rem 0.65rem;
+    border: 1px solid #c9d3e0;
+    border-radius: 6px;
+    background: #fff;
+    color: #222;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+    font-size: 0.8rem;
+    line-height: 1.35;
+}
+
+.bo-tip-text {
+    flex: 1 1 auto;
+}
+
+.bo-tip-close {
+    flex: 0 0 auto;
+    padding: 0 0.15rem;
+    border: 0;
+    background: none;
+    color: #666;
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.bo-tip-close:hover,
+.bo-tip-close:focus {
+    color: #000;
+}
+
+.bo-empty-state {
+    padding: 2rem 1rem;
+    text-align: center;
+}
+
+.bo-empty-cta {
+    display: inline-block;
+    margin-top: 0.5rem;
+    padding: 0.5rem 1rem;
+    border-radius: 4px;
+    background: #1f4e8c;
+    color: #fff;
+    text-decoration: none;
+}
+
+.bo-empty-cta:hover,
+.bo-empty-cta:focus {
+    background: #163a68;
+    color: #fff;
+}
+
+.bo-help-panel ul {
+    margin: 0;
+    padding: 0 10px 10px;
+    list-style: none;
+}
+
+.bo-help-panel li {
+    margin: 0.35rem 0;
+}
