@@ -103,14 +103,14 @@ class CentralGuardSerializerShapeTests(ApiTestCase):
         payload = {
             "name": "Central Guard Cartwright",
             "description": "desc",
-            "price": "10.00",
-            "size": 30,
-            "stock": 1,
             "category": "Floral",
+            "variants": [{"name": "30 ml", "price": "10.00", "stock": 1}],
         }
         res = self.client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["slug"], "central-guard-cartwright")
+        self.assertEqual(res.data["stock"], 1)
+        self.assertEqual(res.data["price"], "10.00")
 
 
 @tag("products")

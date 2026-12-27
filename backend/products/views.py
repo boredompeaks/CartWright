@@ -9,7 +9,6 @@ from django.contrib.postgres.search import TrigramSimilarity
 from django.core.paginator import Paginator
 from django.db import connection, transaction
 from django.db.models import (
-    Case,
     Count,
     Exists,
     F,
@@ -20,7 +19,6 @@ from django.db.models import (
     ProtectedError,
     Q,
     Sum,
-    When,
     prefetch_related_objects,
 )
 from drf_spectacular.utils import (
@@ -55,6 +53,7 @@ from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 from . import lookups  # noqa: F401  (registers __substring)
 from .catalogue import catalogue_get
 from .models import (
+    NON_NEGATIVE_PRICE,
     Product,
     ProductImage,
     ProductVariant,
@@ -80,15 +79,12 @@ from .serializers import (
 # #354: membership and the variant minimum come from the product columns kept
 # by ProductVariant writes, never from re-aggregating the variant table here.
 def _catalogue_queryset():
+    # Strict variant authority: the from-price is always the active-variant
+    # minimum; the legacy product column is never a fallback.
     return (
         Product.objects.filter(is_active=True)
         .filter(Q(has_variants=False) | Q(has_active_variants=True))
-        .annotate(
-            from_price=Case(
-                When(has_variants=False, then=F("price")),
-                default=F("variant_min_price"),
-            )
-        )
+        .annotate(from_price=F("variant_min_price"))
     )
 
 
@@ -182,13 +178,13 @@ def _order_by_relevance(queryset, search):
 
 
 def _apply_in_stock(queryset):
-    """``Product.sellable_stock()`` as a query: active-variant stock sum,
-    or the legacy column for a variant-less product. No safety/hold
-    subtraction — that is ``available_to_sell``, a different truth."""
+    """Active-variant stock sum; a variant-less product has no sellable stock.
+    No safety/hold subtraction — that is ``available_to_sell``, a different truth."""
     return queryset.annotate(
-        _sellable=Case(
-            When(has_variants=False, then=F("stock")),
-            default=Sum("variants__stock", filter=Q(variants__is_active=True)),
+        _sellable=Sum(
+            "variants__stock",
+            filter=Q(variants__is_active=True),
+            default=0,
         )
     ).filter(_sellable__gt=0)
 
@@ -217,9 +213,10 @@ def _parse_size(raw):
 
 
 def _apply_size(queryset, size):
+    # Variant size is the only size authority; the legacy Product.size column
+    # is not a catalogue filter input any more.
     return queryset.filter(
-        Q(size=size)
-        | Exists(
+        Exists(
             ProductVariant.objects.filter(
                 product=OuterRef("pk"),
                 is_active=True,
@@ -253,15 +250,14 @@ def _facets_for(queryset):
     bounds = queryset.aggregate(
         min_price=Min("from_price"), max_price=Max("from_price")
     )
-    sizes = set(queryset.values_list("size", flat=True))
     variant_sizes = (
         queryset.filter(variants__is_active=True, variants__size_value__isnull=False)
         .values_list("variants__size_value", flat=True)
         .distinct()
     )
-    sizes.update(
+    sizes = {
         int(value) for value in variant_sizes if value == value.to_integral_value()
-    )
+    }
     return {
         "categories": categories,
         "price_bounds": {
@@ -503,14 +499,22 @@ def product_list(request):
                 product = serializer.save()
                 log_api_action(request, product, ADDITION, "Created via API.")
                 # Structured mutation event: real before (None) -> after values
-                # plus the surface the write arrived through.
+                # plus the surface the write arrived through. Variants are
+                # child rows, not product columns: diff them separately.
+                product_data = {
+                    key: value
+                    for key, value in serializer.validated_data.items()
+                    if key != "variants"
+                }
+                changes = list(model_field_changes(product, product_data))
+                changes.extend(_variant_audit_changes({}, product))
                 log_mutation(
                     request,
                     product,
                     AuditEvent.EventType.CATALOGUE_CREATED,
                     "created",
                     AuditEvent.Source.API,
-                    changes=model_field_changes(product, serializer.validated_data),
+                    changes=changes,
                 )
 
             return Response(
@@ -521,6 +525,58 @@ def product_list(request):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+_VARIANT_AUDIT_FIELDS = (
+    "name",
+    "sku",
+    "price",
+    "stock",
+    "size_value",
+    "size_unit",
+    "weight_grams",
+    "is_active",
+    "position",
+)
+
+
+def _variant_snapshot(variant):
+    return {field: getattr(variant, field, None) for field in _VARIANT_AUDIT_FIELDS}
+
+
+def _variant_audit_changes(before_by_name, product):
+    """Field-level audit triples for the product's variants (name-keyed)."""
+    changes = []
+    after_by_name = {}
+    for variant in product.variants.all():
+        key = (variant.name or "").strip().lower()
+        after_by_name[key] = variant
+    for key in sorted(set(before_by_name) | set(after_by_name)):
+        variant = after_by_name.get(key)
+        label = (
+            variant.name
+            if variant is not None
+            else before_by_name[key].get("name", key)
+        )
+        before = before_by_name.get(key) or {}
+        if variant is None:
+            changes.append((f"variant:{label}", "present", "removed"))
+            continue
+        current = _variant_snapshot(variant)
+        if not before:
+            for field in _VARIANT_AUDIT_FIELDS:
+                changes.append((f"variant:{label}.{field}", None, current[field]))
+        else:
+            for field in _VARIANT_AUDIT_FIELDS:
+                if before.get(field) != current[field]:
+                    changes.append(
+                        (
+                            f"variant:{label}.{field}",
+                            before.get(field),
+                            current[field],
+                        )
+                    )
+    return changes
+
+
 def _save_product_update(request, serializer):
     """Apply a validated PUT/PATCH and record what actually changed.
 
@@ -529,37 +585,25 @@ def _save_product_update(request, serializer):
     from this one place so PUT and PATCH cannot drift apart.
     """
     product = serializer.instance
-    before = {name: getattr(product, name, None) for name in serializer.validated_data}
-    # Post-flip a submitted price lands on the sole variant row, not the
-    # frozen legacy column, so its before-value is snapshot from there —
-    # but ONLY on the direct route: when a nested ``variants`` set
-    # replaces the rows, the old sole row may be retired/deleted by the
-    # save, and the audit instead compares the displayed (derived)
-    # price before/after. Reloading a replaced row would 500 the edit.
-    sole_variant = None
-    display_price_before = None
-    if "price" in serializer.validated_data and product.variants.exists():
-        active_variants = product.variants.filter(is_active=True)
-        if "variants" not in serializer.validated_data and active_variants.count() == 1:
-            sole_variant = active_variants.get()
-            before["price"] = sole_variant.price
-        else:
-            display_price_before = ProductSerializer(product).data["price"]
+    product_data = {
+        key: value
+        for key, value in serializer.validated_data.items()
+        if key != "variants"
+    }
+    variant_before = {}
+    if "variants" in serializer.validated_data:
+        variant_before = {
+            (variant.name or "").strip().lower(): _variant_snapshot(variant)
+            for variant in product.variants.all()
+        }
+    before = {name: getattr(product, name, None) for name in product_data}
     product = serializer.save()
     # The detail prefetch predates the write; the response must read the rows
     # this transaction just committed, not the cached pre-write variants.
     product._prefetched_objects_cache = {}
-    changes = model_field_changes(product, serializer.validated_data, before=before)
-    if sole_variant is not None:
-        changes = [triple for triple in changes if triple[0] != "price"]
-        sole_variant.refresh_from_db(fields=["price"])
-        if sole_variant.price != before["price"]:
-            changes.append(("price", before["price"], sole_variant.price))
-    elif display_price_before is not None:
-        changes = [triple for triple in changes if triple[0] != "price"]
-        display_price_after = ProductSerializer(product).data["price"]
-        if display_price_after != display_price_before:
-            changes.append(("price", display_price_before, display_price_after))
+    changes = list(model_field_changes(product, product_data, before=before))
+    if "variants" in serializer.validated_data:
+        changes.extend(_variant_audit_changes(variant_before, product))
     log_api_action(request, product, CHANGE, "Updated via API.")
     log_mutation(
         request,
@@ -882,23 +926,18 @@ def _bulk_unknown_fields(item, index, allowed):
 
 
 def _apply_bulk_prices(request, prepared, variants_by_product):
-    """Set-wise ``_save_product_update`` for validated, locked price-only items."""
-    products, legacy, repriced, audit_rows = [], [], [], []
-    for serializer in prepared:
-        product = serializer.instance
-        price = serializer.validated_data["price"]
-        variants = variants_by_product.get(product.pk)
-        if variants:
-            target = next(row for row in variants if row.is_active)
-            repriced.append(target)
-        else:
-            target = product
-            legacy.append(product)
+    """Set-wise price update for validated, locked price-only items."""
+    products, repriced, audit_rows = [], [], []
+    for product, price in prepared:
+        variants = variants_by_product[product.pk]
+        target = next(row for row in variants if row.is_active)
+        repriced.append(target)
         changes = [("price", target.price, price)] if target.price != price else []
         target.price = price
         products.append(product)
         audit_rows.append((product, changes))
-    Product.bulk_save_prices(products, legacy)
+    # Signals/slug upkeep for the product rows; no legacy price is written.
+    Product.bulk_save_prices(products, [])
     ProductVariant.objects.bulk_reprice(repriced)
     log_api_actions(request, products, CHANGE, "Updated via API.")
     log_api_mutations(
@@ -987,21 +1026,34 @@ def bulk_price(request):
             .order_by("id")
         ):
             variants_by_product.setdefault(variant.product_id, []).append(variant)
-        context = {"request": request, "locked_variants": variants_by_product}
         prepared = []
         for index, item in enumerate(items):
-            serializer = _ProductWriteSerializer(
-                locked[item["product_id"]],
-                data={"price": item["price"]},
-                partial=True,
-                context=context,
+            product = locked[item["product_id"]]
+            price_field = serializers.DecimalField(
+                max_digits=10,
+                decimal_places=2,
+                validators=[NON_NEGATIVE_PRICE],
             )
-            if not serializer.is_valid():
+            try:
+                price = price_field.run_validation(item["price"])
+            except serializers.ValidationError as error:
                 return Response(
-                    {"error": f"items[{index}].price: {serializer.errors['price'][0]}"},
+                    {"error": f"items[{index}].price: {error.detail[0]}"},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            prepared.append(serializer)
+            rows = variants_by_product.get(product.pk, [])
+            if sum(row.is_active for row in rows) != 1:
+                return Response(
+                    {
+                        "error": (
+                            f"items[{index}].price: Price can only be set directly "
+                            "when the product has exactly one active variant; set "
+                            "variant prices instead."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            prepared.append((product, price))
         updated = _apply_bulk_prices(request, prepared, variants_by_product)
     return Response({"updated": updated}, status=status.HTTP_200_OK)
 

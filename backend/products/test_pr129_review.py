@@ -26,7 +26,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
     def setUp(self):
         self.product = make_legacy_product()
 
-    def test_public_list_detail_and_price_filters_use_legacy_columns(self):
+    def test_public_list_detail_use_strict_variant_authority(self):
         res = self.client.get("/api/v1/store/products/")
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -35,9 +35,10 @@ class VariantlessLegacyReadTests(ApiTestCase):
             None,
         )
         self.assertIsNotNone(row, "variantless product missing from catalogue")
-        self.assertEqual(row["price"], "12.34")
-        self.assertEqual(row["stock"], 7)
-        self.assertTrue(row["in_stock"])
+        # No legacy column fallback: a variantless product has no price/stock.
+        self.assertIsNone(row["price"])
+        self.assertEqual(row["stock"], 0)
+        self.assertFalse(row["in_stock"])
         self.assertEqual(row["variant_count"], 0)
         self.assertEqual(row["variants"], [])
 
@@ -45,16 +46,13 @@ class VariantlessLegacyReadTests(ApiTestCase):
             "/api/v1/store/products/", {"min_price": "12", "max_price": "13"}
         )
         self.assertEqual(filtered.status_code, 200, filtered.data)
-        self.assertEqual(
-            [item["slug"] for item in filtered.data["results"]],
-            [self.product.slug],
-        )
+        self.assertEqual(filtered.data["results"], [])
 
         detail = self.client.get(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(detail.status_code, 200, detail.data)
-        self.assertEqual(detail.data["price"], "12.34")
-        self.assertEqual(detail.data["stock"], 7)
-        self.assertTrue(detail.data["in_stock"])
+        self.assertIsNone(detail.data["price"])
+        self.assertEqual(detail.data["stock"], 0)
+        self.assertFalse(detail.data["in_stock"])
         self.assertEqual(detail.data["variant_count"], 0)
         self.assertEqual(detail.data["variants"], [])
 
@@ -71,7 +69,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
         self.assertIn(self.product.slug, slugs)
         self.assertNotIn(inactive.slug, slugs)
 
-    def test_from_price_uses_legacy_price_or_min_active_variant_price(self):
+    def test_from_price_uses_min_active_variant_price_only(self):
         variant_product = self.make_product(
             name="Variant Price Authority", price="99.00", stock=10
         )
@@ -89,7 +87,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
 
         self.assertIn(self.product.slug, prices)
         self.assertIn(variant_product.slug, prices)
-        self.assertEqual(prices[self.product.slug], Decimal("12.34"))
+        self.assertIsNone(prices[self.product.slug])
         self.assertEqual(prices[variant_product.slug], Decimal("9.00"))
 
     def test_cart_and_checkout_agree_with_the_legacy_columns(self):
@@ -101,9 +99,11 @@ class VariantlessLegacyReadTests(ApiTestCase):
 
         self.assertEqual(cart.status_code, 200, cart.data)
         line = cart.data["items"][0]
-        self.assertEqual(line["product"]["price"], "12.34")
-        self.assertEqual(line["product"]["stock"], 7)
-        self.assertTrue(line["product"]["in_stock"])
+        # The nested product payload is strict variant authority; the untouched
+        # money path still prices/sells the cart line from the legacy fallback.
+        self.assertIsNone(line["product"]["price"])
+        self.assertEqual(line["product"]["stock"], 0)
+        self.assertFalse(line["product"]["in_stock"])
 
         checkout = self.checkout()
 
@@ -223,9 +223,6 @@ class VariantStockWritePermissionTests(ApiTestCase):
             {
                 "name": "Opening Variants",
                 "description": "Opening balance through nested variants.",
-                "price": "10.00",
-                "size": 50,
-                "stock": 9,
                 "category": "Floral",
                 "variants": [
                     {"name": "Small", "price": "5.00", "stock": 2},
@@ -238,7 +235,6 @@ class VariantStockWritePermissionTests(ApiTestCase):
         self.assertEqual(created.status_code, 201, created.data)
         self.assertEqual(created.data["stock"], 5)
         opening = Product.objects.get(slug=created.data["slug"])
-        # Post-flip: opening variants carry 5; the legacy column keeps
-        # the submitted opening value (9) and is never written through.
-        self.assertEqual(opening.stock, 9)
+        # Opening variants carry 5; the legacy column is an inert default.
+        self.assertEqual(opening.stock, 0)
         self.assertEqual(StockMovement.objects.filter(product=opening).count(), 0)

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from django.test import tag
 
 from common.testing import ApiTestCase
-from products.models import Product, StockMovement
+from products.models import StockMovement
 
 
 @tag("products")
@@ -326,40 +326,3 @@ class ConstantTotalRedistributionMovementTests(ApiTestCase):
         for movement in movements:
             self.assertIsNone(movement.created_by)
             self.assertEqual(movement.reason, "correction")
-
-
-@tag("products")
-class LegacyNoVariantRedistributionTests(ApiTestCase):
-    def setUp(self):
-        self.make_staff()
-        self.api_login("staff")
-        self.bare = Product.objects.create(
-            name="Legacy Bare",
-            description="No variant rows.",
-            price=Decimal("10.00"),
-            size=50,
-            stock=7,
-            category="Floral",
-        )
-
-    def test_legacy_stock_edit_and_first_variant_match_base(self):
-        # Stock is read-only on update; the legacy column does not move and
-        # no movement is ledgered (base behaviour, unchanged).
-        res = self.client.patch(
-            f"/api/v1/store/products/{self.bare.slug}/", {"stock": 9}, format="json"
-        )
-        self.assertEqual(res.status_code, 200, res.data)
-        self.bare.refresh_from_db()
-        self.assertEqual(self.bare.stock, 7)
-        self.assertEqual(self.bare.variants.count(), 0)
-        self.assertEqual(StockMovement.objects.count(), 0)
-
-        # First variant at the same quantity is a migration, not a restock.
-        res = self.client.patch(
-            f"/api/v1/store/products/{self.bare.slug}/",
-            {"variants": [{"name": "Default", "price": "10.00", "stock": 7}]},
-            format="json",
-        )
-        self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(self.bare.variants.get().stock, 7)
-        self.assertEqual(StockMovement.objects.count(), 0)

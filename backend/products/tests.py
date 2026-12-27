@@ -516,10 +516,8 @@ class ProductWritePermissionTests(ApiTestCase):
         payload = {
             "name": "New Cartwright",
             "description": "desc",
-            "price": "10.00",
-            "size": 30,
-            "stock": 1,
             "category": "Floral",
+            "variants": [{"name": "Default", "price": "10.00", "stock": 1}],
         }
         res = self.fresh_client().post(
             "/api/v1/store/products/", payload, format="json"
@@ -541,9 +539,6 @@ class ProductWritePermissionTests(ApiTestCase):
         payload = {
             "name": "Rose Water",
             "description": "updated",
-            "price": "111.00",
-            "size": 50,
-            "stock": 9,
             "category": "Floral",
         }
         self._forbidden_for_anon_and_customer("PUT", payload)
@@ -553,23 +548,21 @@ class ProductWritePermissionTests(ApiTestCase):
             f"/api/v1/store/products/{self.product.slug}/", payload, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(res.data["price"], "111.00")
+        self.assertEqual(res.data["description"], "updated")
+        self.assertEqual(res.data["price"], "499.99")
 
     def test_patch_requires_staff(self):
-        self._forbidden_for_anon_and_customer("PATCH", {"price": "111.00"})
+        self._forbidden_for_anon_and_customer("PATCH", {"description": "updated"})
         client = self.fresh_client()
         self.api_login("staff", client=client)
         res = client.patch(
             f"/api/v1/store/products/{self.product.slug}/",
-            {"price": "111.00"},
+            {"description": "updated"},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.product.refresh_from_db()
-        # Post-flip: the submitted price lands on the sole variant row;
-        # the legacy column is frozen at its creation value.
-        self.assertEqual(self.product.variants.get().price, Decimal("111.00"))
-        self.assertEqual(self.product.price, Decimal("499.99"))
+        self.assertEqual(self.product.description, "updated")
 
     def test_delete_requires_staff(self):
         self._forbidden_for_anon_and_customer("DELETE")
@@ -659,7 +652,9 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
         self.assertEqual(product.price, Decimal("30.00"))
         self.assertEqual(self._variant_prices(product), {"Default": Decimal("30.00")})
 
-    def test_exactly_one_active_price_patch_applies_and_retired_is_untouched(self):
+    def test_exactly_one_active_price_patch_is_still_rejected_as_product_field(self):
+        # Strict cutover: price is not a product write field at all; variant
+        # prices are edited through the nested variants payload.
         product = self.make_product(name="Sole Rose", price="30.00", stock=10)
         self.make_variant(
             product=product,
@@ -673,18 +668,16 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
             {"price": "111.00"},
             format="json",
         )
-        self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(res.data["price"], "111.00")
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("price", res.data["details"])
         product.refresh_from_db()
         self.assertEqual(product.price, Decimal("30.00"))
         self.assertEqual(
             self._variant_prices(product),
-            {"Default": Decimal("111.00"), "Retired": Decimal("20.00")},
+            {"Default": Decimal("30.00"), "Retired": Decimal("20.00")},
         )
 
-    def test_variants_payload_wins_over_product_price(self):
-        # Preserved pre-#187 behaviour: a submitted variants set carries
-        # its own prices and wins over the product-level price field.
+    def test_variants_payload_with_product_price_is_rejected(self):
         product = self.make_product(name="Both Rose", price="30.00", stock=10)
         self.make_variant(product=product, name="Second", price="20.00", stock=5)
         res = self.client.patch(
@@ -698,9 +691,9 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
             },
             format="json",
         )
-        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("price", res.data["details"])
         product.refresh_from_db()
-        self.assertEqual(product.price, Decimal("30.00"))
         self.assertEqual(
             self._variant_prices(product),
             {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
@@ -750,7 +743,6 @@ class ProductDetailTests(ApiTestCase):
                 "slug",
                 "description",
                 "price",
-                "size",
                 "stock",
                 "category",
                 "image",
@@ -1061,6 +1053,13 @@ class ProductAdminTests(ApiTestCase):
             category="Floral",
             image=SimpleUploadedFile("rose.png", TINY_PNG, content_type="image/png"),
         )
+        self.make_variant(
+            product=self.with_image,
+            name="Default",
+            sku="IMAGED-DEFAULT",
+            price="50.00",
+            stock=0,
+        )
         self.plain = Product.objects.create(
             name="Plain Oud",
             description="d",
@@ -1068,6 +1067,13 @@ class ProductAdminTests(ApiTestCase):
             size=30,
             stock=3,
             category="Oriental",
+        )
+        self.make_variant(
+            product=self.plain,
+            name="Default",
+            sku="PLAIN-DEFAULT",
+            price="60.00",
+            stock=3,
         )
 
     def _run_action(self, action, product, extra=None):
@@ -1124,14 +1130,13 @@ class ProductAdminTests(ApiTestCase):
         self.assertEqual(self.plain.stock, 3)
         self.assertEqual(StockMovement.objects.count(), 0)
 
-    def test_change_page_stock_is_display_only_add_page_keeps_input(self):
-        """The change page's stock input was a live ledger-free mutation path; it is read-only once the row exists, while the add page keeps the input for the opening balance."""
+    def test_legacy_stock_input_is_gone_from_add_and_change_forms(self):
         res = self.client.get(f"/admin/products/product/{self.plain.id}/change/")
         self.assertEqual(res.status_code, 200)
         self.assertNotContains(res, 'name="stock"')
         res = self.client.get("/admin/products/product/add/")
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, 'name="stock"')
+        self.assertNotContains(res, 'name="stock"')
 
     def test_change_form_save_ignores_tampered_stock(self):
         res = self.client.post(
@@ -1150,7 +1155,9 @@ class ProductAdminTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.plain.refresh_from_db()
-        self.assertEqual(self.plain.price, Decimal("88.00"))
+        # Legacy fields are not on the admin form any more: tampered POST
+        # values are ignored and the frozen column is unchanged.
+        self.assertEqual(self.plain.price, Decimal("60.00"))
         self.assertEqual(self.plain.stock, 3)
         self.assertEqual(StockMovement.objects.count(), 0)
 
@@ -1196,7 +1203,8 @@ class ProductAdminTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.plain.refresh_from_db()
-        self.assertEqual(self.plain.stock, 23)
+        self.assertEqual(self.plain.variants.get().stock, 23)
+        self.assertEqual(self.plain.stock, 3)
         movement = StockMovement.objects.get(product=self.plain)
         self.assertEqual(movement.delta, 20)
         self.assertEqual(movement.reason, "restock")
@@ -1211,6 +1219,7 @@ class ProductAdminTests(ApiTestCase):
         self.assertEqual(res.status_code, 200)
         self.plain.refresh_from_db()
         self.assertEqual(self.plain.stock, 3)
+        self.assertEqual(self.plain.variants.get().stock, 3)
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_adjust_stock_action_rejects_invalid_form(self):
@@ -1229,8 +1238,15 @@ class ProductAdminTests(ApiTestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res["Content-Type"], "text/csv")
         body = res.content.decode()
-        self.assertIn("id,name,slug,category,price,size,stock,created_at", body)
+        self.assertIn(
+            "product_id,product_name,product_slug,product_category,"
+            "product_is_active,variant_id,variant_name,variant_sku,"
+            "variant_price,variant_stock,variant_size_value,variant_size_unit,"
+            "variant_weight_grams,variant_is_active,created_at",
+            body,
+        )
         self.assertIn("Plain Oud", body)
+        self.assertIn("PLAIN-DEFAULT", body)
 
 
 @tag("products")
@@ -1318,7 +1334,6 @@ EXPECTED_PRODUCT_FIELDS = [
     "slug",
     "description",
     "price",
-    "size",
     "stock",
     "category",
     "image",
@@ -1337,6 +1352,8 @@ SERIALIZER_EXCLUDED_FIELDS = {
     "is_active",
     "free_shipping",
     "safety_stock",
+    # Legacy product-level size: variant size_value is the only size authority.
+    "size",
     # Parcel-booking weight (shipping seam): warehouse data, not catalogue copy.
     "weight_grams",
     # Back-in-stock episode counter (#241): internal notification state.
@@ -1470,10 +1487,8 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
         return {
             "name": name,
             "description": "Created through the gated API.",
-            "price": "10.00",
-            "size": 30,
-            "stock": 3,
             "category": "Floral",
+            "variants": [{"name": "Default", "price": "10.00", "stock": 3}],
         }
 
     def test_anonymous_reads_public_writes_legacy_403(self):
@@ -1572,18 +1587,17 @@ class ProductSerializerFieldsTests(ApiTestCase):
             SERIALIZER_DERIVED_FIELDS, set(ProductSerializer.Meta.fields)
         )
 
-    def test_stock_writable_on_create_read_only_on_update(self):
-        """A REST stock write on an existing row is a ledger-free inventory mutation, so updates expose stock read-only while creation keeps it writable as the opening balance."""
+    def test_legacy_product_write_fields_are_not_declared(self):
+        """Strict cutover: price/stock/size/weight/image are variant fields; the
+        product write serializer only exposes identity metadata plus variants."""
         from products.serializers import _ProductWriteSerializer
 
-        self.assertFalse(_ProductWriteSerializer().fields["stock"].read_only)
-        product = self.make_product()
-        self.assertTrue(_ProductWriteSerializer(product).fields["stock"].read_only)
-        self.assertTrue(
-            _ProductWriteSerializer(product, data={"name": "Renamed"})
-            .fields["stock"]
-            .read_only
-        )
+        fields = _ProductWriteSerializer().fields
+        for forbidden in ("price", "stock", "size", "weight_grams", "image"):
+            with self.subTest(field=forbidden):
+                self.assertNotIn(forbidden, fields)
+        self.assertIn("variants", fields)
+        self.assertTrue(_ProductWriteSerializer().fields["variants"].required)
 
 
 @tag("products")
@@ -1591,7 +1605,7 @@ class ProductVariantDerivedReadTests(ApiTestCase):
     """task: T-20261120-009 — the API derives from the variant table while the
     legacy writers still move the product columns."""
 
-    def test_api_create_without_variants_mints_one_default_variant(self):
+    def test_api_create_requires_and_mints_submitted_variants(self):
         self.make_staff()
         self.api_login("staff")
 
@@ -1600,10 +1614,8 @@ class ProductVariantDerivedReadTests(ApiTestCase):
             {
                 "name": "Legacy Rose",
                 "description": "d",
-                "price": "12.34",
-                "size": 50,
-                "stock": 4,
                 "category": "Floral",
+                "variants": [{"name": "Default", "price": "12.34", "stock": 4}],
             },
             format="json",
         )
@@ -1681,31 +1693,31 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
         self.api_login("staff")
         self.product = self.make_product(name="Rose Water", stock=10)
 
-    def test_patch_with_stock_is_ignored_and_writes_no_movement(self):
+    def test_patch_with_stock_is_rejected_and_writes_no_movement(self):
         res = self.client.patch(
             f"/api/v1/store/products/{self.product.slug}/",
             {"stock": 999},
             format="json",
         )
-        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("stock", res.data["details"])
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 10)
         self.assertEqual(StockMovement.objects.count(), 0)
 
-    def test_put_with_stock_is_ignored_and_writes_no_movement(self):
+    def test_put_with_stock_is_rejected_and_writes_no_movement(self):
         res = self.client.put(
             f"/api/v1/store/products/{self.product.slug}/",
             {
                 "name": "Rose Water",
                 "description": "desc",
-                "price": "499.99",
-                "size": 50,
-                "stock": 999,
                 "category": "Floral",
+                "stock": 999,
             },
             format="json",
         )
-        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("stock", res.data["details"])
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 10)
         self.assertEqual(StockMovement.objects.count(), 0)
@@ -1713,36 +1725,35 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
     def test_update_response_still_reports_stock(self):
         res = self.client.patch(
             f"/api/v1/store/products/{self.product.slug}/",
-            {"stock": 999},
+            {"description": "Edited metadata."},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["stock"], 10)
 
-    def test_create_still_sets_opening_stock_without_movement(self):
-        """Creation is exempt: the requested stock is the opening balance, not an edit, so no movement row is expected."""
+    def test_create_sets_variant_opening_stock_without_movement(self):
+        """Creation is exempt: the variant's opening stock is not an edit, so no movement row is expected."""
         res = self.client.post(
             "/api/v1/store/products/",
             {
                 "name": "Opening Balance",
                 "description": "desc",
-                "price": "10.00",
-                "size": 30,
-                "stock": 42,
                 "category": "Floral",
+                "variants": [{"name": "Default", "price": "10.00", "stock": 42}],
             },
             format="json",
         )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["stock"], 42)
         created = Product.objects.get(slug="opening-balance")
-        self.assertEqual(created.stock, 42)
+        self.assertEqual(created.variants.get().stock, 42)
+        self.assertEqual(created.stock, 0)
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_adjust_stock_remains_the_sanctioned_edit_path(self):
         res = self.client.patch(
             f"/api/v1/store/products/{self.product.slug}/",
-            {"stock": 999},
+            {"description": "Edited metadata."},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
@@ -2046,48 +2057,35 @@ class ImageUploadSizeCapTests(ApiTestCase):
             "big.png", TINY_PNG + b"x" * fill_bytes, content_type="image/png"
         )
 
-    def test_oversized_api_upload_is_rejected_400(self):
+    def test_product_image_field_is_rejected_400(self):
         payload = {
             "name": "Too Big",
             "description": "d",
-            "price": "10.00",
-            "size": 30,
-            "stock": 1,
             "category": "Floral",
+            "variants": [{"name": "Default", "price": "10.00", "stock": 1}],
             "image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 + 1),
         }
         res = self.client.post("/api/v1/store/products/", payload, format="multipart")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("image", res.data["details"])
-        self.assertIn("maximum upload size", res.data["details"]["image"][0])
         self.assertFalse(Product.objects.filter(name="Too Big").exists())
 
-    def test_boundary_api_upload_passes(self):
-        payload = {
-            "name": "Exactly At Cap",
-            "description": "d",
-            "price": "10.00",
-            "size": 30,
-            "stock": 1,
-            "category": "Floral",
-            # Cap minus the TINY_PNG header already in the buffer: the body lands exactly at the limit, and
-            # `>` (not `>=`) admits it.
-            "image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 - len(TINY_PNG)),
-        }
-        res = self.client.post("/api/v1/store/products/", payload, format="multipart")
-        self.assertEqual(res.status_code, 201, res.data)
-        self.assertTrue(Product.objects.filter(name="Exactly At Cap").exists())
+    def test_boundary_product_image_upload_validator_passes(self):
+        from products.models import validate_image_size
+
+        # Cap minus the TINY_PNG header already in the buffer: the body lands
+        # exactly at the limit, and `>` (not `>=`) admits it.
+        boundary = self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 - len(TINY_PNG))
+        validate_image_size(boundary)
 
     def test_no_image_payload_still_passes(self):
         payload = {
             "name": "No Image",
             "description": "d",
-            "price": "10.00",
-            "size": 30,
-            "stock": 1,
             "category": "Floral",
+            "variants": [{"name": "Default", "price": "10.00", "stock": 1}],
         }
-        res = self.client.post("/api/v1/store/products/", payload, format="multipart")
+        res = self.client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(res.status_code, 201, res.data)
 
     def test_validator_passes_through_empty_values(self):
@@ -2097,21 +2095,14 @@ class ImageUploadSizeCapTests(ApiTestCase):
         validate_image_size(SimpleUploadedFile("empty.png", b""))
 
     def test_env_override_tightens_the_cap(self):
+        from django.core.exceptions import ValidationError
+
+        from products.models import validate_image_size
+
         with override_settings(MAX_UPLOAD_MB=1):
-            payload = {
-                "name": "Tighter Cap",
-                "description": "d",
-                "price": "10.00",
-                "size": 30,
-                "stock": 1,
-                "category": "Floral",
-                "image": self._png(1024 * 1024 + 1),
-            }
-            res = self.client.post(
-                "/api/v1/store/products/", payload, format="multipart"
-            )
-        self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("1 MB", res.data["details"]["image"][0])
+            with self.assertRaises(ValidationError) as ctx:
+                validate_image_size(self._png(1024 * 1024 + 1))
+        self.assertIn("1 MB", str(ctx.exception))
 
     def test_admin_form_rejects_oversized_upload(self):
         product = self.make_product(name="Admin Rose")

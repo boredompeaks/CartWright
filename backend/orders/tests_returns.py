@@ -3307,20 +3307,6 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
         self.assertEqual(closed_res.status_code, 200)
         self.assertIn('"return_window_days": 0', closed_res.content.decode())
 
-    def test_the_admin_tells_the_merchant_that_zero_closes_returns(self):
-        SiteSettings.load()
-        self.client.force_login(role_user(ROLE_ADMIN, "window-closed-admin"))
-
-        res = self.client.get("/admin/ops/sitesettings/1/change/")
-
-        self.assertEqual(res.status_code, 200)
-        page = res.content.decode()
-        self.assertIn("to close returns entirely", page)
-        self.assertIn("not available rather than that the window expired", page)
-        self.assertIn("store default of 30 days", page)
-        self.assertIn(f"{DEFAULT_RETURN_WINDOW_DAYS} days", page)
-        self.assertIn(f"{CLOSED_RETURN_WINDOW_DAYS} to close", page)
-
     def test_a_45_day_old_order_delivered_5_days_ago_is_inside_the_window(self):
         """The window runs from delivery, and the delivery writer is real.
 

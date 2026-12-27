@@ -24,8 +24,6 @@ from products.models import Product, ProductVariant
 
 URL = "/api/v1/admin/products/bulk-price/"
 BUDGET_VARIANT = 13
-BUDGET_LEGACY = 11
-BUDGET_MIXED = 15
 
 
 def _actor():
@@ -88,14 +86,9 @@ class BulkPriceQueryBudgetTests(_BulkPriceCase):
     def test_one_variant_item(self):
         self.assertEqual(self._count([_product("one", ("5.00", True))]), BUDGET_VARIANT)
 
-    def test_one_legacy_item(self):
-        self.assertEqual(self._count([_product("one")]), BUDGET_LEGACY)
-
-    def test_hundred_mixed_items_cost_a_constant(self):
-        products = [
-            _product(f"p{i}", *([("5.00", True)] if i % 2 else [])) for i in range(100)
-        ]
-        self.assertEqual(self._count(products), BUDGET_MIXED)
+    def test_hundred_variant_items_cost_a_constant(self):
+        products = [_product(f"p{i}", ("5.00", True)) for i in range(100)]
+        self.assertEqual(self._count(products), BUDGET_VARIANT)
 
 
 @tag("products")
@@ -104,15 +97,13 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
 
     def setUp(self):
         super().setUp()
-        self.legacy = _product("legacy", price="10.00")
         self.sole = _product("sole", ("5.00", True), ("1.00", False), price="7.00")
         self.unpriced = _product("unpriced", (None, True), price="8.00")
         self.same = _product("same", ("4.00", True), price="9.00")
-        self.slugless = _product("Slug Less", price="2.00")
+        self.slugless = _product("Slug Less", ("2.00", True), price="2.00")
         Product.objects.filter(pk=self.slugless.pk).update(slug=None)
         self.batch = [
             (self.same, "4"),
-            (self.legacy, "11.5"),
             (self.slugless, "3.00"),
             (self.sole, "6.00"),
             (self.unpriced, "2.25"),
@@ -151,7 +142,6 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
             {
                 "updated": [
                     {"product_id": self.same.pk, "price": "4.00"},
-                    {"product_id": self.legacy.pk, "price": "11.50"},
                     {"product_id": self.slugless.pk, "price": "3.00"},
                     {"product_id": self.sole.pk, "price": "6.00"},
                     {"product_id": self.unpriced.pk, "price": "2.25"},
@@ -166,11 +156,10 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
                 )
             ),
             [
-                ("legacy", Decimal("11.50"), False, False, None),
                 ("sole", Decimal("7.00"), True, True, Decimal("6.00")),
                 ("unpriced", Decimal("8.00"), True, True, Decimal("2.25")),
                 ("same", Decimal("9.00"), True, True, Decimal("4.00")),
-                ("slug-less", Decimal("3.00"), False, False, None),
+                ("slug-less", Decimal("2.00"), True, True, Decimal("3.00")),
             ],
         )
         self.assertEqual(
@@ -184,6 +173,7 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
                 (Decimal("1.00"), 3, False),
                 (Decimal("2.25"), 3, True),
                 (Decimal("4.00"), 3, True),
+                (Decimal("3.00"), 3, True),
             ],
         )
         self.assertEqual(
@@ -205,7 +195,6 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
             ],
             [
                 (str(self.same.pk), "same", None),
-                (str(self.legacy.pk), "legacy", change("10.00", "11.50")),
                 (str(self.slugless.pk), "Slug Less", change("2.00", "3.00")),
                 (str(self.sole.pk), "sole", change("5.00", "6.00")),
                 (str(self.unpriced.pk), "unpriced", change(None, "2.25")),
@@ -218,8 +207,6 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
         self.assertTrue(all(e.request_id and e.created_at for e in events))
         details = [
             f"'object_id': '{self.same.pk}', 'object_repr': 'same'}}",
-            f"'object_id': '{self.legacy.pk}', 'object_repr': 'legacy', 'changes': "
-            "[{'field': 'price', 'before': '10.00', 'after': '11.50'}]}",
             f"'object_id': '{self.slugless.pk}', 'object_repr': 'Slug Less', "
             "'changes': [{'field': 'price', 'before': '2.00', 'after': '3.00'}]}",
             f"'object_id': '{self.sole.pk}', 'object_repr': 'sole', 'changes': "
@@ -275,7 +262,7 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
         self.assertEqual(variant.price, Decimal("3.00"))
 
     def test_an_actorless_request_logs_no_admin_entry(self):
-        log_api_actions(RequestFactory().post(URL), [self.legacy], 2, "x")
+        log_api_actions(RequestFactory().post(URL), [self.sole], 2, "x")
         self.assertEqual(LogEntry.objects.count(), 0)
 
     def test_refusals_in_the_middle_write_nothing(self):
@@ -285,7 +272,7 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
             "Price can only be set directly when the product has exactly one "
             "active variant; set variant prices instead."
         )
-        head, tail = (self.legacy, "20.00"), (self.sole, "20.00")
+        head, tail = (self.slugless, "20.00"), (self.sole, "20.00")
         cases = [
             ((multi, "3.00"), f"items[1].price: {route}"),
             ((retired, "3.00"), f"items[1].price: {route}"),
@@ -302,8 +289,8 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
                 response = self.post(_body(head, middle, tail))
                 self.assertEqual(response.status_code, 400)
                 self.assertEqual(response.data["error"], message)
-        self.legacy.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("10.00"))
+        self.slugless.refresh_from_db()
+        self.assertEqual(self.slugless.price, Decimal("2.00"))
         self.assertEqual(
             list(ProductVariant.objects.order_by("pk").values_list("price")), prices
         )
@@ -313,10 +300,22 @@ class BulkPriceEffectParityTests(_BulkPriceCase):
 
 @tag("products")
 class SingleAndBulkPriceDifferentialTests(_BulkPriceCase):
-    """A rule gained or lost by only one of the two price paths fails here."""
+    """Product-level price writes are rejected; variant price paths must agree.
 
+    The cutover removed the product-level price write entirely: every shape and
+    price rejects a product-level PATCH/PUT with the same 400. Where a product
+    has a single active variant, a nested variant price write and the bulk
+    endpoint must produce one outcome; where there is no single active
+    destination the bulk endpoint refuses the row.
+    """
+
+    REJECTION = "This field is not accepted on the product; set it on a variant."
+    ROUTE = (
+        "Price can only be set directly when the product has exactly one "
+        "active variant; set variant prices instead."
+    )
     SHAPES = {
-        "legacy": (),
+        "variantless": (),
         "sole": (("5.00", True),),
         "retired_first": (("1.00", False), ("5.00", True)),
         "retired_last": (("5.00", True), ("1.00", False)),
@@ -377,36 +376,176 @@ class SingleAndBulkPriceDifferentialTests(_BulkPriceCase):
         ]
         return response, (self._state(product), sorted(signals, key=repr), audit)
 
-    def test_each_shape_and_price_has_one_outcome(self):
+    @staticmethod
+    def _active_index(shape):
+        active = [index for index, (_, flag) in enumerate(shape) if flag]
+        return active[0] if len(active) == 1 else None
+
+    def _nested_payload(self, product, shape, price):
+        rows = list(product.variants.order_by("pk"))
+        target = self._active_index(shape)
+        if target is None:
+            target = 0
+        payload = []
+        for index, row in enumerate(rows):
+            entry = {"name": row.name}
+            if index == target:
+                entry["price"] = price
+            payload.append(entry)
+        return payload
+
+    def test_product_level_price_write_is_rejected_for_every_shape_and_price(self):
         cases = [(shape, price) for shape in self.SHAPES for price in self.PRICES]
         for number, (shape, price) in enumerate(cases):
+            with self.subTest(method="patch", shape=shape, price=price):
+                product = _product(f"patch{number}", *self.SHAPES[shape])
+                response, effects = self._observe(
+                    product,
+                    partial(
+                        self.client.patch,
+                        f"/api/v1/store/products/{product.slug}/",
+                        {"price": price},
+                        format="json",
+                    ),
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data["details"]["price"], [self.REJECTION])
+                self.assertEqual(effects, (self._state(product), [], []))
+            with self.subTest(method="put", shape=shape, price=price):
+                product = _product(f"put{number}", *self.SHAPES[shape])
+                response, effects = self._observe(
+                    product,
+                    partial(
+                        self.client.put,
+                        f"/api/v1/store/products/{product.slug}/",
+                        {
+                            "name": product.name,
+                            "description": product.description,
+                            "category": product.category,
+                            "price": price,
+                        },
+                        format="json",
+                    ),
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data["details"]["price"], [self.REJECTION])
+                self.assertEqual(effects, (self._state(product), [], []))
+
+    def test_single_variant_price_write_and_bulk_price_have_one_outcome(self):
+        shapes = {
+            name: variants
+            for name, variants in self.SHAPES.items()
+            if self._active_index(variants) is not None
+        }
+        cases = [(shape, price) for shape in shapes for price in self.PRICES]
+        for number, (shape, price) in enumerate(cases):
             with self.subTest(shape=shape, price=price):
-                single, bulk = (
-                    _product(f"{side}{number}", *self.SHAPES[shape])
-                    for side in ("single", "bulk")
+                single = _product(f"single{number}", *shapes[shape])
+                bulk = _product(f"bulk{number}", *shapes[shape])
+                one, _ = self._observe(
+                    single,
+                    partial(
+                        self.client.patch,
+                        f"/api/v1/store/products/{single.slug}/",
+                        {
+                            "variants": self._nested_payload(
+                                single, shapes[shape], price
+                            )
+                        },
+                        format="json",
+                    ),
                 )
-                patch = partial(
-                    self.client.patch,
-                    f"/api/v1/store/products/{single.slug}/",
-                    {"price": price},
-                    format="json",
-                )
-                one, one_effects = self._observe(single, patch)
-                many, many_effects = self._observe(
-                    bulk, partial(self.post, _body((bulk, price)))
-                )
-                self.assertEqual(one.status_code, many.status_code)
-                if price == "-1.00":
-                    self.assertEqual(one.status_code, 400)
+                many, _ = self._observe(bulk, partial(self.post, _body((bulk, price))))
+                if price is None:
+                    # A variant price may be cleared (NULL); the bulk price
+                    # writer only sets a concrete price and rejects NULL.
+                    target = self._active_index(shapes[shape])
+                    self.assertEqual(one.status_code, 200)
+                    self.assertIsNone(one.data["price"])
+                    self.assertIsNone(one.data["variants"][target]["price"])
                     self.assertEqual(many.status_code, 400)
+                    self.assertEqual(
+                        many.data["error"],
+                        "items[0].price: This field may not be null.",
+                    )
+                    expected = [
+                        (
+                            None
+                            if index == target
+                            else None
+                            if value is None
+                            else Decimal(value),
+                            active,
+                        )
+                        for index, (value, active) in enumerate(shapes[shape])
+                    ]
+                    self.assertEqual(
+                        self._state(single),
+                        (Decimal("10.00"), None, True, True, expected),
+                    )
+                    initial = [
+                        (
+                            None if value is None else Decimal(value),
+                            active,
+                        )
+                        for value, active in shapes[shape]
+                    ]
+                    active_prices = [
+                        Decimal(value)
+                        for value, active in shapes[shape]
+                        if active and value is not None
+                    ]
+                    self.assertEqual(
+                        self._state(bulk),
+                        (
+                            Decimal("10.00"),
+                            min(active_prices) if active_prices else None,
+                            True,
+                            True,
+                            initial,
+                        ),
+                    )
+                    continue
+                self.assertEqual(one.status_code, many.status_code)
                 if one.status_code == 200:
                     self.assertEqual(
                         one.data["price"], many.data["updated"][0]["price"]
                     )
+                    self.assertEqual(self._state(single), self._state(bulk))
                 else:
-                    message = one.data["details"]["price"][0]
+                    target = self._active_index(shapes[shape])
+                    message = one.data["variants"][target]["price"][0]
                     self.assertEqual(many.data["error"], f"items[0].price: {message}")
-                self.assertEqual(one_effects, many_effects)
+                    self.assertEqual(self._state(single), self._state(bulk))
+
+    def test_bulk_price_refuses_shapes_without_a_single_active_destination(self):
+        shapes = {
+            name: variants
+            for name, variants in self.SHAPES.items()
+            if self._active_index(variants) is None
+        }
+        number = 0
+        for shape, variants in shapes.items():
+            for price in self.PRICES:
+                number += 1
+                with self.subTest(shape=shape, price=price):
+                    control = _product(f"control{number}", ("5.00", True))
+                    expected, _ = self._observe(
+                        control, partial(self.post, _body((control, price)))
+                    )
+                    product = _product(f"refuse{number}", *variants)
+                    before = self._state(product)
+                    many, effects = self._observe(
+                        product, partial(self.post, _body((product, price)))
+                    )
+                    self.assertEqual(many.status_code, 400)
+                    if expected.status_code == 400:
+                        self.assertEqual(many.data["error"], expected.data["error"])
+                    else:
+                        self.assertEqual(
+                            many.data["error"], f"items[0].price: {self.ROUTE}"
+                        )
+                    self.assertEqual(effects, (before, [], []))
 
 
 @tag("products")

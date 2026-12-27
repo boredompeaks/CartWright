@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Cartwright API
-  version: 0.1.0
+  version: 0.2.0
   description: 'Cartwright headless commerce core -- storefront, accounts, admin operations
     and the payment/carrier webhooks, under /api/v1/. Money travels as decimal JSON
     values (minor units exist only at the payment gateway). Every error response uses
@@ -1685,106 +1685,10 @@ paths:
         schema:
           type: string
           enum:
-          - af
-          - ar
-          - ar-dz
-          - ast
-          - az
-          - be
-          - bg
-          - bn
-          - br
-          - bs
-          - ca
-          - ckb
-          - cs
-          - cy
-          - da
-          - de
-          - dsb
-          - el
-          - en
-          - en-au
-          - en-gb
-          - eo
-          - es
-          - es-ar
-          - es-co
-          - es-mx
-          - es-ni
-          - es-ve
-          - et
-          - eu
-          - fa
-          - fi
+          - en-us
           - fr
-          - fy
-          - ga
-          - gd
-          - gl
-          - he
-          - hi
-          - hr
-          - hsb
-          - ht
-          - hu
-          - hy
-          - ia
-          - id
-          - ig
-          - io
-          - is
-          - it
-          - ja
-          - ka
-          - kab
-          - kk
-          - km
-          - kn
-          - ko
-          - ky
-          - lb
-          - lt
-          - lv
-          - mk
-          - ml
-          - mn
-          - mr
-          - ms
-          - my
-          - nb
-          - ne
-          - nl
-          - nn
-          - os
-          - pa
-          - pl
-          - pt
-          - pt-br
-          - ro
-          - ru
-          - sk
-          - sl
-          - sq
-          - sr
-          - sr-latn
-          - sv
+          - rw
           - sw
-          - ta
-          - te
-          - tg
-          - th
-          - tk
-          - tr
-          - tt
-          - udm
-          - ug
-          - uk
-          - ur
-          - uz
-          - vi
-          - zh-hans
-          - zh-hant
       tags:
       - schema
       security:
@@ -3819,8 +3723,9 @@ components:
           nullable: true
         quantity:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         created_at:
           type: string
           format: date-time
@@ -4415,8 +4320,9 @@ components:
           readOnly: true
         quantity:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         subtotal:
           type: string
           format: decimal
@@ -4513,11 +4419,11 @@ components:
     Patched_ProductWrite:
       type: object
       description: |-
-        Staff write surface: the same product fields plus nested ``variants``.
+        Staff write surface: product identity/tax-agnostic metadata + variants.
 
-        A create or update that names ``variants`` replaces the set and must name
-        at least one; a create that omits the key keeps the legacy client working
-        by minting one default variant from the submitted price/stock.
+        Strict cutover: product-level price/stock/size/weight/image/tax keys and
+        any unknown key are rejected with 400. Variants are required on create and
+        may be replaced on update; a create without them is never minted a default.
       properties:
         id:
           type: integer
@@ -4536,27 +4442,9 @@ components:
           type: string
         description:
           type: string
-        price:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
-        size:
-          type: integer
-          maximum: 9223372036854775807
-          minimum: 0
-          format: int64
-        stock:
-          type: integer
-          maximum: 9223372036854775807
-          minimum: 0
-          format: int64
         category:
           type: string
           maxLength: 50
-        image:
-          type: string
-          format: uri
-          nullable: true
         created_at:
           type: string
           format: date-time
@@ -4564,7 +4452,7 @@ components:
         variants:
           type: array
           items:
-            $ref: '#/components/schemas/_ProductVariant'
+            $ref: '#/components/schemas/_ProductVariantWrite'
     PaymentEventOutcomeEnum:
       enum:
       - applied
@@ -4602,9 +4490,8 @@ components:
         future model columns are never auto-exposed; the field set is pinned by a
         test.
 
-        ``price`` and ``stock`` are variant-derived while variant rows exist. A
-        legacy product with no variant rows falls back to its own columns, so the
-        migration that added variant authority cannot erase it from the store.
+        ``price`` and ``stock`` are strictly variant-derived (active variants
+        only); the legacy product columns are never a read fallback.
       properties:
         id:
           type: integer
@@ -4627,11 +4514,6 @@ components:
           type: string
           nullable: true
           readOnly: true
-        size:
-          type: integer
-          maximum: 9223372036854775807
-          minimum: 0
-          format: int64
         stock:
           type: integer
           readOnly: true
@@ -4671,7 +4553,6 @@ components:
       - in_stock
       - name
       - price
-      - size
       - stock
       - variant_count
       - variants
@@ -5448,7 +5329,6 @@ components:
           maxLength: 100
         image:
           type: string
-          format: uri
           nullable: true
         sku:
           type: string
@@ -5467,8 +5347,9 @@ components:
           type: boolean
         position:
           type: integer
-          maximum: 32767
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         size_value:
           type: string
           format: decimal
@@ -5477,17 +5358,74 @@ components:
         size_unit:
           type: string
           maxLength: 8
+        weight_grams:
+          type: integer
+          maximum: 9223372036854775807
+          minimum: 0
+          format: int64
+          nullable: true
+      required:
+      - id
+      - name
+    _ProductVariantWrite:
+      type: object
+      description: 'Nested variant write surface: pool image is a ProductImage primary
+        key.'
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          maxLength: 100
+        image:
+          type: integer
+          nullable: true
+        sku:
+          type: string
+          maxLength: 64
+        price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          nullable: true
+        stock:
+          type: integer
+          maximum: 9223372036854775807
+          minimum: 0
+          format: int64
+        is_active:
+          type: boolean
+        position:
+          type: integer
+          maximum: 9223372036854775807
+          minimum: 0
+          format: int64
+        size_value:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,6}(?:\.\d{0,2})?$
+          nullable: true
+        size_unit:
+          type: string
+          maxLength: 8
+        weight_grams:
+          type: integer
+          maximum: 9223372036854775807
+          minimum: 0
+          format: int64
+          nullable: true
       required:
       - id
       - name
     _ProductWrite:
       type: object
       description: |-
-        Staff write surface: the same product fields plus nested ``variants``.
+        Staff write surface: product identity/tax-agnostic metadata + variants.
 
-        A create or update that names ``variants`` replaces the set and must name
-        at least one; a create that omits the key keeps the legacy client working
-        by minting one default variant from the submitted price/stock.
+        Strict cutover: product-level price/stock/size/weight/image/tax keys and
+        any unknown key are rejected with 400. Variants are required on create and
+        may be replaced on update; a create without them is never minted a default.
       properties:
         id:
           type: integer
@@ -5506,27 +5444,9 @@ components:
           type: string
         description:
           type: string
-        price:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
-        size:
-          type: integer
-          maximum: 9223372036854775807
-          minimum: 0
-          format: int64
-        stock:
-          type: integer
-          maximum: 9223372036854775807
-          minimum: 0
-          format: int64
         category:
           type: string
           maxLength: 50
-        image:
-          type: string
-          format: uri
-          nullable: true
         created_at:
           type: string
           format: date-time
@@ -5534,15 +5454,14 @@ components:
         variants:
           type: array
           items:
-            $ref: '#/components/schemas/_ProductVariant'
+            $ref: '#/components/schemas/_ProductVariantWrite'
       required:
       - category
       - created_at
       - description
       - id
       - name
-      - price
-      - size
+      - variants
     _ReturnLineInput:
       type: object
       properties:

@@ -1136,6 +1136,11 @@ class ShippingAdminListQueryTests(ApiTestCase):
             rate(shipping_method, "10.00")
 
     def test_shipping_method_list_queries_do_not_grow_with_rows(self):
+        from backoffice.timezones import site_timezone_name
+
+        # Warm the store-timezone cache so the first measured admin request
+        # does not pay the one-time SiteSettings cache-miss query.
+        site_timezone_name()
         self._methods(0, 2)
         two = self._count("/admin/shipping/shippingmethod/")
         self._methods(2, 12)
@@ -1166,6 +1171,11 @@ class ShippingAdminListQueryTests(ApiTestCase):
             )
 
     def test_shipment_list_queries_do_not_grow_with_rows(self):
+        from backoffice.timezones import site_timezone_name
+
+        # Warm the store-timezone cache so the first measured admin request
+        # does not pay the one-time SiteSettings cache-miss query.
+        site_timezone_name()
         self._shipments(0, 2)
         two = self._count("/admin/shipping/shipment/")
         self._shipments(2, 12)

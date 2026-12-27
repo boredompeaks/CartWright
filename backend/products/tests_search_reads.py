@@ -279,7 +279,7 @@ class CatalogueSearchMatchTests(ApiTestCase):
 
     def test_facets_query_count(self):
         queryset = _apply_search(_catalogue_queryset(), "pure")
-        with self.assertNumQueries(5):
+        with self.assertNumQueries(4):
             facets = _facets_for(queryset)
         self.assertEqual(facets["categories"], [{"value": "Woody", "count": 2}])
 

@@ -435,15 +435,13 @@ class DelistWritePathScopeTests(ApiTestCase):
         client = self._client_for(self.staff)
         res = client.patch(
             f"/api/v1/store/products/{self.delisted.slug}/",
-            {"price": "399.99"},
+            {"variants": [{"name": "Default", "price": "399.99", "stock": 10}]},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.delisted.refresh_from_db()
-        # This fixture is a variant-less legacy product, so the price
-        # fix writes the legacy column (variant products route it to
-        # the sole variant instead — see ProductWritePermissionTests).
-        self.assertEqual(self.delisted.price, Decimal("399.99"))
+        variant = self.delisted.variants.get(name="Default")
+        self.assertEqual(variant.price, Decimal("399.99"))
         self.assertEqual(res.data["price"], "399.99")
         self.assertIs(self.delisted.is_active, False)
 
@@ -454,15 +452,15 @@ class DelistWritePathScopeTests(ApiTestCase):
             {
                 "name": "Scope Amber Clearance",
                 "description": "A fragrance with amber and vanilla notes.",
-                "price": "299.99",
-                "size": 50,
                 "category": "Amber",
+                "variants": [{"name": "Default", "price": "299.99", "stock": 10}],
             },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.delisted.refresh_from_db()
-        self.assertEqual(self.delisted.price, Decimal("299.99"))
+        variant = self.delisted.variants.get(name="Default")
+        self.assertEqual(variant.price, Decimal("299.99"))
         self.assertEqual(res.data["price"], "299.99")
         self.assertIs(self.delisted.is_active, False)
 

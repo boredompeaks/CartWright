@@ -1,6 +1,7 @@
 import logging
 import os
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -165,8 +166,12 @@ class Product(models.Model):
     slug = models.SlugField(max_length=100, unique=True, null=True, blank=True)
 
     description = models.TextField()
-    price = models.DecimalField(max_digits=10, decimal_places=2)
-    size = models.PositiveBigIntegerField()
+    # Deprecated frozen columns kept for the order/checkout/inventory
+    # fallback reads. New writes never move them; the stay null/0 defaults.
+    price = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
+    size = models.PositiveBigIntegerField(default=0)
     # Parcel weight (grams); NULL defers to the shipping fallback chain
     # (variant override, then SHIPPING_DEFAULT_WEIGHT_GRAMS).
     weight_grams = models.PositiveIntegerField(null=True, blank=True)
@@ -901,7 +906,16 @@ class ProductVariant(models.Model):
         related_name="variants",
     )
     name = models.CharField(max_length=100)
-    image = models.ImageField(
+    # Variant photo points into the product's ProductImage pool. The legacy
+    # ImageField column is preserved frozen/deprecated for migration reverse.
+    image = models.ForeignKey(
+        "ProductImage",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="variants",
+    )
+    legacy_image = models.ImageField(
         upload_to="products/variants/",
         blank=True,
         null=True,
@@ -986,7 +1000,30 @@ class ProductVariant(models.Model):
         # transaction may read it right after the write.
         self.product.refresh_variant_aggregates()
 
+    def _validate_image_ownership(self, update_fields):
+        if (
+            self.pk is not None
+            and update_fields is not None
+            and not {"image", "image_id", "product", "product_id"}.intersection(
+                update_fields
+            )
+        ):
+            return
+        if self.image_id is None:
+            return
+        owner_id = (
+            ProductImage.objects.filter(pk=self.image_id)
+            .values_list("product_id", flat=True)
+            .first()
+        )
+        if owner_id is None:
+            raise ValidationError("Variant image does not exist.")
+        if self.product_id is not None and owner_id != self.product_id:
+            raise ValidationError("Variant image must belong to the variant's product.")
+
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        self._validate_image_ownership(list(update_fields) if update_fields else None)
         # Retiring the last stocked variant is a product-wide sellout:
         # re-arm back-in-stock opt-ins like every other sellout path, or a
         # claimed row strands the next episode (#241 Devin). The parent
