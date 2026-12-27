@@ -26,7 +26,7 @@ from rest_framework.test import APIClient
 
 from common.roles import ROLE_SUPPORT, STAFF_ROLES
 from orders.management.commands import seed_demo
-from orders.models import Coupon, Invoice, Order, OrderItem
+from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
 from products.models import Product, StockMovement
 
 # Hand-written literals pinning the exact demo set: a change to STAFF_ROLES or the
@@ -329,6 +329,15 @@ class SeedDemoCleanupTests(TestCase):
                 financial_year="26-27",
                 sequence=number,
                 number=f"INV/26-27/{number:06d}",
+                issued_on=timezone.localdate(),
+                data={},
+            )
+            CreditNote.objects.create(
+                invoice=order.invoice,
+                gateway_refund_id=f"rfnd_{number}",
+                financial_year="26-27",
+                sequence=number,
+                number=f"CN/26-27/{number:06d}",
                 issued_on=timezone.localdate(),
                 data={},
             )

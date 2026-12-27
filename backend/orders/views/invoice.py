@@ -1,4 +1,4 @@
-"""GST invoice download, for whoever owns the order (account or guest token)."""
+"""GST document downloads, for whoever owns the order (account or guest token)."""
 
 from django.http import HttpResponse
 from drf_spectacular.utils import OpenApiTypes, extend_schema
@@ -11,28 +11,50 @@ from rest_framework.response import Response
 from config.openapi import ERROR_ENVELOPE_REF
 
 from ..access import order_not_found, resolve_owned_order
+from ..credit_notes import issue_credit_notes
 from ..invoice_pdf import invoice_response
 from ..invoices import InvoiceUnavailable, issue_invoice
 from ..models import Order
 
-
-@extend_schema(
+_PDF_SCHEMA = extend_schema(
     responses={
         (200, "application/pdf"): OpenApiTypes.BINARY,
         404: ERROR_ENVELOPE_REF,
         409: ERROR_ENVELOPE_REF,
     },
 )
-@api_view(["GET"])
-@permission_classes([AllowAny])
-@throttle_scope("invoice")
-def order_invoice(request: Request, order_id: int) -> HttpResponse:
+
+
+def _download(request, order_id, respond):
     try:
         order = resolve_owned_order(request, order_id)
     except Order.DoesNotExist:
         return order_not_found()
     try:
-        invoice = issue_invoice(order)
+        return respond(order)
     except InvoiceUnavailable as exc:
         return Response({"error": exc.message}, status=status.HTTP_409_CONFLICT)
-    return invoice_response(invoice)
+
+
+def invoice_download(order):
+    return invoice_response(issue_invoice(order))
+
+
+def credit_note_download(order):
+    return invoice_response(*issue_credit_notes(order), stem="credit-note")
+
+
+@_PDF_SCHEMA
+@api_view(["GET"])
+@permission_classes([AllowAny])
+@throttle_scope("invoice")
+def order_invoice(request: Request, order_id: int) -> HttpResponse:
+    return _download(request, order_id, invoice_download)
+
+
+@_PDF_SCHEMA
+@api_view(["GET"])
+@permission_classes([AllowAny])
+@throttle_scope("invoice")
+def order_credit_note(request: Request, order_id: int) -> HttpResponse:
+    return _download(request, order_id, credit_note_download)

@@ -12,7 +12,7 @@ from django.http import Http404, HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
-from django.utils.html import format_html
+from django.utils.html import format_html_join
 
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
@@ -43,8 +43,7 @@ from .events import notify_transition
 
 # The committed-uses count the coupon changelist displays (#236).
 from .inventory import coupon_committed_uses
-from .invoice_pdf import invoice_response
-from .invoices import InvoiceUnavailable, issue_invoice
+from .invoices import InvoiceUnavailable
 
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
@@ -90,6 +89,7 @@ from .state import (
 # ``items``, so the staff decision cannot read the list by a drifting second
 # rule.
 from .tax import REQUEST_KEY_PREFIX
+from .views.invoice import credit_note_download, invoice_download
 from .views.refund import refund_request_amount
 
 logger = logging.getLogger(__name__)
@@ -430,11 +430,16 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 name="orders_order_issue_refund",
             )
         ]
-        custom.append(
+        custom.extend(
             path(
-                "<path:object_id>/invoice/",
-                self.admin_site.admin_view(self.invoice_view),
-                name="orders_order_invoice",
+                f"<path:object_id>/{slug}/",
+                self.admin_site.admin_view(self.gst_document_view),
+                {"download": download},
+                name="orders_order_" + slug.replace("-", "_"),
+            )
+            for slug, download in (
+                ("invoice", invoice_download),
+                ("credit-note", credit_note_download),
             )
         )
         return custom + urls
@@ -443,21 +448,28 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     def gst_invoice(self, obj):
         if obj.pk is None:
             return "—"
-        return format_html(
-            '<a class="button" href="{}">Download GST invoice</a>',
-            reverse("admin:orders_order_invoice", args=[obj.pk]),
+        links = [("Download GST invoice", "invoice")]
+        if obj.refunds.filter(status=Refund.Status.PROCESSED).exists():
+            links.append(("Download credit notes", "credit_note"))
+        return format_html_join(
+            " ",
+            '<a class="button" href="{}">{}</a>',
+            (
+                (reverse(f"admin:orders_order_{name}", args=[obj.pk]), label)
+                for label, name in links
+            ),
         )
 
-    def invoice_view(self, request, object_id):
+    def gst_document_view(self, request, object_id, download):
         if not self.has_view_permission(request):
             raise PermissionDenied
         order = self.get_object(request, object_id)
         if order is None:
             raise Http404
         try:
-            return invoice_response(issue_invoice(order))
+            return download(order)
         except InvoiceUnavailable as exc:
-            self.message_user(request, f"No invoice: {exc.message}.", messages.ERROR)
+            self.message_user(request, f"No document: {exc.message}.", messages.ERROR)
             return HttpResponseRedirect(
                 reverse("admin:orders_order_change", args=[order.pk])
             )

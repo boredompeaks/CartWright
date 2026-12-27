@@ -7,7 +7,7 @@ from .views.checkout import (
     guest_order_detail,
 )
 from .views.guest_claim import guest_claim, guest_claim_account, guest_claim_recovery
-from .views.invoice import order_invoice
+from .views.invoice import order_credit_note, order_invoice
 from .views.order import order_detail, order_list
 from .views.payment import create_payment, verify_payment
 from .views.refund import refund_request
@@ -17,6 +17,7 @@ urlpatterns = [
     path("", order_list, name="order-list"),
     path("<int:order_id>/", order_detail, name="order-detail"),
     path("<int:order_id>/invoice/", order_invoice, name="order-invoice"),
+    path("<int:order_id>/credit-note/", order_credit_note, name="order-credit-note"),
     # Mounted under the v1 store family by config/urls.py; the view owns the
     # uniform 404 for a foreign order.
     path(

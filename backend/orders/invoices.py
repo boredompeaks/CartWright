@@ -53,30 +53,39 @@ def issue_invoice(order):
         return existing
     data = _snapshot(order)
     _check_printable(data)
+    return create_numbered(Invoice, "INV", {"order": order}, data=data)
+
+
+def create_numbered(model, prefix, unique, **fields):
+    """A new row with the next number in this financial year's series.
+
+    ``unique`` identifies what is being numbered; if another request numbers
+    it first, that row is returned.
+    """
     issued_on = timezone.localdate(timezone=INVOICE_TIME_ZONE)
     start = issued_on.year - (issued_on.month < 4)
     year = f"{start % 100:02d}-{(start + 1) % 100:02d}"
     for _ in range(_NUMBER_ATTEMPTS):
-        series = Invoice.objects.filter(financial_year=year)
+        series = model.objects.filter(financial_year=year)
         sequence = (series.aggregate(last=Max("sequence"))["last"] or 0) + 1
         if sequence > _LAST_SEQUENCE:
-            raise InvoiceUnavailable("this year's invoice series is full")
+            raise InvoiceUnavailable(f"this year's {prefix} series is full")
         try:
             with transaction.atomic():
-                return Invoice.objects.create(
-                    order=order,
+                return model.objects.create(
                     financial_year=year,
                     sequence=sequence,
-                    # 16 characters, the CGST Rule 46(b) ceiling.
-                    number=f"INV/{year}/{sequence:06d}",
+                    # 16 characters at most, the CGST ceiling.
+                    number=f"{prefix}/{year}/{sequence:06d}",
                     issued_on=issued_on,
-                    data=data,
+                    **unique,
+                    **fields,
                 )
         except IntegrityError:
-            existing = Invoice.objects.filter(order=order).first()
+            existing = model.objects.filter(**unique).first()
             if existing is not None:
                 return existing
-    raise InvoiceUnavailable("invoice numbering is busy, try again")
+    raise InvoiceUnavailable(f"{prefix} numbering is busy, try again")
 
 
 def _check_printable(value):

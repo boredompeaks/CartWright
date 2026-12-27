@@ -58,7 +58,7 @@ financial record.
 | `Order.email`? | **Not collected** — correspondence rides the account email. Guest checkout (SPEC-3-02) MUST add its contact email here and to this register. |
 
 `Invoice.data` copies the name, address, phone and any customer GSTIN as
-printed; it is retained like the order and erasure does not change it.
+printed, and `CreditNote.data` copies it again; both are retained like the order and erasure does not change it.
 
 ### cart (`Cart`, `CartItem`)
 

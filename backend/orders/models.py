@@ -2206,12 +2206,9 @@ class GuestClaimCode(models.Model):
         return f"Guest claim code #{self.pk} for order {self.order_id}"
 
 
-class Invoice(models.Model):
-    """A numbered GST invoice and the frozen content it was issued with."""
+class NumberedDocument(models.Model):
+    """A consecutively numbered GST document with its content frozen."""
 
-    order = models.OneToOneField(
-        Order, on_delete=models.PROTECT, related_name="invoice"
-    )
     financial_year = models.CharField(max_length=5)
     sequence = models.PositiveIntegerField()
     number = models.CharField(max_length=16, unique=True)
@@ -2220,11 +2217,28 @@ class Invoice(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
+        abstract = True
         constraints = [
             models.UniqueConstraint(
-                fields=("financial_year", "sequence"), name="invoice_year_sequence"
+                fields=("financial_year", "sequence"),
+                name="%(class)s_year_sequence",
             )
         ]
 
     def __str__(self):
         return self.number
+
+
+class Invoice(NumberedDocument):
+    order = models.OneToOneField(
+        Order, on_delete=models.PROTECT, related_name="invoice"
+    )
+
+
+class CreditNote(NumberedDocument):
+    invoice = models.ForeignKey(
+        Invoice, on_delete=models.PROTECT, related_name="credit_notes"
+    )
+    # Not a key to Refund: recovery deletes and replaces refund rows, and the
+    # provider's id is what stays with the money.
+    gateway_refund_id = models.CharField(max_length=100, unique=True)

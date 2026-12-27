@@ -57,7 +57,7 @@ from django.utils import timezone
 
 from accounts.models import TOTPDevice
 from common import totp
-from orders.models import Coupon, Invoice, Order, OrderItem
+from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
 from orders.state import fulfilment_for_status, payment_for_status
 from orders.views.checkout import (
     ORDER_NUMBER_ATTEMPTS,
@@ -682,7 +682,8 @@ def clean():
             user__username=SUPERADMIN_USERNAME,
             idempotency_key__in=[row["idempotency_key"] for row in order_rows],
         )
-        # PROTECT: a seeded order invoiced during the walk takes its invoice along.
+        # PROTECT: documents issued during the walk go with their seeded order.
+        CreditNote.objects.filter(invoice__order__in=orders).delete()
         Invoice.objects.filter(order__in=orders).delete()
         orders.delete()
         Product.objects.filter(slug__in=[row["slug"] for row in TEST_PRODUCTS]).delete()

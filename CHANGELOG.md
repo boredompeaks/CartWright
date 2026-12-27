@@ -10,6 +10,7 @@ All notable changes to Cartwright are recorded here. The format follows
 ### Added
 
 - feat(orders): GST tax invoice PDFs, for the order's owner, account or guest (`GET .../orders/<id>/invoice/`) and from the order admin. Set the address and GSTIN under Invoice settings; run migrations.
+- feat(orders): GST credit note PDFs for processed refunds (`GET .../orders/<id>/credit-note/`) and from the order admin; run migrations.
 - feat(ops): Prometheus metrics on an unpublished `:9808` listener (web and Celery worker), load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
 
 ### Changed

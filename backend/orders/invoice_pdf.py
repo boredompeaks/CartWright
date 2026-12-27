@@ -13,7 +13,14 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import (
+    PageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
 from .models import Invoice
 
@@ -58,9 +65,9 @@ def _text(*parts, style="BodyText"):
     return Paragraph(body, _STYLES[style])
 
 
-def render_invoice(invoice):
-    """The PDF bytes for ``invoice``."""
-    data = invoice.data
+def _story(document):
+    data = document.data
+    label = data.get("number_label", "Invoice")
     seller, to = data["seller"], data["recipient"]
     rows = [[_text(title) for title in _COLUMNS]]
     for line in data["lines"]:
@@ -82,9 +89,9 @@ def render_invoice(invoice):
         totals.insert(0, ("Discount (already deducted)", data["discount"]))
     if Decimal(data["rounding"]):
         totals.append(("Rounding", data["rounding"]))
-    totals.append(("Invoice total (INR)", data["total"]))
+    totals.append((f"{label} total (INR)", data["total"]))
 
-    story = [
+    return [
         _text(data["title"], style="Title"),
         _text(
             seller["name"],
@@ -94,8 +101,9 @@ def render_invoice(invoice):
         ),
         Spacer(1, 4 * mm),
         _text(
-            f"Invoice no: {invoice.number}",
-            f"Invoice date: {invoice.issued_on:%d-%m-%Y}",
+            f"{label} no: {document.number}",
+            f"{label} date: {document.issued_on:%d-%m-%Y}",
+            *([f"Against invoice: {data['against']}"] if "against" in data else []),
             f"Order: {data['order_number']}",
         ),
         Spacer(1, 4 * mm),
@@ -124,20 +132,28 @@ def render_invoice(invoice):
         Spacer(1, 16 * mm),
         _text(f"For {seller['name']}", "", "", "Authorised signatory"),
     ]
+
+
+def render_documents(documents):
+    """One PDF holding ``documents``, each starting on its own page."""
+    story: list = []
+    for document in documents:
+        story += [PageBreak()] * bool(story) + _story(document)
     buffer = BytesIO()
+    first = documents[0]
     SimpleDocTemplate(
         buffer,
         pagesize=A4,
-        title=f"{data['title']} {invoice.number}",
+        title=f"{first.data['title']} {first.number}",
         leftMargin=15 * mm,
         rightMargin=15 * mm,
     ).build(story)
     return buffer.getvalue()
 
 
-def invoice_response(invoice):
-    response = HttpResponse(render_invoice(invoice), content_type="application/pdf")
-    filename = f"invoice-{invoice.number.replace('/', '-')}.pdf"
+def invoice_response(*documents, stem="invoice"):
+    response = HttpResponse(render_documents(documents), content_type="application/pdf")
+    filename = f"{stem}-{documents[0].number.replace('/', '-')}.pdf"
     response["Content-Disposition"] = f'attachment; filename="{filename}"'
     return response
 

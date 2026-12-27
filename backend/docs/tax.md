@@ -82,6 +82,13 @@ invoice on first use (`orders/invoices.py`). Seller details are the admin's
 Invoice settings; the order page has the staff download. Cancelled, refunded
 and COD-refused orders are withheld. Fonts: Noto, SIL OFL (`orders/fonts/`).
 
+`GET .../orders/<id>/credit-note/` (and the order page button) gives one PDF of
+credit notes, one `CN/YY-YY/NNNNNN` note per processed refund
+(`orders/credit_notes.py`). Amount and tax are the refund's stored figures,
+split across the invoice lines, or across the returned items. Notes are keyed
+on the provider's refund id and numbered on first download. A fully refunded
+order needs its invoice to have been issued before the refund.
+
 ## GMV and KPIs
 
 - **GMV (gross payable)**: sum of `Order.total_amount` over orders in the
