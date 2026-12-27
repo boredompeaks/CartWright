@@ -1,3 +1,20 @@
+#header {
+    position: sticky;
+    top: 0;
+    z-index: 1100;
+    transition: transform 0.2s ease;
+}
+
+#header.bo-header-hidden {
+    transform: translateY(-100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #header {
+        transition: none;
+    }
+}
+
 .bo-tip {
     display: inline-flex;
     align-items: center;
@@ -87,4 +104,20 @@
 
 .bo-help-panel li {
     margin: 0.35rem 0;
+}
+
+/* Dashboard, activity and audit tables fill their module width. */
+.bo-dashboard table,
+.bo-fit-table {
+    width: 100%;
+    table-layout: auto;
+}
+
+.bo-dashboard table th,
+.bo-dashboard table td,
+.bo-fit-table th,
+.bo-fit-table td {
+    padding: 8px 10px;
+    word-break: break-word;
+    overflow-wrap: anywhere;
 }

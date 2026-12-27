@@ -12,10 +12,18 @@ from common.onboarding import staff_only
 from common.permissions import get_user_roles
 
 from .forms import PreferencesForm
-from .onboarding_steps import role_context, steps_for_user
+from .models import THEME_CHOICES
+from .onboarding_steps import (
+    is_setup_capable,
+    role_context,
+    setup_steps_for_user,
+    steps_for_user,
+)
 from .preferences import get_or_create_preferences, resolve_preferences
 
 MAX_TOOLTIP_KEY_LENGTH = 64
+
+_VALID_THEMES = frozenset(value for value, _ in THEME_CHOICES)
 
 
 @staff_only
@@ -56,11 +64,13 @@ def preferences(request):
 @staff_only
 def wizard(request):
     user = request.user
+    setup_mode = is_setup_capable(user)
+    visible_steps = setup_steps_for_user(user) if setup_mode else steps_for_user(user)
     if request.method == "POST":
         action = request.POST.get("action", "")
         if action == "complete":
             key = request.POST.get("step", "")
-            if key not in {step.key for step in steps_for_user(user)}:
+            if key not in {step.key for step in visible_steps}:
                 return HttpResponseBadRequest("Unknown onboarding step.")
             row = get_or_create_preferences(user)
             state = dict(row.ui_state or {})
@@ -75,11 +85,14 @@ def wizard(request):
             state = dict(row.ui_state or {})
             state["skipped"] = True
             row.ui_state = state
-            row.save(update_fields=["ui_state", "updated_at"])
+            row.setup_dismissed_at = timezone.now()
+            row.save(update_fields=["ui_state", "setup_dismissed_at", "updated_at"])
+            request.session.pop("backoffice_show_wizard", None)
         elif action == "finish":
             row = get_or_create_preferences(user)
             row.onboarding_completed_at = timezone.now()
             row.save(update_fields=["onboarding_completed_at", "updated_at"])
+            request.session.pop("backoffice_show_wizard", None)
         else:
             return HttpResponseBadRequest("Unknown onboarding action.")
         return redirect("backoffice:wizard")
@@ -88,14 +101,49 @@ def wizard(request):
     context = admin.site.each_context(request)
     context.update(
         {
-            "title": "Setup guide",
-            "steps": steps_for_user(user),
+            "title": "Store setup" if setup_mode else "Setup guide",
+            "steps": visible_steps,
+            "setup_mode": setup_mode,
+            "done_count": sum(1 for step in visible_steps if step.is_done),
             "onboarding_completed_at": prefs.onboarding_completed_at,
             "skipped": bool(prefs.ui_state.get("skipped")),
             **role_context(user),
         }
     )
     return render(request, "backoffice/wizard.html", context)
+
+
+@staff_only
+@require_POST
+def setup_dismiss(request):
+    row = get_or_create_preferences(request.user)
+    state = dict(row.ui_state or {})
+    state["skipped"] = True
+    row.ui_state = state
+    row.setup_dismissed_at = timezone.now()
+    row.save(update_fields=["ui_state", "setup_dismissed_at", "updated_at"])
+    request.session.pop("backoffice_show_wizard", None)
+    return redirect("admin:index")
+
+
+@staff_only
+@require_POST
+def theme(request):
+    if request.content_type == "application/json":
+        try:
+            payload = json.loads(request.body or b"{}")
+        except (ValueError, TypeError):
+            return HttpResponseBadRequest("Invalid JSON.")
+        requested = payload.get("theme") if isinstance(payload, dict) else None
+    else:
+        requested = request.POST.get("theme")
+    if not isinstance(requested, str) or requested not in _VALID_THEMES:
+        return HttpResponseBadRequest("Invalid theme.")
+
+    row = get_or_create_preferences(request.user)
+    row.theme = requested
+    row.save(update_fields=["theme", "updated_at"])
+    return JsonResponse({"ok": True, "theme": requested})
 
 
 @staff_only

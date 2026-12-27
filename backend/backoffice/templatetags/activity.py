@@ -2,6 +2,7 @@
 
 from django import template
 
+from backoffice.audit_format import format_audit_entry
 from common.models import AuditEvent
 
 register = template.Library()
@@ -29,14 +30,5 @@ def activity_stream(limit=DEFAULT_LIMIT, order=None):
         entries = entries.filter(order_id=order_id)
     rows = list(entries[: _bounded_limit(limit)])
     for entry in rows:
-        detail = entry.detail if isinstance(entry.detail, dict) else {}
-        # Precomputed so a detail key named "items" cannot shadow dict.items().
-        entry.detail_items = list(detail.items())
-        object_repr = detail.get("object_repr")
-        if isinstance(object_repr, str) and object_repr:
-            entry.safe_object_label = object_repr
-        elif entry.order_id:
-            entry.safe_object_label = f"Order #{entry.order_id}"
-        else:
-            entry.safe_object_label = ""
+        entry.display = format_audit_entry(entry)
     return {"entries": rows}

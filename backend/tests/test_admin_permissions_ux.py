@@ -121,6 +121,16 @@ class RolePickerChangeFormTests(ApiTestCase):
         )
         self.assertContains(res, "What this account can do")
 
+    def test_the_role_picker_is_collapsed_until_opened(self):
+        self.target.groups.add(Group.objects.get(name=ROLE_SUPPORT))
+
+        res = self.client.get(self.url)
+        content = res.content.decode()
+
+        self.assertIn('<details class="role-picker">', content)
+        self.assertIn("<summary>Staff roles: Support</summary>", content)
+        self.assertNotIn('<details class="role-picker" open', content)
+
     def test_a_role_change_still_confirms_and_then_toggles_group_membership(self):
         marketing_pk = str(Group.objects.get(name=ROLE_MARKETING).pk)
         payload = user_change_post(

@@ -27,12 +27,17 @@ NAV_GROUPS = (
     (
         "shipping",
         "Shipping",
-        ("shipping.shipment", "shipping.shippingmethod", "shipping.shippingrate"),
+        (
+            "shipping.shipment",
+            "shipping.shippingmethod",
+            "shipping.shippingrate",
+            "shipping.shippingprovider",
+        ),
     ),
     (
         "settings",
         "Settings",
-        ("ops.sitesettings",),
+        ("ops.sitesettings", "tax.taxpolicy", "tax.taxrate"),
     ),
     (
         "advanced",
@@ -45,9 +50,6 @@ NAV_GROUPS = (
             "orders.orderstatusevent",
             "orders.ordertaxline",
             "shipping.shipmentevent",
-            "shipping.shippingprovider",
-            "tax.taxpolicy",
-            "tax.taxrate",
             "cart.cart",
         ),
     ),

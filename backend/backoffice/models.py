@@ -21,6 +21,7 @@ class StaffPreference(models.Model):
     language = models.CharField(max_length=16, blank=True, default="")
     theme = models.CharField(max_length=8, choices=THEME_CHOICES, default="auto")
     onboarding_completed_at = models.DateTimeField(null=True, blank=True)
+    setup_dismissed_at = models.DateTimeField(null=True, blank=True)
     wizard_step = models.CharField(max_length=64, blank=True, default="")
     tooltips_seen = models.JSONField(default=list, blank=True)
     ui_state = models.JSONField(default=dict, blank=True)

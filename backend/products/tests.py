@@ -41,7 +41,12 @@ from common.testing import (
 from config.settings import _env_int
 from orders.models import Order
 from products.admin import ProductAdmin
-from products.models import Product, StockMovement, StockReservation
+from products.models import (
+    Product,
+    ProductImage,
+    StockMovement,
+    StockReservation,
+)
 from products.serializers import ProductSerializer
 
 # 1x1 transparent PNG so ImageField can hold a real thumbnail
@@ -1150,6 +1155,11 @@ class ProductAdminTests(ApiTestCase):
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_change_page_renders_with_movement_inline_and_preview(self):
+        ProductImage.objects.create(
+            product=self.with_image,
+            image=SimpleUploadedFile("rose.png", TINY_PNG, content_type="image/png"),
+            position=0,
+        )
         self.with_image.adjust_stock(
             None, 7, StockMovement.Reason.RESTOCK, "initial fill"
         )
@@ -1157,14 +1167,16 @@ class ProductAdminTests(ApiTestCase):
         res = self.client.get(f"/admin/products/product/{self.with_image.id}/change/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "Inventory history (all mutations)")
-        self.assertContains(res, "rose_")
+        self.assertContains(res, "products/gallery/rose")
         self.assertContains(
             res, "Imaged Rose: +7 (restock)"
         )  # movement __str__ in the inline
 
         res = self.client.get(f"/admin/products/product/{self.plain.id}/change/")
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, "No image uploaded.")
+        self.assertContains(res, "images-TOTAL_FORMS")
+        self.assertContains(res, "images-heading")
+        self.assertContains(res, "Images")
 
     def test_adjust_stock_action_full_flow(self):
         res = self._run_action("adjust_stock", self.plain)
@@ -2114,14 +2126,21 @@ class ImageUploadSizeCapTests(ApiTestCase):
                 "size": 30,
                 "stock": 1,
                 "category": "Floral",
-                "products-stockmovement_set-TOTAL_FORMS": "0",
-                "products-stockmovement_set-INITIAL_FORMS": "0",
-                "products-stockmovement_set-MIN_NUM_FORMS": "0",
-                "products-stockmovement_set-MAX_NUM_FORMS": "1000",
-                "image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 + 1),
+                "images-TOTAL_FORMS": "1",
+                "images-INITIAL_FORMS": "0",
+                "images-MIN_NUM_FORMS": "0",
+                "images-MAX_NUM_FORMS": "10",
+                "images-0-image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 + 1),
+                "images-0-alt_text": "Too big",
+                "images-0-position": "0",
+                "stock_movements-TOTAL_FORMS": "0",
+                "stock_movements-INITIAL_FORMS": "0",
+                "stock_movements-MIN_NUM_FORMS": "0",
+                "stock_movements-MAX_NUM_FORMS": "1000",
             },
         )
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "maximum upload size")
         product.refresh_from_db()
         self.assertFalse(product.image)
+        self.assertEqual(product.images.count(), 0)

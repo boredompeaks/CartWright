@@ -1,6 +1,7 @@
 """Admin polish: tax-regime fields, merchant labels, titles, empty states, tips."""
 
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 from django.contrib import admin
@@ -9,7 +10,6 @@ from django.template import Context, Template
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
-from backoffice.models import StaffPreference
 from products.admin import gst_regime_active
 from products.models import Product
 
@@ -146,18 +146,20 @@ class MerchantLabelTests(TestCase):
         request.user = self.root
         form = admin.site._registry[Product].get_form(request)()
 
-        self.assertEqual(form._meta.labels["slug"], "URL handle")
+        self.assertEqual(form._meta.labels["slug"], "Web address")
         self.assertEqual(
             form._meta.help_texts["slug"],
-            "Generated automatically from the name.",
+            "Preview generated from the product name; saved automatically.",
         )
         self.assertEqual(form.fields["hsn_code"].label, "HSN code (GST)")
 
     def test_product_change_page_renders_the_merchant_label(self):
         res = self.client.get(reverse("admin:products_product_add"))
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, "URL handle")
-        self.assertContains(res, "Generated automatically from the name.")
+        self.assertContains(res, "Web address")
+        self.assertContains(
+            res, "Preview generated from the product name; saved automatically."
+        )
         self.assertContains(res, "HSN code (GST)")
 
 
@@ -233,19 +235,31 @@ class ProductTipPlacementTests(TestCase):
         self.root = make_superuser("polish-tips")
         self.client.force_login(self.root)
 
-    def test_product_change_form_shows_help_panel_tips(self):
+    def test_product_change_form_uses_js_injected_question_tips(self):
         res = self.client.get(reverse("admin:products_product_add"))
 
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, "About these fields")
-        self.assertContains(res, 'data-bo-tip-key="slug"')
-        self.assertContains(res, 'data-bo-tip-key="hsn"')
-        self.assertContains(res, 'data-bo-tip-key="stock"')
+        # The old prose panel is gone; tips are injected by the form script.
+        self.assertNotContains(res, "About these fields")
+        self.assertContains(res, "backoffice/product-form.js")
+        self.assertContains(res, "backoffice/tooltips.js")
 
-    def test_dismissed_tip_key_is_omitted_for_the_staff_user(self):
-        StaffPreference.objects.create(user=self.root, tooltips_seen=["slug"])
-        res = self.client.get(reverse("admin:products_product_add"))
-
-        self.assertEqual(res.status_code, 200)
-        self.assertNotContains(res, 'data-bo-tip-key="slug"')
-        self.assertContains(res, 'data-bo-tip-key="hsn"')
+        script = (
+            Path(__file__).resolve().parent.parent
+            / "backoffice"
+            / "static"
+            / "backoffice"
+            / "product-form.js"
+        ).read_text(encoding="utf-8")
+        for key in (
+            "product.slug",
+            "product.hsn_code",
+            "product.tax_code",
+            "product.price",
+            "product.stock",
+            "product.size",
+            "product.weight_grams",
+            "product.images",
+        ):
+            with self.subTest(key=key):
+                self.assertIn(key, script)

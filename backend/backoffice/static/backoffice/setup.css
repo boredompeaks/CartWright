@@ -1,0 +1,108 @@
+.bo-setup-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    background: rgba(15, 23, 42, 0.55);
+}
+
+.bo-setup-modal {
+    width: min(32rem, 100%);
+    padding: 1.5rem;
+    border-radius: 10px;
+    background: #fff;
+    color: #1f2933;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.25);
+}
+
+.bo-setup-modal h2 {
+    margin: 0 0 0.5rem;
+    font-size: 1.35rem;
+}
+
+.bo-setup-modal p {
+    margin: 0 0 1.25rem;
+    line-height: 1.5;
+}
+
+.bo-setup-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
+}
+
+.bo-setup-primary,
+.bo-setup-dismiss {
+    display: inline-block;
+    padding: 0.55rem 1rem;
+    border-radius: 6px;
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
+.bo-setup-primary {
+    background: #1f4e8c;
+    color: #fff;
+    text-decoration: none;
+}
+
+.bo-setup-primary:hover,
+.bo-setup-primary:focus {
+    background: #163a69;
+    color: #fff;
+}
+
+.bo-setup-dismiss {
+    border: 1px solid #c9d3e0;
+    background: #fff;
+    color: #1f2933;
+}
+
+.bo-setup-dismiss:hover,
+.bo-setup-dismiss:focus {
+    background: #f1f5f9;
+}
+
+.bo-setup-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
+    margin: 0 0 1rem;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid #c9d3e0;
+    border-radius: 6px;
+    background: #f5f8fc;
+    font-size: 0.85rem;
+}
+
+.bo-setup-bar form {
+    margin: 0;
+}
+
+.bo-setup-bar button {
+    padding: 0.2rem 0.5rem;
+    font-size: 0.8rem;
+}
+
+@media (prefers-color-scheme: dark) {
+    .bo-setup-modal {
+        background: #1f2933;
+        color: #f1f5f9;
+    }
+
+    .bo-setup-dismiss {
+        border-color: #4b5563;
+        background: #1f2933;
+        color: #f1f5f9;
+    }
+
+    .bo-setup-bar {
+        border-color: #4b5563;
+        background: #1f2933;
+    }
+}

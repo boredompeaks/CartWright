@@ -2,19 +2,23 @@
 
 {% block content %}
 <div id="content-main">
-  <h1>Setup guide</h1>
+  <h1>{% if setup_mode %}Store setup{% else %}Setup guide{% endif %}</h1>
 
   <p>
     {% if is_superuser %}
-      You are signed in as a Django superuser, which holds every capability.
+      You are signed in as a full-access superuser, which can reach every part of the admin.
     {% elif is_superadmin_role %}
-      You hold the <strong>superadmin</strong> role (not a Django superuser).
+      You hold the <strong>superadmin</strong> role (a management-only access manager, not a full-access superuser).
     {% elif roles %}
       Your staff role{{ roles|length|pluralize }}: {{ roles|join:", " }}.
     {% else %}
       Your account has no staff role assigned yet.
     {% endif %}
   </p>
+
+  {% if setup_mode %}
+    <p><strong>{{ done_count }} of {{ steps|length }} done</strong></p>
+  {% endif %}
 
   {% if onboarding_completed_at %}
     <p>Setup completed on {{ onboarding_completed_at }}.</p>

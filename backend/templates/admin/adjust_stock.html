@@ -13,6 +13,11 @@
     <ul>
       {% for p in products %}<li><strong>{{ p.name }}</strong> — current stock: {{ p.stock }}</li>{% endfor %}
     </ul>
+    <p>
+      Choose <strong>Add or remove</strong> to move stock by a quantity, or
+      <strong>Set total to</strong> to enter the new stock level — the difference
+      from the current stock is written to the inventory ledger.
+    </p>
     <fieldset class="module aligned">
       {{ form.as_p }}
     </fieldset>

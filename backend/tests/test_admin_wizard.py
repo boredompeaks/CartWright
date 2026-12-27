@@ -3,9 +3,12 @@ from decimal import Decimal
 
 from django.contrib.auth.models import Group, User
 from django.test import tag
+from django.utils import timezone
 
+from accounts.models import TOTPDevice
 from backoffice.models import StaffPreference
 from backoffice.onboarding_steps import role_context, steps_for_user
+from common import totp
 from common.roles import (
     ROLE_ADMIN,
     ROLE_CATALOGUE,
@@ -13,7 +16,7 @@ from common.roles import (
     ROLE_SUPERADMIN,
     ROLE_SUPPORT,
 )
-from common.testing import ApiTestCase
+from common.testing import TEST_TOTP_SECRET, ApiTestCase
 from ops.models import SiteSettings
 from orders.models import Order
 from shipping.models import ShippingMethod
@@ -251,55 +254,88 @@ class WizardViewTests(ApiTestCase):
 
 @tag("e2e")
 class WizardFirstEntryTests(ApiTestCase):
-    def _roleless_staff(self, username):
-        return make_staff(username)
+    def _setup_user(self, username, role=ROLE_ADMIN):
+        user = make_staff(username, role)
+        TOTPDevice.objects.create(
+            user=user,
+            secret=TEST_TOTP_SECRET,
+            enabled=True,
+            confirmed_at=timezone.now(),
+        )
+        return user
 
     def _login(self, client, user):
+        device = user.totp_device
+        device.refresh_from_db()
+        base = totp.now() // totp.STEP
+        counter = base if device.last_used_counter is None else base + 1
         res = client.post(
             "/admin/login/",
-            {"username": user.username, "password": TEST_PASSWORD},
+            {
+                "username": user.username,
+                "password": TEST_PASSWORD,
+                "totp": totp.hotp(device.secret, counter),
+            },
         )
         self.assertEqual(res.status_code, 302)
         return res
 
-    def test_first_admin_index_visit_after_real_login_redirects_once(self):
-        user = self._roleless_staff("wiz-first")
+    def test_first_admin_index_visit_after_real_login_shows_the_setup_modal_once(self):
+        user = self._setup_user("wiz-first")
         self._login(self.client, user)
 
         first = self.client.get("/admin/")
 
-        self.assertEqual(first.status_code, 302)
-        self.assertEqual(first["Location"], WIZARD_URL)
-        self.assertFalse(StaffPreference.objects.exists())
+        self.assertEqual(first.status_code, 200)
+        self.assertTrue(first.context["backoffice_show_setup_modal"])
+        self.assertContains(first, 'role="dialog"')
+        self.assertContains(first, "Welcome! Let's set up your store.")
+        self.assertContains(first, 'href="/admin/wizard/"')
+        self.assertNotIn("backoffice_show_wizard", self.client.session)
 
+        second = self.client.get("/admin/")
+        self.assertEqual(second.status_code, 200)
+        self.assertNotContains(second, 'role="dialog"')
         self.assertEqual(self.client.get(WIZARD_URL).status_code, 200)
-        self.assertEqual(self.client.get("/admin/").status_code, 200)
 
-    def test_force_login_never_redirects_to_the_wizard(self):
-        user = self._roleless_staff("wiz-force")
+    def test_force_login_never_shows_the_setup_modal(self):
+        user = self._setup_user("wiz-force")
         self.client.force_login(user)
-
-        self.assertEqual(self.client.get("/admin/").status_code, 200)
-
-    def test_completed_onboarding_skips_the_redirect(self):
-        user = self._roleless_staff("wiz-done")
-        StaffPreference.objects.create(user=user)
-        self._login(self.client, user)
-        self.client.post(WIZARD_URL, {"action": "finish"})
 
         res = self.client.get("/admin/")
 
         self.assertEqual(res.status_code, 200)
+        self.assertNotContains(res, 'role="dialog"')
 
-    def test_skipped_onboarding_skips_the_redirect(self):
-        user = self._roleless_staff("wiz-skip")
+    def test_completed_onboarding_suppresses_the_modal(self):
+        user = self._setup_user("wiz-done")
+        StaffPreference.objects.create(
+            user=user, onboarding_completed_at=timezone.now()
+        )
         self._login(self.client, user)
-        self.assertEqual(self.client.get("/admin/")["Location"], WIZARD_URL)
-        self.client.post(WIZARD_URL, {"action": "skip"})
+
+        res = self.client.get("/admin/")
+
+        self.assertEqual(res.status_code, 200)
+        self.assertNotContains(res, 'role="dialog"')
+
+    def test_dismiss_persists_and_suppresses_the_modal_on_the_next_login(self):
+        user = self._setup_user("wiz-skip")
+        self._login(self.client, user)
+        self.assertContains(self.client.get("/admin/"), 'role="dialog"')
+
+        dismissed = self.client.post("/admin/setup/dismiss/")
+
+        self.assertEqual(dismissed.status_code, 302)
+        row = StaffPreference.objects.get(user=user)
+        self.assertIsNotNone(row.setup_dismissed_at)
+        self.assertTrue(row.ui_state["skipped"])
         self.client.logout()
         self._login(self.client, user)
 
-        self.assertEqual(self.client.get("/admin/").status_code, 200)
+        res = self.client.get("/admin/")
+        self.assertEqual(res.status_code, 200)
+        self.assertNotContains(res, 'role="dialog"')
 
 
 @tag("e2e")

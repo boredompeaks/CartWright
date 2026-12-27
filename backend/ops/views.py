@@ -12,6 +12,7 @@ from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from backoffice.audit_format import format_audit_entry
 from common import pressure
 from common.admission import admission_snapshot
 from common.models import AuditEvent
@@ -316,12 +317,8 @@ def audit_log(request):
     filter_params.pop("page", None)
     paginator = Paginator(entries, AUDIT_PAGE_SIZE)
     page = paginator.get_page(request.GET.get("page"))
-    # PR177-delta1: template lookup of detail.items resolves a detail key
-    # named "items" first, so precompute its items here instead.
     for entry in page:
-        entry.detail_items = (
-            list(entry.detail.items()) if isinstance(entry.detail, dict) else []
-        )
+        entry.display = format_audit_entry(entry)
     context = admin.site.each_context(request)
     context.update(
         {

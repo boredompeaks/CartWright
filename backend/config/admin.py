@@ -18,13 +18,12 @@ feature is untouched.
 
 from django.conf import settings
 from django.contrib.admin import AdminSite
-from django.http import HttpResponseRedirect
-from django.urls import reverse
 
 from accounts.mfa_form import MFAAdminAuthenticationForm
 from accounts.mfa_messages import MFA_ENROLLMENT_REQUIRED
 from backoffice.branding import admin_branding
 from backoffice.nav import regroup_app_list
+from backoffice.onboarding_steps import is_setup_capable
 from backoffice.preferences import resolve_preferences
 from config.apps import MFAAdminConfig  # noqa: F401
 
@@ -47,17 +46,22 @@ class MFAAdminSite(AdminSite):
 
     def index(self, request, extra_context=None):
         user = request.user
-        if (
-            user.is_authenticated
-            and user.is_active
-            and user.is_staff
-            and request.session.pop(WIZARD_SESSION_KEY, False)
-        ):
-            prefs = resolve_preferences(user)
-            if prefs.onboarding_completed_at is None and not prefs.ui_state.get(
-                "skipped"
-            ):
-                return HttpResponseRedirect(reverse("backoffice:wizard"))
+        if user.is_authenticated and user.is_active and user.is_staff:
+            first_login = request.session.pop(WIZARD_SESSION_KEY, False)
+            if first_login and is_setup_capable(user):
+                prefs = resolve_preferences(user)
+                dismissed = bool(
+                    prefs.row is not None and prefs.row.setup_dismissed_at is not None
+                )
+                if (
+                    prefs.onboarding_completed_at is None
+                    and not dismissed
+                    and not prefs.ui_state.get("skipped")
+                ):
+                    extra_context = {
+                        **(extra_context or {}),
+                        "backoffice_show_setup_modal": True,
+                    }
         return super().index(request, extra_context)
 
     def login(self, request, extra_context=None):

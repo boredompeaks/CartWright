@@ -325,7 +325,8 @@ class ProductGalleryAdminTests(ApiTestCase):
         res = self.client.get(f"/admin/products/product/{self.product.id}/change/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "images-TOTAL_FORMS")
-        self.assertContains(res, "Product images")
+        self.assertContains(res, "images-heading")
+        self.assertContains(res, "Images")
 
     def test_variant_change_page_renders_image_field(self):
         variant = self.product.variants.first()

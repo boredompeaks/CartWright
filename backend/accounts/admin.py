@@ -19,8 +19,8 @@ from backoffice.role_descriptions import (
 from common.admin import CONFIRM_FIELD, CONFIRMATION_YES, RoleAwareModelAdmin
 from common.audit import log_mutation
 from common.models import AuditEvent
-from common.permissions import user_may_assign_role
-from common.roles import ROLE_GRANT_CAPABILITY, ROLE_SUPERADMIN, STAFF_ROLES
+from common.permissions import user_has_capability, user_may_assign_role
+from common.roles import ROLE_SUPERADMIN, STAFF_ROLES
 from orders.models import Order
 
 # The login form and throttle live in ``mfa_form`` so config.admin can import
@@ -40,21 +40,27 @@ ROLE_CHANGE_ACTION = "staff_role_change"
 ROLE_CHANGE_WARNING = (
     "adds or removes staff authority on this account. Confirm to continue."
 )
+SELF_EDIT_MESSAGE = "You can't change your own roles or permissions. Ask another admin."
 
 
 class RoleCardsWidget(forms.CheckboxSelectMultiple):
-    """Render the role options as explanatory cards, posting the same Group pks.
+    """Render the role options as a collapsed card picker, posting the same Group pks.
 
     It keeps ``CheckboxSelectMultiple``'s multi-value handling, so POSTed
-    ``staff_roles`` pks validate exactly as the previous multi-select did.
+    ``staff_roles`` pks validate exactly as the previous multi-select did. The
+    native ``details`` element needs no script and stays closed until opened.
     """
 
     def render(self, name, value, attrs=None, renderer=None):
         selected = {str(item) for item in (value or ())}
         cards = []
+        selected_labels = []
         for option_value, option_label in self.choices:
             info = role_info(str(option_label))
             input_id = f"id_{name}_{option_value}"
+            checked = str(option_value) in selected
+            if checked:
+                selected_labels.append(info["label"])
             surfaces = format_html_join(
                 "",
                 '<li><a href="{}">{}</a></li>',
@@ -82,14 +88,18 @@ class RoleCardsWidget(forms.CheckboxSelectMultiple):
                     name,
                     option_value,
                     input_id,
-                    mark_safe(" checked") if str(option_value) in selected else "",
+                    mark_safe(" checked") if checked else "",
                     info["label"],
                     info["description"],
                     surfaces_html,
                 )
             )
         return format_html(
-            '<div class="role-picker">{}</div>',
+            '<details class="role-picker">'
+            "<summary>Staff roles: {}</summary>"
+            '<div class="role-picker-body">{}</div>'
+            "</details>",
+            ", ".join(selected_labels) or "None selected",
             mark_safe("".join(cards)),
         )
 
@@ -107,9 +117,8 @@ class StoreUserChangeForm(UserChangeForm):
         queryset=Group.objects.none(),
         required=False,
         label="Staff roles",
-        help_text="The staff roles from the RBAC map (spec 1.1). "
-        "Assigning or removing them requires the staff.manage capability; "
-        "the superadmin role additionally requires platform.configure.",
+        help_text="Pick what this person can do. Changing roles is confirmed "
+        "and recorded.",
         widget=RoleCardsWidget,
     )
 
@@ -192,32 +201,43 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
 
     def get_fieldsets(self, request, obj=None):
         fieldsets = super().get_fieldsets(request, obj)
+        if obj is None:
+            return fieldsets
         # Least privilege: the roles section exists only for staff.manage holders
-        # on staff users; rebuild the tuple, never mutate class state.
-        if obj is not None and not (
-            self._map_grants(request, "change") and obj.is_staff
-        ):
-            filtered = []
-            for name, options in fieldsets:
-                options = dict(options)
-                if "fields" in options:
-                    fields = tuple(
-                        field
-                        for field in options["fields"]
-                        if field not in ("account_summary", "staff_roles")
-                    )
-                    if not fields:
-                        continue
-                    options["fields"] = fields
-                filtered.append((name, options))
-            return tuple(filtered)
-        return fieldsets
+        # on staff users; rebuild the tuple, never mutate class state. Your own
+        # roles are never editable here, whatever your tier.
+        drop = set()
+        if not (self._map_grants(request, "change") and obj.is_staff):
+            drop |= {"account_summary", "staff_roles"}
+        if self._is_self_edit(request, obj):
+            drop.add("staff_roles")
+            fieldsets = (
+                ("Your own account", {"fields": ("self_edit_notice",)}),
+            ) + tuple(fieldsets)
+        if not drop:
+            return fieldsets
+        filtered = []
+        for name, options in fieldsets:
+            options = dict(options)
+            if "fields" in options:
+                fields = tuple(
+                    field for field in options["fields"] if field not in drop
+                )
+                if not fields:
+                    continue
+                options["fields"] = fields
+            filtered.append((name, options))
+        return tuple(filtered)
 
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)
         # A declared field rides in every built form even when stripped here; the
         # POST gate and save_model guard refuse any off-flow use, so that is safe.
-        if obj is not None and self._map_grants(request, "change") and obj.is_staff:
+        if obj is not None and self._is_self_edit(request, obj):
+            # Your own roles are read-only, so the field leaves the form entirely:
+            # a posted value can then neither validate nor reach cleaned_data.
+            form.base_fields.pop("staff_roles", None)
+        elif obj is not None and self._map_grants(request, "change") and obj.is_staff:
             # Exactly the role groups, narrowed to what this caller may assign:
             # the refusal below is the authority, this keeps the offer honest.
             form.base_fields["staff_roles"].queryset = Group.objects.filter(
@@ -227,6 +247,27 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
                 name__in=STAFF_ROLES
             )
         return form
+
+    @staticmethod
+    def _is_self_edit(request, obj):
+        return obj is not None and obj.pk == request.user.pk
+
+    def has_view_permission(self, request, obj=None):
+        """``staff.manage`` holders see the account list too.
+
+        The management tier needs to reach the rows it administers even though it
+        holds no ``customers.read``; readers without either capability stay out.
+        """
+        return (
+            request.user.is_superuser
+            or user_has_capability(request.user, "customers.read")
+            or user_has_capability(request.user, "staff.manage")
+        )
+
+    def has_delete_permission(self, request, obj=None):
+        if self._is_self_edit(request, obj):
+            return False
+        return super().has_delete_permission(request, obj)
 
     def _assignable_roles(self, request):
         return tuple(
@@ -245,11 +286,12 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
 
         The check is on the diff in both directions — unminting the top tier is
         an escalation too — and it raises rather than silently dropping the role.
+        A role may be refused for either the grant capability or the capability
+        ceiling, so the message names the role and no internal identifier.
         """
         for role in self._restricted_roles(request, groups):
             raise PermissionDenied(
-                f'Assigning the "{role}" role requires the '
-                f"{ROLE_GRANT_CAPABILITY[role]} capability."
+                f'You do not have permission to change the "{role}" role.'
             )
 
     # ``staff.manage`` covers every user row, including the Django superuser
@@ -331,10 +373,20 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     def get_readonly_fields(self, request, obj=None):
         readonly = tuple(super().get_readonly_fields(request, obj)) + (
             "account_summary",
+            "self_edit_notice",
         )
-        if obj is not None and not request.user.is_superuser:
+        if obj is not None and (
+            not request.user.is_superuser or self._is_self_edit(request, obj)
+        ):
+            # Even a Django superuser may not rewrite its own flags: a self
+            # lockout has no other door back in.
             return readonly + self.PRIVILEGE_FLAGS
         return readonly
+
+    @admin.display(description="Your own account")
+    def self_edit_notice(self, obj):
+        """The plain-English reason your own roles are read-only here."""
+        return SELF_EDIT_MESSAGE
 
     @admin.display(description="What this account can do")
     def account_summary(self, obj):
@@ -403,6 +455,11 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             return
         desired = set(form.cleaned_data["staff_roles"])
         held = {g for g in obj.groups.all() if g.name in STAFF_ROLES}
+        if self._is_self_edit(request, obj):
+            # Defense in depth: no one moves their own roles, whatever the path.
+            if desired != held:
+                raise PermissionDenied(SELF_EDIT_MESSAGE)
+            return
         self._refuse_restricted_roles(request, held ^ desired)
         if held != desired:
             # #186: record the structured twin BEFORE the per-direction
@@ -434,6 +491,10 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
         # The seam of the shipped view flow, entered before the form is
         # validated: the only place that can stop the save before save_model runs.
+        if request.method == "POST" and str(object_id) == str(request.user.pk):
+            target = self.get_object(request, object_id)
+            if self._self_privilege_change_attempted(request, target):
+                raise PermissionDenied(SELF_EDIT_MESSAGE)
         pending = self._pending_role_change(request, object_id)
         if pending is not None:
             return self.render_confirmation(
@@ -455,13 +516,41 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             f"admin:{meta.app_label}_{meta.model_name}_change", args=[obj.pk]
         )
 
+    def _self_privilege_change_attempted(self, request, target):
+        """Whether this POST tries to move the caller's own roles or user flags.
+
+        Only a real difference counts, and an absent key is no difference: the
+        self-edit form renders neither field, so a plain profile save posts
+        nothing for them.
+        """
+        if target is None:
+            return False
+        if "staff_roles" in request.POST:
+            held = set(target.groups.filter(name__in=STAFF_ROLES))
+            submitted = {
+                pk for pk in request.POST.getlist("staff_roles") if pk.isdigit()
+            }
+            desired = set(Group.objects.filter(pk__in=submitted, name__in=STAFF_ROLES))
+            if desired != held:
+                return True
+        for flag in self.PRIVILEGE_FLAGS:
+            if flag not in request.POST:
+                continue
+            if flag == "user_permissions":
+                posted = {int(pk) for pk in request.POST.getlist(flag) if pk.isdigit()}
+                if posted != set(target.user_permissions.values_list("pk", flat=True)):
+                    return True
+            elif bool(request.POST.get(flag)) != bool(getattr(target, flag)):
+                return True
+        return False
+
     def _pending_role_change(self, request, object_id):
         """The role add/remove this POST would commit, as a detail payload, or None.
 
         The check is a diff, never a presence test (an emptied multi-select sends
         no key at all, and that is a removal); the commit leg, callers without
-        ``staff.manage`` and non-staff targets return None so the ordinary view
-        flow keeps its own guards.
+        ``staff.manage``, self edits and non-staff targets return None so the
+        ordinary view flow keeps its own guards.
         """
         if request.method != "POST" or object_id is None:
             return None
@@ -471,6 +560,10 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             return None
         target = self.get_object(request, object_id)
         if target is None or not target.is_staff:
+            return None
+        if self._is_self_edit(request, target):
+            # A self edit never reaches the role interstitial; a real diff was
+            # already refused above, and the form posts no roles on self.
             return None
         held = set(target.groups.filter(name__in=STAFF_ROLES))
         # The interstitial reports the diff, it does not validate it: the form's

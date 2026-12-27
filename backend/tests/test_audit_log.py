@@ -259,7 +259,7 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         self.assertContains(page, "Catalogue item created")
         self.assertContains(page, "Catalogue")
         self.assertContains(page, "Ledger Rose")
-        self.assertContains(page, "req-g61-marker")
+        self.assertNotContains(page, "req-g61-marker")
 
     def test_actor_filter_narrows_to_exact_username(self):
         alice = make_role_user(ROLE_CATALOGUE, "filter-alice")
@@ -480,7 +480,8 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         self.assertNotIn("detail-marker", cells[3])
 
     def test_detail_key_named_items_renders(self):
-        # PR177-delta1: a detail key "items" must not shadow dict.items().
+        # PR177-delta1: a detail key "items" must not shadow dict.items();
+        # the formatter hides the internal "items" key and humanizes the rest.
         self.client.raise_request_exception = False
         AuditEvent.record(
             AuditEvent.EventType.CATALOGUE_CREATED,
@@ -489,5 +490,5 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         )
         page = self.client.get("/admin/audit-log/")
         self.assertEqual(page.status_code, 200)
-        self.assertContains(page, "items: x")
-        self.assertContains(page, "other: 1")
+        self.assertNotContains(page, "items: x")
+        self.assertContains(page, "Other: 1")

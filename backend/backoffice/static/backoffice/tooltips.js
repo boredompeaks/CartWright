@@ -2,6 +2,41 @@
 (function () {
     var STORAGE_KEY = "backoffice-tooltip-dismissed";
     var DISMISS_URL = "/admin/preferences/tooltip-dismissed/";
+    var HIDE_DELAY_MS = 150;
+
+    // [selector, tooltip key, tooltip text]: annotations for ambiguous admin controls.
+    var BUTTON_TIPS = [
+        ['.submit-row input[name="_save"]', "btn.save", "Save your changes."],
+        [
+            '.submit-row input[name="_continue"]',
+            "btn.continue",
+            "Save and keep editing this page.",
+        ],
+        [
+            '.submit-row input[name="_addanother"]',
+            "btn.addanother",
+            "Save and create another one.",
+        ],
+        ['.object-tools a.addlink', "btn.addlink", "Create a new item."],
+        [
+            "a.deletelink",
+            "btn.delete",
+            "Delete this item. You will be asked to confirm.",
+        ],
+        ["#changelist-search input[type=submit]", "btn.search", "Search the list."],
+        [
+            "#changelist-form .actions button[type=submit], #changelist-form .actions input[type=submit]",
+            "btn.bulk",
+            "Run the chosen bulk action on the selected rows.",
+        ],
+        [
+            "#result_list thead th .text a",
+            "btn.sort",
+            "Click a column heading to sort.",
+        ],
+        [".paginator a", "btn.paginate", "Go to another page."],
+        ["a.historylink", "btn.history", "See the change history."],
+    ];
 
     function readLocal() {
         try {
@@ -41,6 +76,9 @@
     var popover = null;
     var popoverHovered = false;
     var hideTimer = null;
+    var activeTrigger = null;
+    var activeKey = "";
+    var activeText = "";
 
     function removePopover() {
         if (popover && popover.parentNode) {
@@ -48,6 +86,9 @@
         }
         popover = null;
         popoverHovered = false;
+        activeTrigger = null;
+        activeKey = "";
+        activeText = "";
     }
 
     function hidePopover() {
@@ -58,21 +99,50 @@
         removePopover();
     }
 
+    function pointerInPopover() {
+        if (!popover) {
+            return false;
+        }
+        if (popoverHovered) {
+            return true;
+        }
+        try {
+            return popover.matches(":hover");
+        } catch (err) {
+            return false;
+        }
+    }
+
+    function focusInPopover() {
+        return !!(
+            popover &&
+            document.activeElement &&
+            popover.contains(document.activeElement)
+        );
+    }
+
     function scheduleHide() {
         if (hideTimer) {
             window.clearTimeout(hideTimer);
         }
         hideTimer = window.setTimeout(function () {
-            if (!popoverHovered) {
-                hidePopover();
+            hideTimer = null;
+            if (pointerInPopover() || focusInPopover()) {
+                return;
             }
-        }, 150);
+            hidePopover();
+        }, HIDE_DELAY_MS);
     }
 
     function dismiss(key, trigger) {
         rememberLocally(key);
         hidePopover();
-        if (trigger && trigger.parentNode) {
+        if (
+            trigger &&
+            trigger.classList &&
+            trigger.classList.contains("bo-tip") &&
+            trigger.parentNode
+        ) {
             trigger.parentNode.removeChild(trigger);
         }
         try {
@@ -131,48 +201,159 @@
         pop.appendChild(body);
         pop.appendChild(close);
         pop.addEventListener("mouseenter", function () {
+            if (hideTimer) {
+                window.clearTimeout(hideTimer);
+                hideTimer = null;
+            }
             popoverHovered = true;
         });
-        pop.addEventListener("mouseleave", scheduleHide);
+        pop.addEventListener("mouseleave", function () {
+            popoverHovered = false;
+            scheduleHide();
+        });
 
         document.body.appendChild(pop);
         positionPopover(pop, trigger);
         popover = pop;
-        popoverHovered = true;
+        popoverHovered = false;
+        activeTrigger = trigger;
+        activeKey = key;
+        activeText = text;
     }
 
-    function setupTip(tip) {
-        var key = tip.getAttribute("data-bo-tip-key");
-        var text = tip.getAttribute("data-bo-tip") || "";
-        if (!key || wasDismissed(key)) {
-            if (tip.parentNode) {
-                tip.parentNode.removeChild(tip);
-            }
+    function visibleText(el) {
+        var text = el.value || el.textContent || "";
+        return text.trim();
+    }
+
+    function annotateElement(el, key, text) {
+        if (el.hasAttribute("data-bo-tip-key") || el.classList.contains("bo-tip")) {
             return;
         }
-        function open() {
-            try {
-                showPopover(tip, key, text);
-            } catch (err) {
-                /* never throw from an event handler */
-            }
+        if (!visibleText(el)) {
+            return;
         }
-        tip.addEventListener("mouseenter", open);
-        tip.addEventListener("focus", open);
-        tip.addEventListener("click", function (event) {
-            event.preventDefault();
-            open();
-        });
-        tip.addEventListener("mouseleave", scheduleHide);
-        tip.addEventListener("blur", scheduleHide);
+        el.setAttribute("data-bo-tip-key", key);
+        el.setAttribute("data-bo-tip", text);
+    }
+
+    function annotate(root) {
+        try {
+            if (!root || !root.querySelectorAll) {
+                return;
+            }
+            for (var i = 0; i < BUTTON_TIPS.length; i += 1) {
+                var nodes = root.querySelectorAll(BUTTON_TIPS[i][0]);
+                for (var j = 0; j < nodes.length; j += 1) {
+                    annotateElement(nodes[j], BUTTON_TIPS[i][1], BUTTON_TIPS[i][2]);
+                }
+            }
+        } catch (err) {
+            /* annotation is optional */
+        }
+    }
+
+    function annotateTarget(node) {
+        if (!node || node.nodeType !== 1 || !node.closest) {
+            return;
+        }
+        try {
+            for (var i = 0; i < BUTTON_TIPS.length; i += 1) {
+                var el = node.closest(BUTTON_TIPS[i][0]);
+                if (el) {
+                    annotateElement(el, BUTTON_TIPS[i][1], BUTTON_TIPS[i][2]);
+                }
+            }
+        } catch (err) {
+            /* annotation is optional */
+        }
+    }
+
+    function findTip(node) {
+        if (!node || node.nodeType !== 1 || !node.closest) {
+            return null;
+        }
+        annotateTarget(node);
+        return node.closest("[data-bo-tip-key]");
+    }
+
+    function openFromEvent(event) {
+        try {
+            var tip = findTip(event.target);
+            if (!tip) {
+                return;
+            }
+            var key = tip.getAttribute("data-bo-tip-key");
+            var text = tip.getAttribute("data-bo-tip") || "";
+            if (!key) {
+                return;
+            }
+            if (wasDismissed(key)) {
+                if (tip.classList.contains("bo-tip") && tip.parentNode) {
+                    tip.parentNode.removeChild(tip);
+                }
+                return;
+            }
+            if (activeTrigger === tip && popover) {
+                return;
+            }
+            showPopover(tip, key, text);
+        } catch (err) {
+            /* never throw from an event handler */
+        }
+    }
+
+    function closeFromEvent(event) {
+        try {
+            if (!activeTrigger) {
+                return;
+            }
+            var related = event.relatedTarget;
+            if (related && related.nodeType === 1) {
+                if (activeTrigger.contains(related)) {
+                    return;
+                }
+                if (popover && popover.contains(related)) {
+                    return;
+                }
+            }
+            var target = event.target;
+            var tip =
+                target && target.closest
+                    ? target.closest("[data-bo-tip-key]")
+                    : null;
+            if (tip && tip !== activeTrigger) {
+                return;
+            }
+            scheduleHide();
+        } catch (err) {
+            /* never throw from an event handler */
+        }
     }
 
     function init() {
         try {
-            var tips = document.querySelectorAll(".bo-tip[data-bo-tip-key]");
-            for (var i = 0; i < tips.length; i += 1) {
-                setupTip(tips[i]);
-            }
+            annotate(document);
+            document.addEventListener("mouseover", openFromEvent);
+            document.addEventListener("focusin", openFromEvent);
+            document.addEventListener("mouseout", closeFromEvent);
+            document.addEventListener("focusout", closeFromEvent);
+            document.addEventListener("click", function (event) {
+                try {
+                    var target = event.target;
+                    var tip =
+                        target && target.closest
+                            ? target.closest(".bo-tip[data-bo-tip-key]")
+                            : null;
+                    if (!tip) {
+                        return;
+                    }
+                    event.preventDefault();
+                    openFromEvent(event);
+                } catch (err) {
+                    /* never throw from an event handler */
+                }
+            });
             document.addEventListener("keydown", function (event) {
                 if (event.key === "Escape") {
                     hidePopover();

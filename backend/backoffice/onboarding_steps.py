@@ -81,6 +81,8 @@ _STEP_SPECS = (
 
 TAKE_TOUR_KEY = "take_tour"
 
+SETUP_CAPABILITY = "settings.manage"
+
 
 def _step_is_done(key: str, ui_state: dict) -> bool:
     if key == "store_identity":
@@ -97,6 +99,13 @@ def _step_is_done(key: str, ui_state: dict) -> bool:
     if key == TAKE_TOUR_KEY:
         return key in (ui_state.get("completed") or [])
     return False
+
+
+def is_setup_capable(user) -> bool:
+    """Whether ``user`` may run the first-time store setup flow."""
+    if not (user and user.is_authenticated and user.is_staff):
+        return False
+    return bool(user.is_superuser or user_has_capability(user, SETUP_CAPABILITY))
 
 
 def _user_may_act(user, capabilities: frozenset[str]) -> bool:
@@ -125,6 +134,11 @@ def steps_for_user(user) -> list[WizardStep]:
             )
         )
     return steps
+
+
+def setup_steps_for_user(user) -> list[WizardStep]:
+    """Store-setup steps only: the guided tour belongs to role onboarding."""
+    return [step for step in steps_for_user(user) if step.key != TAKE_TOUR_KEY]
 
 
 def role_context(user) -> dict:

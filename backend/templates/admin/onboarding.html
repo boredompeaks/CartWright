@@ -4,18 +4,15 @@
 <h1>Staff onboarding</h1>
 
 <p>
-  Every role below is read from <code>common.roles.CAPABILITY_ROLES</code>, and
-  the surfaces and actions beside each capability are read from the registered
-  admin (<code>capability_map</code>, <code>action_capabilities</code> and
-  <code>scoped_view_capability</code>). Nothing on this page is a second,
-  hand-maintained list of either.
+  Each role below is a plain-English guide to what it can reach in the admin.
+  Capabilities the current account holds are marked <strong>you hold this</strong>{% if is_superuser %} (a full-access superuser holds every capability){% endif %}.
 </p>
 
 <p>
-  {{ surface_count }} registered admin surface{{ surface_count|pluralize }} declare
-  RBAC metadata. Capabilities the current account holds are marked
-  <strong>you hold this</strong>{% if is_superuser %} (the superuser bypass holds
-  every capability){% endif %}.
+  A <strong>full-access superuser</strong> can reach everything in the admin.
+  The <strong>superadmin</strong> role is a management-tier access manager: it
+  reaches the areas listed below and does not need a full-access superuser
+  account.
 </p>
 
 <p>
@@ -48,38 +45,39 @@
       Runs the store day to day: adds staff, changes settings and manages every
       operational area, but cannot promote a superadmin.
     {% elif role.name == "superadmin" %}
-      Owns platform configuration and can grant the superadmin tier; unlike a
-      Django superuser, it only reaches areas its capabilities cover.
+      Manages staff access and high-privilege settings and can grant the
+      superadmin tier; unlike a full-access superuser, it reaches only the areas
+      listed below.
     {% else %}
       A staff role.
     {% endif %}
   </p>
 
   <table>
-    <caption>Capabilities held by the {{ role.label }} role</caption>
+    <caption>What the {{ role.label }} role can do</caption>
     <thead>
       <tr>
-        <th scope="col">Capability</th>
-        <th scope="col">Admin surfaces and actions it unlocks</th>
+        <th scope="col">Access</th>
+        <th scope="col">Admin areas it unlocks</th>
       </tr>
     </thead>
     <tbody>
       {% for capability in role.capabilities %}
-      <tr{% if capability.held_by_user %} class="held-capability"{% endif %}>
+      <tr{% if capability.held_by_user %} class="held-capability"{% endif %}{% if capability.name == "refunds.create" or capability.name == "shipping.manage" or capability.name == "reports.read" or capability.name == "platform.configure" or capability.name == "staff.manage" %} data-capability="{{ capability.name }}"{% endif %}>
         <th scope="row">
-          <code>{{ capability.name }}</code>
+          {% for key, label in backoffice_capability_labels.items %}{% if key == capability.name %}{{ label }}{% endif %}{% endfor %}
           {% if capability.held_by_user %}<br><strong>you hold this</strong>{% endif %}
         </th>
         <td>
           {% for access in capability.access %}
           <div>
             <a href="{{ access.url }}">{{ access.label }}</a>
-            {% if access.kinds %}<span>({{ access.kinds|join:", " }})</span>{% endif %}
-            {% if access.actions %}<span>actions: {{ access.actions|join:", " }}</span>{% endif %}
-            {% if access.scoped_view %}<span>(scoped view)</span>{% endif %}
+            {% if access.kinds %}<span>({% for kind in access.kinds %}{% for key, label in backoffice_kind_labels.items %}{% if key == kind %}{{ label }}{% endif %}{% endfor %}{% if not forloop.last %} / {% endif %}{% endfor %})</span>{% endif %}
+            {% if access.actions %}<span>Bulk actions: {% for action in access.actions %}{% for key, label in backoffice_action_labels.items %}{% if key == action %}{{ label }}{% endif %}{% endfor %}{% if not forloop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+            {% if access.scoped_view %}<span>(limited view)</span>{% endif %}
           </div>
           {% empty %}
-          <span>No registered admin surface declares this capability yet.</span>
+          <span>No admin area is linked to this access yet.</span>
           {% endfor %}
         </td>
       </tr>

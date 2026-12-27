@@ -6,6 +6,7 @@ from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Prefetch
+from django.forms.models import BaseInlineFormSet
 from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
@@ -13,6 +14,7 @@ from django.utils.html import format_html, mark_safe
 
 from backoffice.export import EXPORT_CHUNK_SIZE, export_csv_response_or_offload
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
+from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
 from tax.regimes import GSTRegime, get_regime, is_registered
 
@@ -24,6 +26,8 @@ from .models import (
     ProductVariant,
     StockAdjustmentRefused,
     StockMovement,
+    _adjusted_stock,
+    _adjustment_target,
     lock_catalogue_aggregates,
     lock_products_for_delete,
 )
@@ -87,9 +91,18 @@ class _NonNegativePriceMixin:
 
 
 class AdjustStockForm(forms.Form):
+    mode = forms.ChoiceField(
+        label="Adjustment type",
+        choices=(("add", "Add or remove"), ("set", "Set total to")),
+        initial="add",
+        required=False,
+    )
     delta = forms.IntegerField(
-        label="Change in stock",
-        help_text="Positive to add units, negative to remove (e.g. 20 or -3).",
+        label="Quantity",
+        help_text=(
+            "Change in stock: positive to add units, negative to remove "
+            "(e.g. 20 or -3). For 'Set total to', enter the new stock level."
+        ),
     )
     reason = forms.ChoiceField(choices=StockMovement.Reason.choices)
     note = forms.CharField(
@@ -98,12 +111,66 @@ class AdjustStockForm(forms.Form):
         widget=forms.Textarea(attrs={"rows": 2}),
     )
 
+    def clean(self):
+        cleaned = super().clean()
+        mode = cleaned.get("mode") or "add"
+        cleaned["mode"] = mode
+        quantity = cleaned.get("delta")
+        if mode == "set" and quantity is not None and quantity < 0:
+            self.add_error("delta", "Stock total cannot be negative.")
+        return cleaned
+
+
+class ProductImageInlineFormSet(BaseInlineFormSet):
+    MAX_IMAGES = 10
+
+    def clean(self):
+        super().clean()
+        submitted = self.total_form_count()
+        if self.management_form.is_valid():
+            submitted = self.management_form.cleaned_data.get("TOTAL_FORMS", submitted)
+        if submitted - len(self.deleted_forms) > self.MAX_IMAGES:
+            raise ValidationError(
+                f"A product can have at most {self.MAX_IMAGES} images."
+            )
+
 
 class ProductImageInline(admin.TabularInline):
     model = ProductImage
+    formset = ProductImageInlineFormSet
+    verbose_name = "Images"
+    verbose_name_plural = "Images"
     extra = 0
-    fields = ("image", "alt_text", "position", "is_primary")
+    max_num = 10
+    fields = ("preview", "image", "alt_text", "position", "is_primary")
+    readonly_fields = ("preview",)
     ordering = ("position", "id")
+
+    def _holds(self, request, capability):
+        user = request.user
+        return user.is_superuser or user_has_capability(user, capability)
+
+    def has_view_permission(self, request, obj=None):
+        return self._holds(request, "products.read")
+
+    def has_add_permission(self, request, obj=None):
+        return self._holds(request, "products.write")
+
+    def has_change_permission(self, request, obj=None):
+        return self._holds(request, "products.write")
+
+    def has_delete_permission(self, request, obj=None):
+        return self._holds(request, "products.publish")
+
+    @admin.display(description="Preview")
+    def preview(self, obj):
+        if obj.image:
+            return format_html(
+                '<img src="{}" style="height:40px;width:auto;'
+                'border-radius:3px;" alt="" />',
+                obj.image.url,
+            )
+        return "—"
 
 
 class StockMovementInline(admin.TabularInline):
@@ -262,14 +329,36 @@ class ProductAdmin(
             },
         ),
         ("Tax", {"fields": ("tax_code", "hsn_code")}),
-        ("Image", {"fields": ("image", "image_preview")}),
     )
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        if request.method != "POST" or "images-TOTAL_FORMS" not in request.POST:
+            return
+        if not any(formset.model is ProductImage for formset in formsets):
+            return
+        product = form.instance
+        gallery = list(
+            ProductImage.objects.filter(product_id=product.pk).order_by(
+                "position", "id"
+            )
+        )
+        chosen = next((row for row in gallery if row.is_primary), None)
+        if chosen is None and gallery:
+            chosen = gallery[0]
+        new_image = chosen.image.name if chosen is not None else None
+        if (product.image.name or None) == new_image:
+            return
+        product.image = new_image
+        product.save(update_fields=["image"])
 
     def get_form(self, request, obj=None, change=False, **kwargs):
         labels = dict(kwargs.pop("labels", None) or {})
         help_texts = dict(kwargs.pop("help_texts", None) or {})
-        labels["slug"] = "URL handle"
-        help_texts["slug"] = "Generated automatically from the name."
+        labels["slug"] = "Web address"
+        help_texts["slug"] = (
+            "Preview generated from the product name; saved automatically."
+        )
         if gst_regime_active():
             labels["hsn_code"] = HSN_LABEL
         return super().get_form(
@@ -342,6 +431,7 @@ class ProductAdmin(
         if "apply" in request.POST:
             form = AdjustStockForm(request.POST)
             if form.is_valid():
+                mode = form.cleaned_data["mode"]
                 delta = form.cleaned_data["delta"]
                 reason = form.cleaned_data["reason"]
                 note = form.cleaned_data["note"]
@@ -363,6 +453,62 @@ class ProductAdmin(
                             variants_by_product.setdefault(
                                 variant.product_id, []
                             ).append(variant)
+                        if mode == "set":
+                            items = []
+                            skipped = 0
+                            for index, row in enumerate(adjusted):
+                                variants = variants_by_product.get(row.pk, [])
+                                try:
+                                    target = _adjustment_target(
+                                        row.name, variants, None
+                                    )
+                                    label = (
+                                        row.name
+                                        if target is None
+                                        else f"{row.name} ({target.name})"
+                                    )
+                                    current = (
+                                        row.stock if target is None else target.stock
+                                    )
+                                    _adjusted_stock(
+                                        Product if target is None else ProductVariant,
+                                        label,
+                                        current,
+                                        delta - current,
+                                    )
+                                except ValueError as error:
+                                    raise StockAdjustmentRefused(
+                                        index, str(error)
+                                    ) from None
+                                row_delta = delta - current
+                                if row_delta == 0:
+                                    skipped += 1
+                                    continue
+                                items.append((row, None, row_delta, reason, note))
+                            if not items:
+                                self.message_user(
+                                    request,
+                                    "No stock was changed: all selected products "
+                                    f"are already at {delta}.",
+                                    messages.INFO,
+                                )
+                                return None
+                            Product.bulk_adjust_stock(
+                                request.user, items, variants_by_product
+                            )
+                            changed = [item[0] for item in items]
+                            self.log_bulk_action_set(
+                                request,
+                                changed,
+                                f"Bulk action: stock set to {delta}.",
+                            )
+                            message = (
+                                f"Stock set to {delta} for {len(changed)} product(s)."
+                            )
+                            if skipped:
+                                message += f" {skipped} already at {delta}."
+                            self.message_user(request, message, messages.SUCCESS)
+                            return None
                         Product.bulk_adjust_stock(
                             request.user,
                             [(row, None, delta, reason, note) for row in adjusted],
