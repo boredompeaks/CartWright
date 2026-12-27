@@ -1,5 +1,8 @@
+from zoneinfo import ZoneInfo
+
 from django.core.validators import MaxValueValidator, RegexValidator
 from django.db import models
+from django.utils import timezone
 
 # The return window published when ``return_window_days`` is unset: a POLICY
 # constant a merchant edits in the admin, not deployment config.
@@ -157,6 +160,13 @@ class InvoiceSettings(models.Model):
         default="",
         help_text="Printed under the totals, e.g. return terms or a thank-you.",
     )
+    issue_from = models.DateField(
+        "Invoice orders shipped from",
+        blank=True,
+        null=True,
+        help_text="Set to the day the GSTIN is first saved. Orders shipped"
+        " earlier are never invoiced automatically.",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -168,6 +178,8 @@ class InvoiceSettings(models.Model):
 
     def save(self, *args, **kwargs):
         self.pk = 1
+        if self.address and self.gstin and self.issue_from is None:
+            self.issue_from = timezone.localdate(timezone=ZoneInfo("Asia/Kolkata"))
         super().save(*args, **kwargs)
 
     @classmethod

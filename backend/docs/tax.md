@@ -77,10 +77,13 @@ available per policy (`rounding_mode=half_even`).
 
 ## GST invoices
 
-`GET .../orders/<id>/invoice/` numbers and freezes a paid or COD order's
-invoice on first use (`orders/invoices.py`). Seller details are the admin's
-Invoice settings; the order page has the staff download. Cancelled, refunded
-and COD-refused orders are withheld. Fonts: Noto, SIL OFL (`orders/fonts/`).
+An invoice is created when the order ships (CGST s.31) and dated that day, by
+the `issue_gst_documents` sweep (every minute under Celery beat; run it from
+cron otherwise). Staff can print it from the order page before marking it
+shipped; the customer gets `GET .../orders/<id>/invoice/` once shipped. It stays
+available after refunds, which are recorded as credit notes. Orders shipped
+before "Invoice orders shipped from" (Invoice settings) are left alone. Fonts:
+Noto, SIL OFL (`orders/fonts/`).
 
 ## GMV and KPIs
 

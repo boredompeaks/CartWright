@@ -171,7 +171,15 @@ class InvoiceSettingsForm(forms.ModelForm):
 
     class Meta:
         model = InvoiceSettings
-        fields = ("name", "address", "gstin", "phone", "email", "footer_note")
+        fields = (
+            "name",
+            "address",
+            "gstin",
+            "phone",
+            "email",
+            "footer_note",
+            "issue_from",
+        )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

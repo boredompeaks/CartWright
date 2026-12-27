@@ -455,7 +455,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if order is None:
             raise Http404
         try:
-            return invoice_response(issue_invoice(order))
+            return invoice_response(issue_invoice(order, early=True))
         except InvoiceUnavailable as exc:
             self.message_user(request, f"No invoice: {exc.message}.", messages.ERROR)
             return HttpResponseRedirect(
