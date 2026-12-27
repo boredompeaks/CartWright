@@ -8,7 +8,7 @@ step names the file that pins it. Where something is deliberately manual,
 that is stated as a decision, not a gap to be worked around.
 
 Related: `docs/held-payments.md`,
-`docs/architecture.md`, `docs/conventions.md`, `docs/test-gaps.md`.
+`docs/architecture.md`, `docs/conventions.md`.
 
 ---
 

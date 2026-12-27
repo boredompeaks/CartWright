@@ -1,6 +1,6 @@
 """Shared test infrastructure for the whole suite.
 
-Security rules enforced here (per docs/conventions.md and docs/test-gaps.md):
+Security rules enforced here (per docs/conventions.md):
 
 - Tests must never hit the network. The Razorpay client is always mocked
   (``razorpay_mock``) and the settings are pointed at throwaway dummy keys so
