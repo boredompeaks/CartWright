@@ -5,6 +5,7 @@ from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Prefetch
 from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
@@ -19,6 +20,7 @@ from .catalogue import invalidate_catalogue
 from .models import (
     NON_NEGATIVE_PRICE,
     Product,
+    ProductImage,
     ProductVariant,
     StockAdjustmentRefused,
     StockMovement,
@@ -95,6 +97,13 @@ class AdjustStockForm(forms.Form):
         required=False,
         widget=forms.Textarea(attrs={"rows": 2}),
     )
+
+
+class ProductImageInline(admin.TabularInline):
+    model = ProductImage
+    extra = 0
+    fields = ("image", "alt_text", "position", "is_primary")
+    ordering = ("position", "id")
 
 
 class StockMovementInline(admin.TabularInline):
@@ -179,7 +188,32 @@ class ProductAdmin(
     readonly_fields = ("slug", "created_at", "image_preview")
     list_per_page = 25
     actions = ("adjust_stock", "export_csv", "delist_products", "relist_products")
-    inlines = (StockMovementInline,)
+    inlines = (ProductImageInline, StockMovementInline)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .prefetch_related(
+                "variants",
+                Prefetch(
+                    "images",
+                    queryset=ProductImage.objects.order_by("position", "id"),
+                ),
+            )
+        )
+
+    def get_formsets_with_inlines(self, request, obj=None):
+        for formset, inline in super().get_formsets_with_inlines(request, obj):
+            # A POST that predates the gallery inline carries no management
+            # keys: treat it as "no gallery changes" instead of failing the form.
+            if (
+                isinstance(inline, ProductImageInline)
+                and request.method == "POST"
+                and "images-TOTAL_FORMS" not in request.POST
+            ):
+                continue
+            yield formset, inline
 
     @property
     def inline_stock_capability(self):
@@ -203,7 +237,7 @@ class ProductAdmin(
 
     @admin.display(description="Price")
     def display_price(self, obj):
-        return ProductSerializer(obj).data["price"] or "—"
+        return ProductSerializer(obj).get_price(obj) or "—"
 
     @admin.display(description="Stock")
     def display_stock(self, obj):

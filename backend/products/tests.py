@@ -753,6 +753,7 @@ class ProductDetailTests(ApiTestCase):
                 "in_stock",
                 "variant_count",
                 "variants",
+                "gallery",
             },
         )
 
@@ -1313,6 +1314,7 @@ EXPECTED_PRODUCT_FIELDS = [
     "in_stock",
     "variant_count",
     "variants",
+    "gallery",
 ]
 
 # is_active, free_shipping and safety_stock are deliberately NOT exposed on the
@@ -1338,7 +1340,14 @@ SERIALIZER_EXCLUDED_FIELDS = {
     "hsn_code",
 }
 # task: T-20261120-009 — fields derived from ProductVariant, not columns on Product.
-SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}
+SERIALIZER_DERIVED_FIELDS = {
+    "price",
+    "stock",
+    "in_stock",
+    "variant_count",
+    "variants",
+    "gallery",
+}
 
 
 @tag("products")

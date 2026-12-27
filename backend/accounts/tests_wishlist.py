@@ -61,6 +61,7 @@ class WishlistApiTests(ApiTestCase):
                 "in_stock",
                 "variant_count",
                 "variants",
+                "gallery",
             },
         )
         second = self._add(self.p2.id)

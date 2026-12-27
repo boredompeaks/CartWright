@@ -4657,10 +4657,16 @@ components:
           items:
             $ref: '#/components/schemas/_ProductVariant'
           readOnly: true
+        gallery:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductImage'
+          readOnly: true
       required:
       - category
       - created_at
       - description
+      - gallery
       - id
       - in_stock
       - name
@@ -4669,6 +4675,32 @@ components:
       - stock
       - variant_count
       - variants
+    ProductImage:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        image:
+          type: string
+          format: uri
+          nullable: true
+          readOnly: true
+        alt_text:
+          type: string
+          readOnly: true
+        position:
+          type: integer
+          readOnly: true
+        is_primary:
+          type: boolean
+          readOnly: true
+      required:
+      - alt_text
+      - id
+      - image
+      - is_primary
+      - position
     ProductPage:
       type: object
       properties:
@@ -5414,6 +5446,10 @@ components:
         name:
           type: string
           maxLength: 100
+        image:
+          type: string
+          format: uri
+          nullable: true
         sku:
           type: string
           maxLength: 64

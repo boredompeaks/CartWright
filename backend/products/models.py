@@ -738,6 +738,44 @@ class Product(models.Model):
         return self.name
 
 
+class ProductImage(models.Model):
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="images",
+    )
+    image = models.ImageField(
+        upload_to="products/gallery/",
+        validators=[validate_image_size],
+    )
+    alt_text = models.CharField(max_length=160, blank=True, default="")
+    position = models.PositiveSmallIntegerField(default=0)
+    is_primary = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("position", "id")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product"],
+                condition=models.Q(is_primary=True),
+                name="products_one_primary_image_per_product",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if self.is_primary and self.product_id is not None:
+                siblings = ProductImage.objects.filter(product_id=self.product_id)
+                if self.pk is not None:
+                    siblings = siblings.exclude(pk=self.pk)
+                siblings.update(is_primary=False)
+            super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.product_id}: image {self.pk}"
+
+
 def lock_variants_for_delete(variant_ids):
     """Lock doomed variants FOR UPDATE, ascending, after their product.
 
@@ -863,6 +901,12 @@ class ProductVariant(models.Model):
         related_name="variants",
     )
     name = models.CharField(max_length=100)
+    image = models.ImageField(
+        upload_to="products/variants/",
+        blank=True,
+        null=True,
+        validators=[validate_image_size],
+    )
     sku = models.CharField(
         max_length=64,
         unique=True,
