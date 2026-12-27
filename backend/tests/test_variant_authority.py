@@ -647,7 +647,8 @@ class VariantAuthorityAdminTests(ApiTestCase):
 
 
 MIGRATION_BEFORE = ("products", "0030_productvariant_image_productimage")
-MIGRATION_CUTOVER = ("products", "0031_variant_authority_cutover")
+MIGRATION_SCHEMA = ("products", "0031_variant_authority_schema")
+MIGRATION_CUTOVER = ("products", "0032_variant_authority_data")
 
 
 @tag("migrations")
@@ -660,8 +661,10 @@ class VariantCutoverMigrationTests(TransactionTestCase):
 
     def test_forward_backfill_moves_images_and_is_idempotent_and_reversible(self):
         graph = MigrationLoader(connection).graph
+        self.assertIn(MIGRATION_SCHEMA, graph.nodes)
         self.assertIn(MIGRATION_CUTOVER, graph.nodes)
-        self.assertIn(MIGRATION_BEFORE, graph.node_map[MIGRATION_CUTOVER].parents)
+        self.assertIn(MIGRATION_SCHEMA, graph.node_map[MIGRATION_CUTOVER].parents)
+        self.assertIn(MIGRATION_BEFORE, graph.node_map[MIGRATION_SCHEMA].parents)
         try:
             self._migrate([MIGRATION_BEFORE])
             apps = (
@@ -722,7 +725,7 @@ class VariantCutoverMigrationTests(TransactionTestCase):
 
             # Idempotent forward: a second run creates no duplicate rows.
             module = importlib.import_module(
-                "products.migrations.0031_variant_authority_cutover"
+                "products.migrations.0032_variant_authority_data"
             )
             state_apps = (
                 MigrationExecutor(connection).loader.project_state(self._leaves()).apps

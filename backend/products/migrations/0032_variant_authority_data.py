@@ -1,34 +1,22 @@
-# Variant authority cutover.
+# Variant authority cutover — data.
 #
-# Schema:
-#   * ProductVariant.image (ImageField) is renamed to legacy_image (frozen
-#     deprecated column) and a new ProductVariant.image ForeignKey points at
-#     the product's ProductImage pool (nullable, SET_NULL).
-#   * Product.price / Product.size get inert defaults so the product write
-#     surface can stop accepting legacy columns while the columns stay in the
-#     database for the money-path fallbacks (they are never dropped here).
-#
-# Data (forward, idempotent, chunked):
-#   1. Every Product with zero ProductVariant rows gets a single active
+# Forward (idempotent, chunked):
+#   1. Every existing ProductVariant.legacy_image file is copied into the
+#      product's ProductImage pool (same storage name; no file I/O) and the new
+#      variant.image FK points at that pool row. legacy_image is cleared.
+#   2. Every Product with zero ProductVariant rows gets a single active
 #      "Default" variant carrying the legacy product price/stock/size/weight.
-#   2. Every existing ProductVariant.legacy_image file is copied into the
-#      product's ProductImage pool (same storage name; no file I/O) and the
-#      new variant.image FK points at that pool row. legacy_image is cleared.
 #
 # Reverse:
-#   * RunPython reverse restores variant.legacy_image from the pool row's
-#     image name and clears variant.image; the pool rows are kept (deleting
-#     them could destroy staff uploads made after forward). The backfilled
-#     default variants are deliberately KEPT on reverse (same policy as 0019:
-#     staff may have edited them since; reverse must not destroy edits).
-#   * The two schema operations reverse cleanly (AddField removed, RenameField
-#     restores the old image column). Every step is idempotent and chunked.
+#   * Restores variant.legacy_image from the pool row's image name and clears
+#     variant.image; the pool rows are kept (deleting them could destroy staff
+#     uploads made after forward). The backfilled default variants are kept on
+#     reverse (same policy as 0019: staff may have edited them since).
 
 import itertools
 from decimal import Decimal
 
-import django.db.models.deletion
-from django.db import IntegrityError, migrations, models, transaction
+from django.db import IntegrityError, migrations, transaction
 from django.utils.text import slugify
 
 _CHUNK = 500
@@ -179,37 +167,9 @@ def reverse_variant_cutover(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("products", "0030_productvariant_image_productimage"),
+        ("products", "0031_variant_authority_schema"),
     ]
 
     operations = [
-        migrations.AlterField(
-            model_name="product",
-            name="price",
-            field=models.DecimalField(
-                decimal_places=2, default=Decimal("0.00"), max_digits=10
-            ),
-        ),
-        migrations.AlterField(
-            model_name="product",
-            name="size",
-            field=models.PositiveBigIntegerField(default=0),
-        ),
-        migrations.RenameField(
-            model_name="productvariant",
-            old_name="image",
-            new_name="legacy_image",
-        ),
-        migrations.AddField(
-            model_name="productvariant",
-            name="image",
-            field=models.ForeignKey(
-                blank=True,
-                null=True,
-                on_delete=django.db.models.deletion.SET_NULL,
-                related_name="variants",
-                to="products.productimage",
-            ),
-        ),
         migrations.RunPython(forward_variant_cutover, reverse_variant_cutover),
     ]
