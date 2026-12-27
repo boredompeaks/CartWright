@@ -116,8 +116,8 @@ def _snapshot(order):
         raise InvoiceUnavailable("this order was not taxed under GST")
     try:
         assert_order_tax_reconciles(order)
-    except TaxNotReconciled as exc:
-        raise InvoiceUnavailable(str(exc)) from None
+    except TaxNotReconciled:
+        raise InvoiceUnavailable("the stored tax record does not reconcile") from None
 
     lines = [
         _line(
