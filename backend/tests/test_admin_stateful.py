@@ -219,11 +219,7 @@ class PreferencesPageTests(TestCase):
         )
 
         self.assertEqual(res.status_code, 200)
-        self.assertFormError(
-            res.context["form"],
-            "timezone",
-            "Select a valid choice. Mars/Olympus is not one of the available choices.",
-        )
+        self.assertFormError(res.context["form"], "timezone", "Unknown time zone.")
         self.assertFalse(StaffPreference.objects.exists())
 
     def test_invalid_language_is_rejected_and_writes_nothing(self):

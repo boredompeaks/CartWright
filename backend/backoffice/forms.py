@@ -1,19 +1,20 @@
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
-
 from django import forms
 from django.conf import settings
 from django.utils.translation import check_for_language
 
 from .models import THEME_CHOICES
+from .timezones import is_valid_timezone
+from .widgets import SearchableTimezoneWidget
 
 
 class PreferencesForm(forms.Form):
-    timezone = forms.ChoiceField(
+    timezone = forms.CharField(
         label="Time zone",
         required=False,
-        choices=(),
-        help_text="Time zone used for dates and times in the admin. "
-        "Leave as default to use the store's time zone.",
+        widget=SearchableTimezoneWidget(),
+        help_text="Time zone used to show dates and times to you. "
+        "Leave blank to use the store's time zone (each export always uses "
+        "the store time zone).",
     )
     language = forms.ChoiceField(
         label="Language",
@@ -30,20 +31,14 @@ class PreferencesForm(forms.Form):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["timezone"].choices = [("", "Use default")] + [
-            (name, name) for name in sorted(available_timezones())
-        ]
         self.fields["language"].choices = [("", "Use default")] + list(
             settings.LANGUAGES
         )
 
     def clean_timezone(self) -> str:
-        value = self.cleaned_data.get("timezone") or ""
-        if value:
-            try:
-                ZoneInfo(value)
-            except (ZoneInfoNotFoundError, ValueError):
-                raise forms.ValidationError("Unknown time zone.") from None
+        value = (self.cleaned_data.get("timezone") or "").strip()
+        if value and not is_valid_timezone(value):
+            raise forms.ValidationError("Unknown time zone.")
         return value
 
     def clean_language(self) -> str:

@@ -2,12 +2,12 @@
 
 from datetime import datetime
 from typing import Any, NamedTuple
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
 from django.utils.translation import check_for_language
 
 from .models import THEME_CHOICES, StaffPreference
+from .timezones import resolve_display_timezone
 
 _VALID_THEMES = frozenset(value for value, _ in THEME_CHOICES)
 
@@ -24,12 +24,7 @@ class ResolvedPreferences(NamedTuple):
 
 
 def _resolved_timezone(raw: str) -> str:
-    candidate = (raw or "").strip() or settings.TIME_ZONE
-    try:
-        ZoneInfo(candidate)
-    except (ZoneInfoNotFoundError, ValueError):
-        return settings.TIME_ZONE
-    return candidate
+    return resolve_display_timezone(raw)
 
 
 def _resolved_language(raw: str) -> str:

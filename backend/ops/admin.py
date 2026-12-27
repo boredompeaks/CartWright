@@ -2,6 +2,8 @@ from django import forms
 from django.contrib import admin
 from django.shortcuts import redirect
 
+from backoffice.timezones import is_valid_timezone
+from backoffice.widgets import SearchableTimezoneWidget
 from common.admin import RoleAwareModelAdmin
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
@@ -22,6 +24,7 @@ class SiteSettingsForm(forms.ModelForm):
             "name",
             "logo",
             "locale",
+            "timezone",
             "maintenance_mode",
             "support_email",
             "support_phone",
@@ -34,6 +37,7 @@ class SiteSettingsForm(forms.ModelForm):
             "name": "Store name",
             "logo": "Logo",
             "locale": "Language",
+            "timezone": "Store time zone",
             "maintenance_mode": "Pause store",
             "support_email": "Support email",
             "support_phone": "Support phone",
@@ -49,6 +53,10 @@ class SiteSettingsForm(forms.ModelForm):
             ),
             "logo": "Shown beside the store name. Leave blank for no logo.",
             "locale": "Language for your storefront, e.g. en-us.",
+            "timezone": (
+                "Time zone used for dates, times and exports unless a staff "
+                "member picks their own. Leave blank to use the server default."
+            ),
             "maintenance_mode": "Turn on to pause the store for customers.",
             "whatsapp_number": (
                 "Digits only, including country code, no '+'. Leave blank to "
@@ -61,6 +69,16 @@ class SiteSettingsForm(forms.ModelForm):
                 f"{CLOSED_RETURN_WINDOW_DAYS} to stop accepting returns."
             ),
         }
+
+    def clean_timezone(self):
+        value = (self.cleaned_data.get("timezone") or "").strip()
+        if value and not is_valid_timezone(value):
+            raise forms.ValidationError("Unknown time zone.")
+        return value
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["timezone"].widget = SearchableTimezoneWidget()
 
 
 @admin.register(SiteSettings)
@@ -89,7 +107,7 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
             # in the merchant's only editing surface.
             "Store identity",
             {
-                "fields": ("name", "logo", "locale"),
+                "fields": ("name", "logo", "locale", "timezone"),
                 "description": (
                     "<p>The store name and logo customers see. Leave the name "
                     "blank to use the storefront's default name; the logo shows "

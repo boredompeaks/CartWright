@@ -1,6 +1,8 @@
 from django.core.validators import MaxValueValidator
 from django.db import models
 
+from backoffice.timezones import invalidate_site_timezone_cache
+
 # The return window published when ``return_window_days`` is unset: a POLICY
 # constant a merchant edits in the admin, not deployment config.
 DEFAULT_RETURN_WINDOW_DAYS = 30
@@ -44,6 +46,17 @@ class SiteSettings(models.Model):
         max_length=35,
         default=DEFAULT_SITE_LOCALE,
         help_text="BCP 47 language tag for the storefront, e.g. en-us.",
+    )
+    # Blank is a real state ("no override"): dates fall back to the server's
+    # configured time zone.
+    timezone = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text=(
+            "Time zone used for dates, times and exports unless a staff member "
+            "picks their own. Leave blank to use the server default."
+        ),
     )
     # Publishing the flag only; the storefront gating that acts on it lives
     # elsewhere.
@@ -91,6 +104,7 @@ class SiteSettings(models.Model):
     def save(self, *args, **kwargs):
         self.pk = 1  # singleton
         super().save(*args, **kwargs)
+        invalidate_site_timezone_cache()
 
     @classmethod
     def load(cls):

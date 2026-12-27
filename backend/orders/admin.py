@@ -13,6 +13,7 @@ from django.urls import path, reverse
 from django.utils import timezone
 
 from backoffice.export import EXPORT_CHUNK_SIZE, export_csv_response_or_offload
+from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
     ConfirmationNoteForm,
@@ -967,6 +968,9 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
+        # Snapshot the store timezone once per export, never per row.
+        export_tz = fresh_site_timezone()
+
         def rows():
             orders = queryset.select_related("user", "coupon").iterator(
                 chunk_size=EXPORT_CHUNK_SIZE
@@ -981,7 +985,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     order.total_amount,
                     order.discount_amount,
                     order.coupon or "",
-                    order.created_at,
+                    format_export_datetime(order.created_at, export_tz),
                 ]
 
         return export_csv_response_or_offload(

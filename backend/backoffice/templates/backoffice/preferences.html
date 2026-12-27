@@ -1,4 +1,5 @@
 {% extends "admin/base_site.html" %}
+{% load timezone_tags %}
 
 {% block content %}
 <div id="content-main">
@@ -24,8 +25,10 @@
   <dl class="module">
     <dt>Time zone</dt>
     <dd>
-      Controls the local time shown on admin dates and times. Leave blank to
-      use the store default (currently {{ resolved.timezone }}).
+      {% store_timezone_name as store_tz %}
+      Your time zone overrides how dates and times are shown to you. Leave
+      blank to use the store time zone (currently {{ store_tz }}). Exports
+      always use the store time zone.
     </dd>
     <dt>Language</dt>
     <dd>
