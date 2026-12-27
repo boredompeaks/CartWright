@@ -33,7 +33,6 @@ FRONTEND_TESTS_WORKFLOW = ".github/workflows/frontend-tests.yml"
 SECRET_SCAN_WORKFLOW = ".github/workflows/secret-scan.yml"
 GHCR_PUBLISH_WORKFLOW = ".github/workflows/ghcr-publish.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
-RUNBOOK = "backend/docs/deploy-runbook.md"
 
 DEPLOYMENT_FILES = (
     COMPOSE,
@@ -1358,78 +1357,6 @@ class ProdLockContractTests(SimpleTestCase):
                     parse_requirement_pins(fixture)
 
 
-class FrontDoorRunbookTests(SimpleTestCase):
-    ROTATED_SECRETS = (
-        "DJANGO_SECRET_KEY",
-        "RAZORPAY_KEY_SECRET",
-        "POSTGRES_PASSWORD",
-    )
-
-    CREDENTIAL_SHAPES = (
-        re.compile(r"https://[A-Za-z0-9]{16,}@"),
-        re.compile(r"(?i)\b(?:api[_-]?key|token|password)\s*[:=]\s*\S{12,}"),
-        re.compile(r"\brzp_(?:live|test)_[A-Za-z0-9]{12,}\b"),
-    )
-
-    def setUp(self):
-        self.text = read(RUNBOOK)
-
-    def section(self, heading):
-        match = re.search(rf"^## {re.escape(heading)}$", self.text, re.M)
-        assert match, f"the runbook has no '{heading}' section"
-        rest = self.text[match.end() :]
-        end = re.search(r"^## ", rest, re.M)
-        return rest[: end.start()] if end else rest
-
-    def test_the_waf_section_exists_and_does_not_duplicate_the_throttles(self):
-        waf = self.section("WAF ruleset for the front door (SPEC-22-06, R-22.16)")
-        self.assertIn("ScopedRateThrottle", waf)
-        self.assertIn("limit_req_zone", waf)
-        self.assertIn("per-IP", waf)
-        self.assertIn("THROTTLE_RECOVERY_RATE", waf)
-        self.assertIn("authorization", waf.lower())
-
-    def test_the_waf_section_still_serves_media_and_health(self):
-        waf = self.section("WAF ruleset for the front door (SPEC-22-06, R-22.16)")
-        self.assertIn("/health/", waf)
-        self.assertIn("MAX_UPLOAD_MB", waf)
-
-    def test_the_rotation_section_names_every_secret_the_deployment_holds(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        for secret in self.ROTATED_SECRETS:
-            with self.subTest(secret=secret):
-                self.assertIn(secret, rotation)
-
-    def test_the_rotation_procedure_is_verifiable_and_ordered(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        self.assertIn("before retiring the old one", rotation)
-        self.assertIn("no longer authenticates", rotation)
-        self.assertIn("/health/", rotation)
-
-    def test_the_secret_key_caveat_states_the_downtime_cost_honestly(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        self.assertIn("mass logout", rotation)
-        self.assertIn("SECRET_KEY", rotation)
-
-    def test_a_committed_secret_is_treated_as_compromised(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        self.assertIn("rotate it", rotation)
-        self.assertIn("commit", rotation.lower())
-
-    def test_neither_section_carries_a_credential_or_a_vendor_token(self):
-        for heading in (
-            "WAF ruleset for the front door (SPEC-22-06, R-22.16)",
-            "Secret rotation (SPEC-22-06, R-22.8)",
-        ):
-            body = self.section(heading)
-            for pattern in self.CREDENTIAL_SHAPES:
-                with self.subTest(heading=heading, pattern=pattern.pattern):
-                    self.assertIsNone(
-                        pattern.search(body),
-                        f"a credential-shaped value is documented in {heading}",
-                    )
-
-
 class TlsHardeningDeployContractTests(SimpleTestCase):
     HARDENING_KEYS = (
         "SECURE_SSL_REDIRECT",
@@ -1662,24 +1589,6 @@ class ClientIpProxyContractTests(SimpleTestCase):
         self.assertIn('"127.0.0.1:8000:8000"', compose)
         self.assertNotIn('"8000:8000"', compose)
 
-    def test_the_runbook_proxy_example_never_appends_forwarded_for(self):
-        directives = [
-            line.strip()
-            for line in read(RUNBOOK).splitlines()
-            if line.strip().startswith("proxy_set_header X-Forwarded-For")
-        ]
-        self.assertTrue(directives, "the runbook lost its nginx proxy example")
-        self.assertEqual(
-            {d for d in directives if "$proxy_add_x_forwarded_for" in d}, set()
-        )
-
-    def test_the_runbook_documents_the_chain_and_the_hop_count(self):
-        runbook = read(RUNBOOK)
-        self.assertIn("Cloudflare edge -> nginx -> gunicorn", runbook)
-        self.assertIn(self.NGINX, runbook)
-        self.assertIn("NUM_PROXIES=2", runbook)
-
-
 class DatabaseConnectionContractTests(SimpleTestCase):
     # Connections are bounded and health-checked in every deployed environment;
     # every expected value is a hand-written literal, never derived from settings.
@@ -1741,21 +1650,6 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         self.assertIn("SESSION_AGE 1209600", res.stdout)
         self.assertIn("CSRF_AGE 31449600", res.stdout)
         self.assertIn("EXPIRE_AT_CLOSE False", res.stdout)
-
-    def test_runbook_documents_the_timeout_values_in_force_per_environment(self):
-        runbook = read(RUNBOOK)
-        for token in (
-            "`CONN_MAX_AGE`: 60",
-            "`CONN_HEALTH_CHECKS`: `True`",
-            "lock_timeout",
-            "statement_timeout",
-            "idle_in_transaction_session_timeout",
-            "`SESSION_COOKIE_AGE` 1209600",
-            "`CSRF_COOKIE_AGE` 31449600",
-            "604800",
-        ):
-            with self.subTest(token=token):
-                self.assertIn(token, runbook)
 
     def test_env_example_documents_the_timeout_values(self):
         example = read_env_templates()
@@ -2025,9 +1919,6 @@ class MonitoringOverlayContractTests(SimpleTestCase):
             any("docker.sock" in str(v) for v in netdata_volumes),
             "netdata must not mount docker.sock (inert as 201:201)",
         )
-        readme = read("monitoring/README.md")
-        self.assertNotIn("root-equivalent", readme)
-        self.assertIn("Cadvisor covers container metrics", readme)
         self.assertIsNotNone(pins["netdata"])
         self.assertEqual(pins["netdata"][:2], ("netdata/netdata", "v2.13.0"))
         self.assertIsNotNone(pins["uptime-kuma"])

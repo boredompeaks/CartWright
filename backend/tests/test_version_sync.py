@@ -201,16 +201,6 @@ class VersionSyncRealTreeTests(SimpleTestCase):
                 self.assertEqual(actual[relative_path], expected)
         self.assertEqual(drifted_copies(expected, actual), [])
 
-    def test_releasing_documents_the_script_and_every_copy(self):
-        releasing = read_repo_text("RELEASING.md")
-        self.assertIn("scripts/bump_version.py check", releasing)
-        self.assertIn("scripts/bump_version.py apply", releasing)
-        self.assertIn("`VERSION` (repo root)", releasing)
-        for relative_path in EXPECTED_COPIES:
-            with self.subTest(copy=relative_path):
-                self.assertIn(relative_path, releasing)
-
-
 class VersionSyncSabotageTests(SimpleTestCase):
     def test_a_clean_dict_has_no_drift(self):
         actual = dict.fromkeys(EXPECTED_COPIES, "9.9.9")

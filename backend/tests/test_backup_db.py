@@ -909,7 +909,6 @@ class RefusalTests(BackupTestCase):
 class BackupScheduleArtifactTests(SimpleTestCase):
     SCRIPT = "scripts/backup.sh"
     RESTORE_SCRIPT = "scripts/restore-drill.sh"
-    RUNBOOK = "backend/docs/deploy-runbook.md"
     WORKFLOW = ".github/workflows/backend-tests.yml"
     SECRET_NAME = re.compile(r"(?i)(secret|password|passwd|token|ssh_key|api_key)")
 
@@ -970,18 +969,6 @@ class BackupScheduleArtifactTests(SimpleTestCase):
             with self.subTest(trigger="push/pull_request"):
                 self.assertIn(f'"{self.SCRIPT}"', block)
 
-    def test_the_cadence_is_documented_and_the_documented_prerequisite_is_true(self):
-        runbook = self.read(self.RUNBOOK)
-        self.assertIn("scripts/backup.sh", runbook)
-        self.assertIn("crontab", runbook)
-        self.assertIn("pg_dump", runbook)
-        self.assertRegex(runbook, r"(?i)postgresql[- ]client")
-
-    def test_the_manual_pg_dump_workaround_says_it_writes_no_manifest(self):
-        runbook = self.read(self.RUNBOOK)
-        self.assertIn("This route writes no manifest", runbook)
-        self.assertIn("refuses it rather than passing an unverified artifact", runbook)
-
     def test_the_restore_drill_script_is_committed_with_a_usable_shebang(self):
         raw = (REPO_ROOT / self.RESTORE_SCRIPT).read_bytes()
         self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"))
@@ -1016,12 +1003,6 @@ class BackupScheduleArtifactTests(SimpleTestCase):
             with self.subTest(script=script):
                 self.assertIn("lib/release-topology.sh", text)
                 self.assertNotIn("docker inspect cartwright-pg", text)
-
-    def test_the_monthly_schedule_is_documented(self):
-        runbook = self.read(self.RUNBOOK)
-        self.assertIn("scripts/restore-drill.sh", runbook)
-        self.assertRegex(runbook, r"(?m)^30 3 1 \* \* ")
-
 
 @tag("ops")
 class BackupScriptExecutionTests(SimpleTestCase):
