@@ -256,6 +256,9 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    # Staff preferences (timezone/language/theme) for /admin/, resolved from
+    # the user's row and always deactivated before the next request.
+    "backoffice.middleware.StaffPreferenceMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     # Rewrites ad-hoc {"error": ...} returns into the uniform envelope (or raises
@@ -283,6 +286,7 @@ TEMPLATES = [
                 # Puts the request's CSP nonce in template context so admin
                 # script/style tags render the same nonce the middleware sends.
                 "django.template.context_processors.csp",
+                "backoffice.context_processors.backoffice_theme",
             ],
         },
     },
@@ -493,6 +497,14 @@ def _env_language_code(name, default):
 
 
 LANGUAGE_CODE = _env_language_code("LANGUAGE_CODE", "en-us")
+
+# Languages a staff member may pick for the admin.
+LANGUAGES = [
+    ("en-us", "English"),
+    ("fr", "French"),
+    ("sw", "Swahili"),
+    ("rw", "Kinyarwanda"),
+]
 
 TIME_ZONE = _env_time_zone("TIME_ZONE", "UTC")
 

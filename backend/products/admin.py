@@ -1,15 +1,15 @@
 import copy
-import csv
 
 from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.http import HttpResponse, HttpResponseRedirect
+from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
 from django.utils.html import format_html, mark_safe
 
+from backoffice.export import EXPORT_CHUNK_SIZE, export_csv_response_or_offload
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.saved_filters import SavedFilterMixin
 
@@ -313,15 +313,12 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
-        response = HttpResponse(content_type="text/csv")
-        response["Content-Disposition"] = 'attachment; filename="products.csv"'
-        writer = csv.writer(response)
-        writer.writerow(
-            ["id", "name", "slug", "category", "price", "size", "stock", "created_at"]
-        )
-        for product in queryset:
-            writer.writerow(
-                [
+        def rows():
+            products = queryset.prefetch_related("variants").iterator(
+                chunk_size=EXPORT_CHUNK_SIZE
+            )
+            for product in products:
+                yield [
                     product.id,
                     product.name,
                     product.slug,
@@ -331,8 +328,22 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
                     product.sellable_stock(),
                     product.created_at,
                 ]
-            )
-        return response
+
+        return export_csv_response_or_offload(
+            filename="products.csv",
+            header=[
+                "id",
+                "name",
+                "slug",
+                "category",
+                "price",
+                "size",
+                "stock",
+                "created_at",
+            ],
+            rows=rows,
+            row_count_hint=queryset.count(),
+        )
 
     # One wording for both the LogEntry and the flash message.
     DELIST_LOG_MESSAGE = "Bulk action: taken off sale (delisted)."

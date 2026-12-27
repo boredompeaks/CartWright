@@ -1,9 +1,22 @@
 {% extends "admin/base.html" %}
-{% load nav_tags %}
+{% load static nav_tags %}
 
 {% comment %}Placed in `nav-global`, which renders on every admin page;
 anonymous callers get no box, so the login page is unchanged.{% endcomment %}
 {% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
+
+{% block extrahead %}
+  {{ block.super }}
+  {% if user.is_staff and user.is_active %}
+    <meta name="backoffice-theme" content="{{ backoffice_theme }}">
+    <script src="{% static 'backoffice/theme.js' %}" {% csp_nonce_attr %}></script>
+    {% if cl or backoffice_live_refresh %}
+      <meta name="backoffice-revision-url" content="{% url 'backoffice:live_revision' %}">
+      <meta name="backoffice-poll-seconds" content="25">
+      <script src="{% static 'backoffice/live-refresh.js' %}" {% csp_nonce_attr %}></script>
+    {% endif %}
+  {% endif %}
+{% endblock %}
 
 {% block branding %}
 <div id="site-name"><a href="{% url 'admin:index' %}">{{ site_header|default:_('Django administration') }}</a></div>
@@ -18,6 +31,8 @@ anonymous callers get no box, so the login page is unchanged.{% endcomment %}
     {% user_can user 'staff.manage' as can_manage_staff %}
     {% if can_manage_staff %}<a href="/admin/audit-log/">Audit log</a>{% endif %}
     <a href="/admin/onboarding/">Guide</a>
+    <a href="{% url 'backoffice:wizard' %}">{% if backoffice_wizard_incomplete %}Finish setup guide{% else %}Setup guide{% endif %}</a>
+    <a href="{% url 'backoffice:preferences' %}">Preferences</a>
     <form id="global-search" action="{% url 'admin-global-search' %}" method="get" role="search">
       <label for="global-search-q" class="visually-hidden">Search orders, products and customers</label>
       <input type="search" id="global-search-q" name="q" maxlength="200" autocomplete="off"

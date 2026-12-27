@@ -1,0 +1,30 @@
+<div class="module">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">When</th>
+        <th scope="col">Actor</th>
+        <th scope="col">Action</th>
+        <th scope="col">Details</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in entries %}
+        <tr>
+          <td>{{ entry.created_at|date:"d M Y H:i" }}</td>
+          <td>{{ entry.actor.username|default:"—" }}</td>
+          <td>{{ entry.get_event_type_display }} — {{ entry.get_category_display|default:"—" }}</td>
+          {# Never render the live order: its label can carry the guest email. #}
+          <td>
+            {% if entry.safe_object_label %}{{ entry.safe_object_label }} {% endif %}
+            {% for key, value in entry.detail_items %}{{ key }}: {{ value }}; {% endfor %}
+            {% if entry.request_id %}{{ entry.request_id }}{% endif %}
+            {% if not entry.detail_items and not entry.request_id and not entry.safe_object_label %}—{% endif %}
+          </td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="4">No activity yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

@@ -262,6 +262,7 @@ def dashboard(request):
             "sales_series": sales_series,
             "sales_max_revenue": sales_max_revenue,
             "sales_summary": sales_summary,
+            "backoffice_live_refresh": True,
         }
     )
     return render(request, "ops/dashboard.html", context)

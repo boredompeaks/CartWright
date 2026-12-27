@@ -1,0 +1,63 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+<div id="content-main">
+  <h1>Setup guide</h1>
+
+  <p>
+    {% if is_superuser %}
+      You are signed in as a Django superuser, which holds every capability.
+    {% elif is_superadmin_role %}
+      You hold the <strong>superadmin</strong> role (not a Django superuser).
+    {% elif roles %}
+      Your staff role{{ roles|length|pluralize }}: {{ roles|join:", " }}.
+    {% else %}
+      Your account has no staff role assigned yet.
+    {% endif %}
+  </p>
+
+  {% if onboarding_completed_at %}
+    <p>Setup completed on {{ onboarding_completed_at }}.</p>
+  {% elif skipped %}
+    <p>You chose to skip setup. You can still work through the steps below.</p>
+  {% endif %}
+
+  <ol>
+    {% for step in steps %}
+    <li id="step-{{ step.key }}">
+      <h2>{{ step.title }}{% if step.is_done %} <span>(done)</span>{% endif %}</h2>
+      <p>{{ step.description }}</p>
+      <p><a href="{{ step.href }}">Open this area</a></p>
+      {% if not step.is_done %}
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="complete">
+        <input type="hidden" name="step" value="{{ step.key }}">
+        <input type="submit" value="Mark as done">
+      </form>
+      {% endif %}
+    </li>
+    {% empty %}
+    <li>No setup steps apply to your role.</li>
+    {% endfor %}
+  </ol>
+
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="action" value="finish">
+    <input type="submit" value="Finish setup" class="default">
+  </form>
+
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="action" value="skip">
+    <input type="submit" value="Skip setup">
+  </form>
+
+  <p>
+    <a href="{% url 'admin-onboarding' %}">See what each staff role can do</a>
+    &middot;
+    <a href="{% url 'backoffice:preferences' %}">Preferences</a>
+  </p>
+</div>
+{% endblock %}

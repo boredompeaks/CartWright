@@ -18,12 +18,42 @@
   every capability){% endif %}.
 </p>
 
+<p>
+  <a href="{% url 'backoffice:wizard' %}">Open the setup guide</a> for the
+  steps that match your role.
+</p>
+
 {% for role in roles %}
 <section id="role-{{ role.name }}" class="module" aria-labelledby="role-{{ role.name }}-heading">
   <h2 id="role-{{ role.name }}-heading">
     {{ role.label }} role
     {% if role.is_current %}<span>(your role)</span>{% endif %}
   </h2>
+
+  <p class="role-description">
+    {% if role.name == "support" %}
+      Answers customers: reads orders, helps with returns and shipment tracking,
+      and can fulfil or cancel orders.
+    {% elif role.name == "catalogue" %}
+      Maintains the product catalogue: adds and edits products, variants and
+      stock levels.
+    {% elif role.name == "inventory" %}
+      Looks after stock and packing: adjusts inventory and fulfils orders.
+    {% elif role.name == "marketing" %}
+      Runs promotions: manages discounts, coupons and reads reports.
+    {% elif role.name == "finance" %}
+      Handles money: reads orders, issues refunds, sets shipping rates and
+      reviews reports.
+    {% elif role.name == "admin" %}
+      Runs the store day to day: adds staff, changes settings and manages every
+      operational area, but cannot promote a superadmin.
+    {% elif role.name == "superadmin" %}
+      Owns platform configuration and can grant the superadmin tier; unlike a
+      Django superuser, it only reaches areas its capabilities cover.
+    {% else %}
+      A staff role.
+    {% endif %}
+  </p>
 
   <table>
     <caption>Capabilities held by the {{ role.label }} role</caption>
