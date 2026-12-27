@@ -26,7 +26,7 @@ from ..models import Order
 @api_view(["GET"])
 @permission_classes([AllowAny])
 @throttle_scope("invoice")
-def order_invoice(request: Request, order_id: int):
+def order_invoice(request: Request, order_id: int) -> HttpResponse:
     try:
         order = resolve_owned_order(request, order_id)
     except Order.DoesNotExist:
