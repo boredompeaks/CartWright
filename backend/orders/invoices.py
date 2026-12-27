@@ -23,14 +23,11 @@ from .tax import assert_order_tax_reconciles
 # India's financial year and invoice dates are IST, whatever TIME_ZONE says.
 INVOICE_TIME_ZONE = ZoneInfo("Asia/Kolkata")
 GST_KINDS = frozenset({"cgst", "sgst", "utgst", "igst", "cess"})
-INVOICEABLE_STATUSES = frozenset({"confirmed", "shipped", "delivered"})
-# Paid, or cash still expected; a refused COD parcel was never a sale.
+# Paid, or cash still expected: what staff may invoice ahead of dispatch.
 INVOICEABLE_PAYMENTS = CAPTURED_MONEY_PAYMENT_STATUSES | {
     "cod_pending",
     "cod_collected",
 }
-# Money went back or was never taken: the number stays used, the PDF is withheld.
-WITHDRAWN_PAYMENTS = frozenset({"refunded", "cod_refused"})
 _PAISA = Decimal("0.01")
 _NUMBER_ATTEMPTS = 25
 _LAST_SEQUENCE = 999_999
@@ -44,33 +41,47 @@ class InvoiceUnavailable(Exception):
         self.message = message
 
 
-def issue_invoice(order, *, for_credit_note=False):
-    """The order's invoice, numbering and freezing it on first use.
+def issue_invoice(order, *, early=False):
+    """The order's invoice, numbered and frozen the first time it is asked for.
 
-    ``for_credit_note`` records it for a sale that has since been refunded;
-    the caller must not hand the PDF out.
+    Due once the goods leave (CGST s.31) and dated that day, however late it is
+    created. ``early`` lets staff print it for the parcel before marking the
+    order shipped.
     """
-    withdrawn = (
-        order.status == "cancelled" or order.payment_status in WITHDRAWN_PAYMENTS
-    )
-    if withdrawn and not for_credit_note:
-        raise InvoiceUnavailable("this order was cancelled, refunded or refused")
     existing = Invoice.objects.filter(order=order).first()
     if existing is not None:
         return existing
-    sold = INVOICEABLE_PAYMENTS | ({"refunded"} if for_credit_note else set())
-    data = _snapshot(order, sold)
+    dispatched = order.shipped_at or order.delivered_at
+    if dispatched is None and not (early and _ready_to_pack(order)):
+        raise InvoiceUnavailable("the invoice is issued when the order ships")
+    day = local_day(dispatched)
+    starts = InvoiceSettings.load().issue_from
+    if starts and day < starts:
+        raise InvoiceUnavailable("this order shipped before invoicing started")
+    data = _snapshot(order)
     _check_printable(data)
-    return create_numbered(Invoice, "INV", {"order": order}, data=data)
+    return create_numbered(Invoice, "INV", {"order": order}, day, data=data)
 
 
-def create_numbered(model, prefix, unique, **fields):
-    """A new row with the next number in this financial year's series.
+def _ready_to_pack(order):
+    return (
+        order.status == "confirmed"
+        and order.held_for_refund_at is None
+        and order.payment_status in INVOICEABLE_PAYMENTS
+    )
+
+
+def local_day(moment):
+    """The Indian calendar date of ``moment``, today when there is none."""
+    return timezone.localdate(moment, timezone=INVOICE_TIME_ZONE)
+
+
+def create_numbered(model, prefix, unique, issued_on, **fields):
+    """A new row with the next number in ``issued_on``'s financial year.
 
     ``unique`` identifies what is being numbered; if another request numbers
     it first, that row is returned.
     """
-    issued_on = timezone.localdate(timezone=INVOICE_TIME_ZONE)
     start = issued_on.year - (issued_on.month < 4)
     year = f"{start % 100:02d}-{(start + 1) % 100:02d}"
     for _ in range(_NUMBER_ATTEMPTS):
@@ -120,14 +131,8 @@ def _seller():
     return seller
 
 
-def _snapshot(order, sold_payments):
+def _snapshot(order):
     """Everything the invoice prints, as strings."""
-    if (
-        order.status not in INVOICEABLE_STATUSES
-        or order.held_for_refund_at is not None
-        or order.payment_status not in sold_payments
-    ):
-        raise InvoiceUnavailable("this order is not in an invoiceable state")
     rows = list(order.tax_lines.all())
     if order.currency != "INR" or not rows:
         raise InvoiceUnavailable("this order has no GST record")

@@ -814,6 +814,17 @@ def _beat_schedule():
                 month_of_year="*",
             ),
         },
+        # Invoices are dated by the event, so a late tick costs nothing.
+        "issue_gst_documents": {
+            "task": "common.tasks.issue_gst_documents",
+            "schedule": crontab(
+                minute="*",
+                hour="*",
+                day_of_week="*",
+                day_of_month="*",
+                month_of_year="*",
+            ),
+        },
     }
 
 

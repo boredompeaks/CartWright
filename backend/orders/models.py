@@ -2239,6 +2239,7 @@ class CreditNote(NumberedDocument):
     invoice = models.ForeignKey(
         Invoice, on_delete=models.PROTECT, related_name="credit_notes"
     )
+    # The event credited: "refund:<provider id>", "return:<pk>" or "closed:<pk>".
     # Not a key to Refund: recovery deletes and replaces refund rows, and the
     # provider's id is what stays with the money.
-    gateway_refund_id = models.CharField(max_length=100, unique=True)
+    source_key = models.CharField(max_length=120, unique=True)

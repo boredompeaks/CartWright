@@ -50,6 +50,7 @@ from .invoices import InvoiceUnavailable
 # the order dimensions only).
 from .models import (
     Coupon,
+    CreditNote,
     Order,
     OrderItem,
     OrderStatusEvent,
@@ -449,7 +450,10 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if obj.pk is None:
             return "—"
         links = [("Download GST invoice", "invoice")]
-        if obj.refunds.filter(status=Refund.Status.PROCESSED).exists():
+        if (
+            CreditNote.objects.filter(invoice__order=obj).exists()
+            or obj.refunds.filter(status=Refund.Status.PROCESSED).exists()
+        ):
             links.append(("Download credit notes", "credit_note"))
         return format_html_join(
             " ",
@@ -467,7 +471,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if order is None:
             raise Http404
         try:
-            return download(order)
+            return download(order, early=True)
         except InvoiceUnavailable as exc:
             self.message_user(request, f"No document: {exc.message}.", messages.ERROR)
             return HttpResponseRedirect(

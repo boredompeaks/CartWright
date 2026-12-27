@@ -77,18 +77,20 @@ available per policy (`rounding_mode=half_even`).
 
 ## GST invoices
 
-`GET .../orders/<id>/invoice/` numbers and freezes a paid or COD order's
-invoice on first use (`orders/invoices.py`). Seller details are the admin's
-Invoice settings; the order page has the staff download. Cancelled, refunded
-and COD-refused orders are withheld. Fonts: Noto, SIL OFL (`orders/fonts/`).
+An invoice is created when the order ships (CGST s.31) and dated that day, by
+the `issue_gst_documents` sweep (every minute under Celery beat; run it from
+cron otherwise). Staff can print it from the order page before marking it
+shipped; the customer gets `GET .../orders/<id>/invoice/` once shipped. It stays
+available after refunds, which are recorded as credit notes. Orders shipped
+before "Invoice orders shipped from" (Invoice settings) are left alone. Fonts:
+Noto, SIL OFL (`orders/fonts/`).
 
-`GET .../orders/<id>/credit-note/` (and the order page button) gives one PDF of
-credit notes, one `CN/YY-YY/NNNNNN` note per processed refund
-(`orders/credit_notes.py`). Amount and tax are the refund's stored figures,
-split across the invoice lines, or across the returned items. Notes are keyed
-on the provider's refund id and numbered on first download. A sale refunded
-before its invoice was downloaded gets the invoice recorded then, still
-withheld from download.
+A credit note (`CN/YY-YY/NNNNNN`, `orders/credit_notes.py`) is created by the
+same sweep and dated by the event: a processed refund, or for cash on delivery
+(which has no refund record) a refused, cancelled or received-back parcel.
+Refund amounts and tax are the stored figures; cash returns are valued from the
+invoice lines, and the return that completes the order includes shipping.
+`GET .../orders/<id>/credit-note/` and the order page give all of them as one PDF.
 
 ## GMV and KPIs
 

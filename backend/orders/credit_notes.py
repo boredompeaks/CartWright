@@ -1,71 +1,166 @@
-"""GST credit notes for processed refunds of invoiced orders.
+"""GST credit notes: one for each event that reverses an invoiced sale.
 
-The amount and tax of each note are the refund's stored figures; they are only
-split across the invoice's lines, never recomputed.
+Online payments are reversed by a processed refund, whose stored amount and tax
+are only split across the invoice lines. Cash on delivery has no refund record,
+so a refused, cancelled or returned parcel is valued from the invoice itself.
 """
 
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
 
-from .invoices import InvoiceUnavailable, create_numbered, issue_invoice
+from .invoices import InvoiceUnavailable, create_numbered, issue_invoice, local_day
 from .models import (
     CreditNote,
+    Invoice,
     Refund,
     RefundRequest,
     RefundRequestStatus,
+    ReturnRequest,
     ReturnRequestLine,
 )
+from .state import PAYMENT_METHOD_COD
 from .tax import REQUEST_KEY_PREFIX, RETURN_KEY_PREFIX
 
 _PAISA = Decimal("0.01")
 
 
+@dataclass(frozen=True)
+class _Reversal:
+    """``amount`` and ``tax`` are None when no refund recorded them."""
+
+    key: str
+    when: datetime
+    named: dict
+    amount: Decimal | None = None
+    tax: Decimal | None = None
+    everything: bool = False
+
+
 def issue_credit_notes(order):
-    """Every credit note of ``order``, numbering any refund that lacks one."""
-    refunds = list(order.refunds.filter(status=Refund.Status.PROCESSED).order_by("pk"))
-    if not refunds:
-        raise InvoiceUnavailable("no refund has been processed for this order")
-    # A sale refunded before anyone downloaded its invoice still needs one on record.
-    invoice = issue_invoice(order, for_credit_note=True)
-    for refund in refunds:
-        _issue(order, invoice, refund)
-    return list(invoice.credit_notes.order_by("financial_year", "sequence"))
+    """Every credit note of ``order``, creating any that are due."""
+    reversals = _reversals(order)
+    if reversals:
+        invoice = Invoice.objects.filter(order=order).first()
+        if invoice is None and not (order.shipped_at or order.delivered_at):
+            raise InvoiceUnavailable("nothing was invoiced, so nothing to credit")
+        invoice = invoice or issue_invoice(order)
+        for reversal in reversals:
+            _issue(invoice, reversal)
+    notes = list(
+        CreditNote.objects.filter(invoice__order=order).order_by(
+            "financial_year", "sequence"
+        )
+    )
+    if not notes:
+        raise InvoiceUnavailable("nothing on this order has been credited")
+    return notes
 
 
-def _issue(order, invoice, refund):
-    key = refund.gateway_refund_id
-    if not key:
-        raise InvoiceUnavailable("a refund has no payment provider reference yet")
-    if CreditNote.objects.filter(gateway_refund_id=key).exists():
+def _reversals(order):
+    found = []
+    for refund in order.refunds.filter(status=Refund.Status.PROCESSED):
+        if not refund.gateway_refund_id:
+            raise InvoiceUnavailable("a refund has no payment provider reference yet")
+        found.append(
+            _Reversal(
+                f"refund:{refund.gateway_refund_id}",
+                refund.updated_at,
+                _named_lines(order, refund.idempotency_key or ""),
+                amount=refund.amount,
+                tax=refund.tax_amount,
+            )
+        )
+    if order.payment_method == PAYMENT_METHOD_COD:
+        found += _cash_reversals(order)
+    return sorted(found, key=lambda reversal: (reversal.when, reversal.key))
+
+
+def _cash_reversals(order):
+    ordered = sum(item.quantity for item in order.items.all())
+    returned = 0
+    found = []
+    received = ReturnRequest.objects.filter(order=order, received_at__isnull=False)
+    for request in received.order_by("received_at", "pk"):
+        returned += sum(line.quantity_returned for line in request.lines.all())
+        found.append(
+            _Reversal(
+                f"return:{request.pk}",
+                request.received_at,
+                _named_lines(order, f"{RETURN_KEY_PREFIX}{request.pk}"),
+                # The return that completes the order takes shipping with it.
+                everything=returned >= ordered,
+            )
+        )
+    if order.payment_status == "cod_refused" or order.status == "cancelled":
+        found.append(
+            _Reversal(
+                f"closed:{order.pk}",
+                order.cancelled_at or order.updated_at,
+                {},
+                everything=True,
+            )
+        )
+    return found
+
+
+def _issue(invoice, reversal):
+    if CreditNote.objects.filter(source_key=reversal.key).exists():
         return
-    earlier = [note.data for note in invoice.credit_notes.all()]
-    for field, value in (("total", refund.amount), ("tax_total", refund.tax_amount)):
-        credited = value + sum(Decimal(data[field]) for data in earlier)
-        if credited > Decimal(invoice.data[field]):
-            raise InvoiceUnavailable("the refunds add up to more than the invoice")
+    credited = [note.data for note in invoice.credit_notes.all()]
+    remaining, remaining_tax = (
+        Decimal(invoice.data[field]) - sum(Decimal(data[field]) for data in credited)
+        for field in ("total", "tax_total")
+    )
+    amount, tax = reversal.amount, reversal.tax
+    if amount is None:
+        amount, tax = _value(invoice, reversal, remaining, remaining_tax)
+        if amount <= 0:
+            return
+    elif amount > remaining or tax > remaining_tax:
+        raise InvoiceUnavailable("the refunds add up to more than the invoice")
     create_numbered(
         CreditNote,
         "CN",
-        {"gateway_refund_id": key},
+        {"source_key": reversal.key},
+        max(local_day(reversal.when), invoice.issued_on),
         invoice=invoice,
-        data=_snapshot(order, invoice, refund),
+        data=_snapshot(invoice, reversal.named, amount, tax),
     )
 
 
-def _snapshot(order, invoice, refund):
+def _value(invoice, reversal, remaining, remaining_tax):
+    """What a reversal with no refund record takes back."""
+    if reversal.everything:
+        return remaining, remaining_tax
+    lines = invoice.data["lines"]
+    left, left_tax = _uncredited(invoice)
+    amount = sum(
+        (
+            min(left[index], (Decimal(lines[index]["amount"]) * share).quantize(_PAISA))
+            for index, (share, _) in reversal.named.items()
+        ),
+        Decimal("0.00"),
+    )
+    amounts = _spread(amount, lines, left, reversal.named)
+    tax = sum(_tax_weights(amounts, left, left_tax), Decimal(0)).quantize(_PAISA)
+    return amount, min(tax, remaining_tax)
+
+
+def _snapshot(invoice, named, refunded, refunded_tax):
     original = invoice.data
     lines = original["lines"]
     left, left_tax = _uncredited(invoice)
-    named = _named_lines(order, refund.idempotency_key or "")
-    amounts = _spread(refund.amount, lines, left, named)
+    amounts = _spread(refunded, lines, left, named)
     weights = _tax_weights(amounts, left, left_tax)
-    if refund.tax_amount and named and not any(weights):
+    if refunded_tax and named and not any(weights):
         # The named items carry no tax, so the tax cannot belong to them alone.
         named = {}
-        amounts = _spread(refund.amount, lines, left, named)
+        amounts = _spread(refunded, lines, left, named)
         weights = _tax_weights(amounts, left, left_tax)
-    if refund.tax_amount and not any(weights):
+    if refunded_tax and not any(weights):
         raise InvoiceUnavailable("this refund cannot be split across the invoice")
-    taxes = iter(_allocate(refund.tax_amount, weights))
+    taxes = iter(_allocate(refunded_tax, weights))
     credited = []
     for index, (line, amount) in enumerate(zip(lines, amounts, strict=True)):
         split = [{**tax, "amount": str(next(taxes))} for tax in line["taxes"]]
@@ -91,8 +186,8 @@ def _snapshot(order, invoice, refund):
         "lines": credited,
         "discount": "0.00",
         "rounding": "0.00",
-        "tax_total": str(refund.tax_amount),
-        "total": str(refund.amount),
+        "tax_total": str(refunded_tax),
+        "total": str(refunded),
     }
 
 

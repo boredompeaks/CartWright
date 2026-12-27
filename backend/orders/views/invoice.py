@@ -36,11 +36,11 @@ def _download(request, order_id, respond):
         return Response({"error": exc.message}, status=status.HTTP_409_CONFLICT)
 
 
-def invoice_download(order):
-    return invoice_response(issue_invoice(order))
+def invoice_download(order, *, early=False):
+    return invoice_response(issue_invoice(order, early=early))
 
 
-def credit_note_download(order):
+def credit_note_download(order, *, early=False):
     return invoice_response(*issue_credit_notes(order), stem="credit-note")
 
 

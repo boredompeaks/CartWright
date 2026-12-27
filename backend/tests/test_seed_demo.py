@@ -334,7 +334,7 @@ class SeedDemoCleanupTests(TestCase):
             )
             CreditNote.objects.create(
                 invoice=order.invoice,
-                gateway_refund_id=f"rfnd_{number}",
+                source_key=f"refund:rfnd_{number}",
                 financial_year="26-27",
                 sequence=number,
                 number=f"CN/26-27/{number:06d}",

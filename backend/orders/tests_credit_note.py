@@ -4,6 +4,8 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
+from django.db import connection
 from django.urls import reverse
 from django.utils import timezone
 
@@ -12,6 +14,7 @@ from orders.credit_notes import _allocate, _named_lines, issue_credit_notes
 from orders.invoices import InvoiceUnavailable, issue_invoice
 from orders.models import (
     CreditNote,
+    Invoice,
     Refund,
     RefundRequest,
     RefundRequestStatus,
@@ -36,6 +39,8 @@ class CreditNoteTests(TaxTestCase):
         self.order_row.status = "confirmed"
         self.order_row.payment_status = "captured"
         self.order_row.save(update_fields=["status", "payment_status"])
+        self.order_row.status = "shipped"
+        self.order_row.save(update_fields=["status"])
 
     def refund(self, amount, tax, ref="rfnd_1", **fields):
         return Refund.objects.create(
@@ -101,7 +106,7 @@ class CreditNoteTests(TaxTestCase):
         self.assertEqual(note.data["lines"][0]["quantity"], "1")
 
     def test_what_cannot_be_credited_is_refused(self):
-        self.refused("no refund has been processed")
+        self.refused("nothing on this order has been credited")
         row = self.refund("100.00", "15.25", ref=None)
         self.refused("provider reference")
         Refund.objects.filter(pk=row.pk).update(
@@ -110,14 +115,68 @@ class CreditNoteTests(TaxTestCase):
         self.refused("more than the invoice")
         self.assertEqual(CreditNote.objects.count(), 0)
 
-    def test_a_sale_refunded_before_any_download_still_gets_its_note(self):
+    def cash_order(self, **fields):
+        # Checkout here paid online; no legal transition turns that into cash.
+        columns = {"payment_method": "cod", **fields}
+        assignments = ", ".join(f"{column} = %s" for column in columns)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"update orders_order set {assignments} where id = %s",
+                [*columns.values(), self.order_row.pk],
+            )
+        self.order_row.refresh_from_db()
+
+    def returned(self, quantity):
+        request = ReturnRequest.objects.create(
+            order=self.order_row, reason_code="damaged"
+        )
+        ReturnRequestLine.objects.create(
+            return_request=request,
+            order_item=self.order_row.items.get(),
+            quantity_returned=quantity,
+        )
+        # Received and closed, as the admin would leave it.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "update orders_returnrequest set received_at = %s, status = 'closed'"
+                " where id = %s",
+                [timezone.now(), request.pk],
+            )
+
+    def swept(self):
+        call_command("issue_gst_documents", verbosity=0)
+        call_command("issue_gst_documents", verbosity=0)
+        return [note.data for note in CreditNote.objects.order_by("sequence")]
+
+    def test_the_sweep_notes_a_refund_and_keeps_the_invoice_available(self):
         self.refund("1000.00", "152.54")
         self.order_row.payment_status = "refunded"
         self.order_row.save(update_fields=["payment_status"])
-        (note,) = issue_credit_notes(self.order_row)
-        self.assertEqual(note.data["total"], note.invoice.data["total"])
-        with self.assertRaisesMessage(InvoiceUnavailable, "refunded"):
-            issue_invoice(self.order_row)
+        (data,) = self.swept()
+        invoice = Invoice.objects.get()
+        self.assertEqual(data["total"], invoice.data["total"])
+        url = reverse("v1:store:order-invoice", args=[self.order_row.pk])
+        self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_a_refused_cash_parcel_is_credited_in_full(self):
+        self.cash_order(payment_status="cod_refused")
+        (data,) = self.swept()
+        self.assertEqual((data["total"], data["tax_total"]), ("1000.00", "152.54"))
+        self.assertEqual(self.download().status_code, 200)
+
+    def test_cash_returns_are_valued_from_the_invoice_and_add_back(self):
+        self.cash_order(payment_status="cod_collected")
+        self.returned(1)
+        (first,) = self.swept()
+        self.assertEqual((first["total"], first["tax_total"]), ("500.00", "76.27"))
+        self.returned(1)
+        _, second = self.swept()
+        self.assertEqual((second["total"], second["tax_total"]), ("500.00", "76.27"))
+
+    def test_nothing_is_credited_for_a_cash_order_that_stands(self):
+        self.cash_order(payment_status="cod_collected")
+        self.assertEqual(self.swept(), [])
+        self.refused("nothing on this order has been credited")
 
     def test_a_completing_return_credits_the_shipping_line_too(self):
         invoice = issue_invoice(self.order_row)

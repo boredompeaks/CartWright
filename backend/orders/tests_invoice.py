@@ -1,9 +1,11 @@
 """GST invoices: printed values are the stored ones, numbering is consecutive."""
 
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest import mock
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
 from django.db.models import Q
 from django.test import override_settings
 from django.urls import reverse
@@ -28,12 +30,15 @@ class InvoiceTests(TaxTestCase):
             gstin="29ABCDE1234F1Z5",
         )
 
-    def confirmed_order(self, **changes):
+    def confirmed_order(self, status="shipped", **changes):
         order = self.order()
         changes = {"status": "confirmed", "payment_status": "captured", **changes}
         for field, value in changes.items():
             setattr(order, field, value)
         order.save(update_fields=list(changes))
+        if status != "confirmed":
+            order.status = status
+            order.save(update_fields=["status"])
         return order
 
     def download(self, order):
@@ -105,6 +110,9 @@ class InvoiceTests(TaxTestCase):
         self.assertEqual(Invoice.objects.count(), 0)
 
     def test_pending_order_is_refused(self):
+        with self.assertRaises(InvoiceUnavailable):
+            issue_invoice(self.order(), early=True)
+        self.seed_session_cart([(self.product, 1)])
         self.assertEqual(self.download(self.order()).status_code, 409)
         self.assertEqual(Invoice.objects.count(), 0)
 
@@ -129,15 +137,42 @@ class InvoiceTests(TaxTestCase):
             ("Store Name", "080 1234", "help@example.com", "Thank you"),
         )
 
-    def test_an_issued_invoice_is_withheld_once_the_money_is_gone(self):
+    def test_the_sweep_invoices_dispatched_orders_and_dates_them_then(self):
         order = self.confirmed_order()
-        issue_invoice(order)
+        march = datetime(2026, 3, 30, 12, tzinfo=UTC)
+        Order.objects.filter(pk=order.pk).update(shipped_at=march)
+        InvoiceSettings.objects.update(issue_from=march.date())
+        self.seed_session_cart([(self.product, 1)])
+        self.confirmed_order(status="confirmed")
+        call_command("issue_gst_documents", verbosity=0)
+        invoice = Invoice.objects.get()
+        self.assertEqual(
+            (invoice.order_id, invoice.issued_on.isoformat(), invoice.financial_year),
+            (order.pk, "2026-03-30", "25-26"),
+        )
+
+    def test_orders_dispatched_before_invoicing_started_are_left_alone(self):
+        order = self.confirmed_order()
+        Order.objects.filter(pk=order.pk).update(
+            shipped_at=datetime(2020, 1, 1, tzinfo=UTC)
+        )
+        call_command("issue_gst_documents", verbosity=0)
+        order.refresh_from_db()
+        self.assert_refused(order, "before invoicing started")
+
+    def test_only_staff_can_invoice_before_dispatch(self):
+        order = self.confirmed_order(status="confirmed")
+        self.assert_refused(order, "when the order ships")
+        self.assertEqual(issue_invoice(order, early=True).sequence, 1)
+        self.assertEqual(self.download(order).status_code, 200)
+
+    def test_the_invoice_stays_available_after_the_money_goes_back(self):
+        order = self.confirmed_order()
+        number = issue_invoice(order).number
         for status in ("refunded", "cod_refused"):
             order.payment_status = status
-            with self.subTest(status), self.assertRaises(InvoiceUnavailable):
-                issue_invoice(order)
-        order.payment_status = "partially_refunded"
-        self.assertEqual(issue_invoice(order).sequence, 1)
+            with self.subTest(status):
+                self.assertEqual(issue_invoice(order).number, number)
 
     def test_untaxed_order_is_refused(self):
         with override_settings(TAX_POLICY_ENABLED=False):
@@ -177,8 +212,9 @@ class InvoiceTests(TaxTestCase):
         self.assertEqual(response.status_code, 200)
 
     def test_confirmed_but_unpaid_order_is_not_invoiced(self):
-        order = self.confirmed_order(payment_status="pending")
-        self.assert_refused(order, "invoiceable state")
+        order = self.confirmed_order(status="confirmed", payment_status="pending")
+        with self.assertRaisesMessage(InvoiceUnavailable, "when the order ships"):
+            issue_invoice(order, early=True)
 
     def test_exempt_supply_is_a_bill_of_supply(self):
         TaxRate.objects.all().update(exempt=True)
