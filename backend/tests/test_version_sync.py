@@ -201,6 +201,7 @@ class VersionSyncRealTreeTests(SimpleTestCase):
                 self.assertEqual(actual[relative_path], expected)
         self.assertEqual(drifted_copies(expected, actual), [])
 
+
 class VersionSyncSabotageTests(SimpleTestCase):
     def test_a_clean_dict_has_no_drift(self):
         actual = dict.fromkeys(EXPECTED_COPIES, "9.9.9")

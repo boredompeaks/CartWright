@@ -1589,6 +1589,7 @@ class ClientIpProxyContractTests(SimpleTestCase):
         self.assertIn('"127.0.0.1:8000:8000"', compose)
         self.assertNotIn('"8000:8000"', compose)
 
+
 class DatabaseConnectionContractTests(SimpleTestCase):
     # Connections are bounded and health-checked in every deployed environment;
     # every expected value is a hand-written literal, never derived from settings.
@@ -1650,6 +1651,7 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         self.assertIn("SESSION_AGE 1209600", res.stdout)
         self.assertIn("CSRF_AGE 31449600", res.stdout)
         self.assertIn("EXPIRE_AT_CLOSE False", res.stdout)
+
 
 class ComposeRuntimeEnvContractTests(SimpleTestCase):
     def setUp(self):

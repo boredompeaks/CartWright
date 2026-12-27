@@ -1004,6 +1004,7 @@ class BackupScheduleArtifactTests(SimpleTestCase):
                 self.assertIn("lib/release-topology.sh", text)
                 self.assertNotIn("docker inspect cartwright-pg", text)
 
+
 @tag("ops")
 class BackupScriptExecutionTests(SimpleTestCase):
     # On Windows, PATH's `bash` is usually the WSL launcher, which hangs with no
