@@ -35,8 +35,8 @@ backend/    Django project (this app)
   shipping/   methods, rates, shipments, shipping providers
   common/     audit events, notification outbox, money helpers
   ops/        health, dashboard, reconciliation commands
-  docs/       architecture, conventions, audit, runbooks, changelog
-  requirements.txt
+  tax/        tax engine and rate tables
+  docs/       architecture, conventions, runbooks, changelog
 frontend/   Next.js 16 reference storefront, not part of the core
 ```
 
@@ -44,21 +44,12 @@ frontend/   Next.js 16 reference storefront, not part of the core
 
 | Prefix | Endpoints |
 |---|---|
-| `api/accounts/` | register, login (JWT), token/refresh, verify-email, resend-verification, username-available, forgot-username, password-reset, password-reset/confirm |
-| `api/products/` | list (search/category/price/ordering/pagination), detail by slug |
-| `api/cart/` | get/add items (session), item patch/delete |
-| `api/orders/` | list (JWT), checkout, apply-coupon, payment, payment/verify, returns |
-| `api/shipping/` | shipping methods/rates, shipment tracking |
-| `api/settings/` | store contact channels (admin-editable via Site settings) |
-| `health/` | public health probe — DB, media writability and shipping configuration; business counters and provider modes live on the staff-only `api/v1/admin/health/` |
+| `api/v1/store/` | products, cart, orders and payment, shipping, config |
+| `api/v1/account/` | registration, login, tokens, verification, password reset, MFA, account export and erasure |
+| `api/v1/admin/` | dashboard, orders, inventory, bulk price and stock, audit log, health |
+| `api/v1/webhooks/` | `razorpay/` |
+| `health/` | public probe |
 
-The current namespaced surface is `api/v1/{store,account,admin,webhooks}/`;
-the `api/...` paths above remain as legacy aliases until the frontend cutover.
+The full list is [`docs/openapi.yaml`](docs/openapi.yaml).
 
-## Docs
-
-- `docs/openapi.yaml` — committed OpenAPI schema for `/api/v1/` (regenerate with `python manage.py spectacular --color --validate --file docs/openapi.yaml`; the same schema is served staff-only at `/api/v1/schema/`)
-- `docs/api-contract.md` — write-endpoint permission/idempotency semantics (not in the schema)
-- `docs/architecture.md` — system design and data flow
-- `docs/conventions.md` — coding standards for contributions
-- `docs/changes.md` — running changelog
+Index: [`docs/README.md`](docs/README.md).

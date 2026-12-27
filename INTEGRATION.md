@@ -142,7 +142,7 @@ curl -s -c jar -b jar -X POST $API/store/orders/payment/ -H "X-CSRFToken: $CSRF"
 ## How to extend
 
 - Add a Django app under `backend/`, register it in `INSTALLED_APPS`, and keep the
-  existing conventions: DRF class-based views, capability checks in
+  existing conventions: DRF views (one endpoint per view), capability checks in
   `common/permissions.py`, Decimal money, `transaction.atomic()` +
   `select_for_update()` on side-effectful flows.
 - Add capabilities to `common/roles.py` rather than inlining `is_staff` checks.
