@@ -171,7 +171,7 @@ class Product(models.Model):
     # (variant override, then SHIPPING_DEFAULT_WEIGHT_GRAMS).
     weight_grams = models.PositiveIntegerField(null=True, blank=True)
     stock = models.PositiveBigIntegerField(default=0)
-    # Back-in-stock episode counter (#241): bumped on every 0->positive
+    # Back-in-stock episode counter: bumped on every 0->positive
     # sellable crossing; a relist mints no StockMovement to key on, so the
     # episode identity needs this stored column.
     restock_cycle = models.PositiveIntegerField(default=0)
@@ -194,7 +194,7 @@ class Product(models.Model):
         null=True,
         validators=[validate_image_size],
     )
-    # Variant-derived catalogue state (#354). The list/search query used to
+    # Variant-derived catalogue state. The list/search query used to
     # re-aggregate the whole variant table for every page and count; these
     # columns answer the same questions with a product-row read. Kept exact by
     # ProductVariant writes under the product row lock (product before variant).
@@ -211,7 +211,7 @@ class Product(models.Model):
         db_table = "products_products"
         indexes = [
             models.Index(fields=["category"], name="products_category_idx"),
-            # #354: the public catalogue's exact predicate, in page order. The
+            # The public catalogue's exact predicate, in page order. The
             # count is an index-only scan and the page walks the index until
             # LIMIT, instead of sorting every on-sale product.
             models.Index(
@@ -395,7 +395,7 @@ class Product(models.Model):
         # lock — adjust_stock's order (product first; this path locks no
         # variant rows) — so a variant committed mid-save is seen by the
         # guard instead of raced past it. The comparison runs BEFORE the
-        # #241 preservation copy below: a full save of a stale instance
+        # Preservation copy below: a full save of a stale instance
         # must not roll the episode counter or the legacy stock column
         # back (both move only via ledger writers — adjust_stock, F()
         # updates — never via a catalogue save; forms expose neither on
@@ -723,7 +723,6 @@ class Product(models.Model):
             status=StockReservation.Status.ACTIVE,
             expires_at__gt=now,
         )
-        # task: PR174-delta1
         # A retired variant's stock is outside the active sum, so its hold
         # must not narrow it too; NULL holds stay aggregate-attributed.
         holds = holds.filter(
@@ -945,7 +944,7 @@ class ProductVariant(models.Model):
     def save(self, *args, **kwargs):
         # Retiring the last stocked variant is a product-wide sellout:
         # re-arm back-in-stock opt-ins like every other sellout path, or a
-        # claimed row strands the next episode (#241 Devin). The parent
+        # claimed row strands the next episode. The parent
         # product row is locked first (adjust_stock's lock order) so two
         # concurrent retirements serialize: the second reads its aggregate
         # after the first commits. Queryset update() bypasses this, as
@@ -954,8 +953,7 @@ class ProductVariant(models.Model):
         if update_fields is not None:
             # Writing the FK attname directly bypasses the descriptor that
             # would repoint the cached parent; drop the stale cache so the
-            # refresh below targets the product the row is actually on
-            # (#355 F1).
+            # refresh below targets the product the row is actually on.
             for field in self._meta.concrete_fields:
                 if (
                     field.is_relation
@@ -1112,7 +1110,6 @@ class ProductVariant(models.Model):
             status=StockReservation.Status.ACTIVE,
             expires_at__gt=now,
         )
-        # task: PR174-delta1
         # Keys on the active count, the same rule the sale's lock check uses;
         # a retired row never inherits a NULL hold.
         if self.is_active and self.product.variants.filter(is_active=True).count() == 1:
@@ -1131,7 +1128,6 @@ class ProductVariant(models.Model):
         return f"{self.product.name} - {self.name} ({self.sku})"
 
 
-# task: PR355-F4
 # loaddata writes through Model.save_base(raw=True), bypassing save(), so the
 # aggregate maintainer would never run for fixture rows. These two signal
 # receivers are the public hook on that path: pre_save remembers the row's
@@ -1212,7 +1208,7 @@ class StockMovement(models.Model):
         RETURNED = "returned", "Customer return"
         OTHER = "other", "Other"
 
-    # PROTECT (#112): the ledger is the audit trail for every stock change,
+    # PROTECT: the ledger is the audit trail for every stock change,
     # so a product with movements cannot be hard-deleted out from under it —
     # delist (is_active=False) removes it from sale without erasing history.
     product = models.ForeignKey(
@@ -1230,7 +1226,7 @@ class StockMovement(models.Model):
         null=True,
         blank=True,
     )
-    # Relational sale evidence (#66 slice): the sale writer stamps the order
+    # Relational sale evidence: the sale writer stamps the order
     # it sold for; SET_NULL keeps the ledger if an order row is ever removed.
     order = models.ForeignKey(
         "orders.Order",

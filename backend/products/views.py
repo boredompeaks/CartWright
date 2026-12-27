@@ -76,7 +76,7 @@ from .serializers import (
 # variant, plus legacy rows 0016 left without any variant. Those rows keep
 # selling from their product-level price/stock until the V8 cutover; a product
 # that does have variants still needs an active one to stay visible.
-# #354: membership and the variant minimum come from the product columns kept
+# Membership and the variant minimum come from the product columns kept
 # by ProductVariant writes, never from re-aggregating the variant table here.
 def _catalogue_queryset():
     return (

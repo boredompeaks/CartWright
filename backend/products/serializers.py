@@ -215,7 +215,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Post-flip (#108/#130) the legacy stock column is frozen on
+        # Post-flip the legacy stock column is frozen on
         # existing rows: a REST write of it would bypass the ledger, so
         # updates expose it read-only (stock changes ride ``variants`` or
         # the adjust endpoint). ``price`` stays writable but is routed to
@@ -490,7 +490,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                     product, variant=None, delta=delta, stock_after=target_stock
                 )
                 if target_stock > 0 and current_stock <= 0:
-                    # New back-in-stock episode (#241): bump the cycle the
+                    # New back-in-stock episode: bump the cycle the
                     # durable enqueue keys on, atomically (a variant-less
                     # product holds no variant locks to serialize this).
                     Product.objects.filter(pk=product.pk).update(

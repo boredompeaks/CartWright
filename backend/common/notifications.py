@@ -430,7 +430,7 @@ def dispatch(event_type, context=None):
     """
     entry = _NOTIFICATION_HANDLERS.get(str(event_type))
     if entry is None:
-        # Handler-less is always WARNING (issue #110): a known member with
+        # Handler-less is always WARNING: a known member with
         # no handler is a content gap the customer never sees, and an
         # unknown name can never match; neither may fail silently.
         known = event_type in _EVENT_TYPE_VALUES
@@ -622,7 +622,7 @@ def enqueue(event_type, context=None, occurrence=None, channel=None):
     """
     entry = _NOTIFICATION_HANDLERS.get(str(event_type))
     if entry is None:
-        # Same rule as dispatch (issue #110): handler-less always warns,
+        # Same rule as dispatch: handler-less always warns,
         # so an enqueued transition can never vanish silently.
         known = event_type in _EVENT_TYPE_VALUES
         logger.warning(
@@ -663,7 +663,7 @@ def enqueue(event_type, context=None, occurrence=None, channel=None):
     return first_row
 
 
-# --- Durable intent + replay (issue #110 R2) --------------------------------
+# --- Durable intent + replay --------------------------------
 # enqueue_durable persists intent in the caller's transaction FIRST, then
 # attempts the outbox enqueue; failure leaves PENDING, never lost, never
 # rolled back. Replay (drain tick + replay_notification_intents command)
@@ -690,13 +690,13 @@ def _record_intent_failure(intent, error):
 def _record_intent_failure_at(
     intent, error, attempts, observed_attempts, keep_error=False
 ):
-    # PR194-delta1: conditional on observed attempts+PENDING, so a racing
+    # Conditional on observed attempts+PENDING, so a racing
     # sweep/terminal stamp is never overwritten or double-counted.
     exhausted = attempts >= _intent_max_attempts()
     error_text = _error_text(error)
     if keep_error and intent.last_error:
         error_text = intent.last_error
-    # PR225-delta1: DEAD is terminal too, so declared scrub keys go with it.
+    # DEAD is terminal too, so declared scrub keys go with it.
     scrubbed = _terminal_scrubbed_payload(intent) if exhausted else None
     updates = {
         "attempts": attempts,
@@ -737,7 +737,7 @@ def _record_intent_failure_at(
             _error_text(error),
         )
 
-        # PR194-delta1: never SMTP inside atomic; on_commit may lose this
+        # Never SMTP inside atomic; on_commit may lose this
         # ops-only alert, but the DEAD row + error log above remain.
         def send_alert():
             try:
@@ -796,7 +796,7 @@ def _claim_intent(intent):
 
 
 def _terminal_scrubbed_payload(intent):
-    # PR225-delta1: payload minus the event's declared terminal-scrub keys,
+    # Payload minus the event's declared terminal-scrub keys,
     # or None when none are declared/present. Terminal rows are never replayed.
     entry = _NOTIFICATION_HANDLERS.get(str(intent.event_type))
     keys = getattr(entry, "terminal_scrub_keys", ()) if entry else ()
@@ -832,7 +832,7 @@ def _mark_intent_done(intent):
     return bool(updated)
 
 
-# PR194-delta3: outbox dedup row (key derived as in enqueue) proves delivery.
+# Outbox dedup row (key derived as in enqueue) proves delivery.
 # S1/R2: only a LIVE row counts (PENDING/FAILED will send, SENT has sent);
 # a DEAD or expired row proves the mail was not captured and must not
 # stamp the intent DONE.
@@ -963,7 +963,7 @@ def enqueue_durable(event_type, context=None, occurrence=None):
         return intents[0]
     for intent in intents:
         try:
-            # PR271-delta2: the attempt runs in its own savepoint. A
+            # The attempt runs in its own savepoint. A
             # DatabaseError in its outbox SELECT (timeout/cancel/serialization)
             # aborts the CALLER's transaction, and a money caller would then
             # roll back a capture the gateway already took; the savepoint
@@ -996,8 +996,8 @@ def replay_pending_notification_intents(batch_size=None):
     ).order_by("created_at", "pk")[:limit]
     for intent in list(pending):
         examined += 1
-        # PR194-delta2: cap on entry; crash-after-claim spent the last attempt.
-        # PR194-delta3: enqueue landed but DONE stamp lost -> outbox row proves
+        # Cap on entry; crash-after-claim spent the last attempt.
+        # Enqueue landed but DONE stamp lost -> outbox row proves
         # delivery; stamp DONE instead of a false DEAD + alert.
         if intent.attempts >= _intent_max_attempts():
             if _intent_enqueued(intent):
@@ -1386,7 +1386,7 @@ def drain_notifications(batch_size=None, now=None):
         examined += 1
         counts[_deliver(pk).value] += 1
     # A completed pass -- idle or not -- is the drain's liveness proof
-    # (#122 C4): the health probe degrades on a stale stamp even with an
+    # The health probe degrades on a stale stamp even with an
     # empty outbox. Stamped only here, on normal completion, so a pass that
     # raises proves nothing and --status-only (which never calls this)
     # stamps nothing.

@@ -80,7 +80,7 @@ HEALTH_PATHS = ("/health/",)
 HEALTH_DETAIL_PATHS = ("/api/v1/admin/health/",)
 # A security state change, not ordinary account traffic: the client clears its
 # session locally on logout, so shedding the server half would leave the
-# HttpOnly refresh cookie valid for another tab to renew (PR364-r4).
+# HttpOnly refresh cookie valid for another tab to renew.
 LOGOUT_PATHS = ("/api/v1/account/logout/",)
 EXEMPT_CLASSES = frozenset({HEALTH, LOGOUT})
 MONEY_PREFIXES = (
@@ -651,7 +651,7 @@ def get_admission_controller():
                     class_limits=settings.ADMISSION_CLASS_LIMITS,
                     wait_seconds=settings.ADMISSION_WAIT_MS / 1000,
                     protected_wait_seconds=settings.ADMISSION_PROTECTED_WAIT_MS / 1000,
-                    # PR364-r2: the thread bound only guards the live gate.
+                    # The thread bound only guards the live gate.
                     # With admission off no request enters it, but staff
                     # health still snapshots it, and settings deliberately
                     # allows a disabled cap at or above the pool.
@@ -714,7 +714,7 @@ class AdmissionControlMiddleware:
     def __call__(self, request):
         if self.controller is None:
             return self.get_response(request)
-        # #79 removed the legacy mount: request.path is the only form left.
+        # The legacy mount is gone: request.path is the only form left.
         cls = classify_request(
             request.path, request.method, request.META.get("QUERY_STRING", "")
         )
