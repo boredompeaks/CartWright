@@ -4,18 +4,18 @@ Every amount comes from the order, its items and its ``OrderTaxLine`` rows;
 nothing is re-quoted and no order row is written.
 """
 
-import re
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Max
 from django.utils import timezone
 
+from ops.models import InvoiceSettings
 from tax.policy import TaxNotReconciled
 from tax.regimes import state_name
 
+from .invoice_pdf import printable
 from .models import Invoice
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 from .tax import assert_order_tax_reconciles
@@ -29,7 +29,8 @@ INVOICEABLE_PAYMENTS = CAPTURED_MONEY_PAYMENT_STATUSES | {
     "cod_pending",
     "cod_collected",
 }
-_GSTIN = re.compile(r"[0-9]{2}[0-9A-Z]{13}")
+# Money went back or was never taken: the number stays used, the PDF is withheld.
+WITHDRAWN_PAYMENTS = frozenset({"refunded", "cod_refused"})
 _PAISA = Decimal("0.01")
 _NUMBER_ATTEMPTS = 25
 _LAST_SEQUENCE = 999_999
@@ -41,6 +42,8 @@ class InvoiceUnavailable(Exception):
 
 def issue_invoice(order):
     """The order's invoice, numbering and freezing it on first use."""
+    if order.status == "cancelled" or order.payment_status in WITHDRAWN_PAYMENTS:
+        raise InvoiceUnavailable("this order was cancelled, refunded or refused")
     existing = Invoice.objects.filter(order=order).first()
     if existing is not None:
         return existing
@@ -73,31 +76,26 @@ def issue_invoice(order):
 
 
 def _check_printable(value):
-    """Refuse text the built-in PDF font would print as boxes."""
-    if isinstance(value, dict):
-        value = value.values()
-    elif isinstance(value, str):
-        try:
-            value.encode("cp1252")
-        except UnicodeEncodeError:
+    """Refuse text the bundled fonts would print as blanks."""
+    if isinstance(value, str):
+        if not printable(value):
             raise InvoiceUnavailable(
-                "the invoice font cannot print some of this order's text"
-            ) from None
+                "the invoice fonts cannot print some of this order's text"
+            )
         return
-    elif not isinstance(value, list):
-        return
-    for item in value:
-        _check_printable(item)
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            _check_printable(item)
 
 
 def _seller():
-    seller = {
-        "name": settings.TAX_SELLER_NAME,
-        "address": settings.TAX_SELLER_ADDRESS,
-        "gstin": settings.TAX_SELLER_GSTIN,
-    }
-    if not all(seller.values()) or not _GSTIN.fullmatch(seller["gstin"]):
-        raise InvoiceUnavailable("the seller name, address and GSTIN are not set")
+    seller = InvoiceSettings.load().seller()
+    if not (seller["name"] and seller["address"] and seller["gstin"]):
+        raise InvoiceUnavailable(
+            "set the seller name, address and GSTIN in Invoice settings"
+        )
     return seller
 
 

@@ -12,6 +12,7 @@ from django.http import Http404, HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
+from django.utils.html import format_html
 
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
@@ -42,6 +43,8 @@ from .events import notify_transition
 
 # The committed-uses count the coupon changelist displays (#236).
 from .inventory import coupon_committed_uses
+from .invoice_pdf import invoice_response
+from .invoices import InvoiceUnavailable, issue_invoice
 
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
@@ -318,6 +321,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         "coupon",
         "razorpay_order_id",
         "razorpay_payment_id",
+        "gst_invoice",
     )
     fieldsets = (
         (
@@ -327,6 +331,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             {"fields": ("user", "guest_email", "full_name", "phone")},
         ),
         ("Delivery address", {"fields": ("address", "city", "state", "pincode")}),
+        ("GST invoice", {"fields": ("gst_invoice",)}),
         (
             "Payment (server-computed — read only)",
             {
@@ -425,7 +430,37 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 name="orders_order_issue_refund",
             )
         ]
+        custom.append(
+            path(
+                "<path:object_id>/invoice/",
+                self.admin_site.admin_view(self.invoice_view),
+                name="orders_order_invoice",
+            )
+        )
         return custom + urls
+
+    @admin.display(description="Invoice")
+    def gst_invoice(self, obj):
+        if obj.pk is None:
+            return "—"
+        return format_html(
+            '<a class="button" href="{}">Download GST invoice</a>',
+            reverse("admin:orders_order_invoice", args=[obj.pk]),
+        )
+
+    def invoice_view(self, request, object_id):
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        order = self.get_object(request, object_id)
+        if order is None:
+            raise Http404
+        try:
+            return invoice_response(issue_invoice(order))
+        except InvoiceUnavailable as exc:
+            self.message_user(request, f"No invoice: {exc}.", messages.ERROR)
+            return HttpResponseRedirect(
+                reverse("admin:orders_order_change", args=[order.pk])
+            )
 
     def changelist_view(self, request, extra_context=None):
         """The grid a scoped viewer lands on IS the fulfilment queue.

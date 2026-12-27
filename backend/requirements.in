@@ -132,6 +132,8 @@ django-storages[s3]==1.14.6
 Pillow==13.0.0
 # GST invoice PDFs (orders/invoice_pdf.py): page layout, tables and page breaks.
 reportlab==5.2.0
+# HarfBuzz shaping, so reportlab sets Indic scripts correctly.
+uharfbuzz==0.57.0
 coverage==7.18.0
 # GATE-1 (2026-10-04): ruff is both the linter and the FORMATTER OF RECORD
 # for this tree (config: backend/pyproject.toml; gate: the `lint` job in

@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from config.openapi import ERROR_ENVELOPE_REF
 
 from ..access import order_not_found, resolve_owned_order
-from ..invoice_pdf import render_invoice
+from ..invoice_pdf import invoice_response
 from ..invoices import InvoiceUnavailable, issue_invoice
 from ..models import Order
 
@@ -35,7 +35,4 @@ def order_invoice(request: Request, order_id: int) -> HttpResponse:
         invoice = issue_invoice(order)
     except InvoiceUnavailable as exc:
         return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
-    response = HttpResponse(render_invoice(invoice), content_type="application/pdf")
-    filename = f"invoice-{invoice.number.replace('/', '-')}.pdf"
-    response["Content-Disposition"] = f'attachment; filename="{filename}"'
-    return response
+    return invoice_response(invoice)

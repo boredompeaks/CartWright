@@ -48,3 +48,5 @@ django-storages[s3]==1.14.6
 Pillow==13.0.0
 # GST invoice PDFs (orders/invoice_pdf.py).
 reportlab==5.2.0
+# HarfBuzz shaping, so reportlab sets Indic scripts correctly.
+uharfbuzz==0.57.0

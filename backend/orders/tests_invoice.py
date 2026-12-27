@@ -3,10 +3,12 @@
 from decimal import Decimal
 from unittest import mock
 
+from django.contrib.auth.models import User
 from django.db.models import Q
 from django.test import override_settings
 from django.urls import reverse
 
+from ops.models import InvoiceSettings, SiteSettings
 from orders import invoices as invoices_module
 from orders.invoices import InvoiceUnavailable, issue_invoice
 from orders.models import Invoice, Order
@@ -14,19 +16,17 @@ from tax.models import TaxRate
 
 from .tests_tax import TAX_ON, TaxTestCase
 
-SELLER = override_settings(
-    TAX_SELLER_NAME="Sample Traders",
-    TAX_SELLER_ADDRESS="1 Example Road, Bengaluru 560001",
-    TAX_SELLER_GSTIN="29ABCDE1234F1Z5",
-)
-
 
 @TAX_ON
-@SELLER
 class InvoiceTests(TaxTestCase):
     def setUp(self):
         super().setUp()
         self.make_policy()
+        self.settings_row = InvoiceSettings.objects.create(
+            name="Sample Traders",
+            address="1 Example Road, Bengaluru 560001",
+            gstin="29ABCDE1234F1Z5",
+        )
 
     def confirmed_order(self, **changes):
         order = self.order()
@@ -110,16 +110,48 @@ class InvoiceTests(TaxTestCase):
 
     def test_missing_seller_details_are_refused(self):
         order = self.confirmed_order()
-        with override_settings(TAX_SELLER_GSTIN=""):
-            self.assert_refused(order, "GSTIN are not set")
+        InvoiceSettings.objects.update(gstin="")
+        self.assert_refused(order, "Invoice settings")
+
+    def test_blank_fields_print_the_site_settings(self):
+        InvoiceSettings.objects.update(name="", footer_note="Thank you")
+        SiteSettings.objects.update_or_create(
+            pk=1,
+            defaults={
+                "name": "Store Name",
+                "support_phone": "080 1234",
+                "support_email": "help@example.com",
+            },
+        )
+        seller = issue_invoice(self.confirmed_order()).data["seller"]
+        self.assertEqual(
+            (seller["name"], seller["phone"], seller["email"], seller["footer"]),
+            ("Store Name", "080 1234", "help@example.com", "Thank you"),
+        )
+
+    def test_an_issued_invoice_is_withheld_once_the_money_is_gone(self):
+        order = self.confirmed_order()
+        issue_invoice(order)
+        for status in ("refunded", "cod_refused"):
+            order.payment_status = status
+            with self.subTest(status), self.assertRaises(InvoiceUnavailable):
+                issue_invoice(order)
+        order.payment_status = "partially_refunded"
+        self.assertEqual(issue_invoice(order).sequence, 1)
 
     def test_untaxed_order_is_refused(self):
         with override_settings(TAX_POLICY_ENABLED=False):
             order = self.confirmed_order()
         self.assert_refused(order, "no GST record")
 
-    def test_text_the_pdf_font_cannot_print_is_refused(self):
-        order = self.confirmed_order(full_name="आशा")
+    def test_indian_scripts_and_the_rupee_sign_print(self):
+        order = self.confirmed_order(
+            full_name="आशा शर्मा", address="₹ தமிழ் বাংলা ಕನ್ನಡ ગુજરાતી ਪੰਜਾਬੀ"
+        )
+        self.assertEqual(self.download(order).status_code, 200)
+
+    def test_text_no_bundled_font_can_print_is_refused(self):
+        order = self.confirmed_order(full_name="Sam \U0001f600")
         self.assert_refused(order, "cannot print")
 
     def test_a_total_that_disagrees_with_the_tax_record_is_refused(self):
@@ -154,3 +186,45 @@ class InvoiceTests(TaxTestCase):
         self.assertEqual(data["title"], "Bill of Supply")
         self.assertEqual(data["lines"][0]["taxes"][0]["rate"], "exempt")
         self.assertEqual(data["lines"][0]["amount"], data["total"])
+
+    def test_staff_download_from_the_order_and_edit_the_settings(self):
+        order = self.confirmed_order()
+        boss = User.objects.create_superuser("boss", "b@example.com", "S3cure-Pass!")
+        self.client.force_login(boss)
+        url = reverse("admin:orders_order_invoice", args=[order.pk])
+        change = reverse("admin:orders_order_change", args=[order.pk])
+        self.assertContains(self.client.get(change), url)
+        InvoiceSettings.objects.update(name="", gstin="")
+        SiteSettings.objects.update_or_create(pk=1, defaults={"name": "Store Name"})
+        self.assertRedirects(
+            self.client.get(url), change, fetch_redirect_response=False
+        )
+        InvoiceSettings.objects.update(gstin="29ABCDE1234F1Z5")
+        self.assertEqual(self.client.get(url)["Content-Type"], "application/pdf")
+
+    def test_a_customer_cannot_use_the_staff_download(self):
+        order = self.confirmed_order()
+        self.client.force_login(self.buyer)
+        url = reverse("admin:orders_order_invoice", args=[order.pk])
+        self.assertEqual(self.client.get(url).status_code, 302)
+        self.assertEqual(Invoice.objects.count(), 0)
+
+    def test_settings_form_prefills_without_pinning_and_shows_an_example(self):
+        SiteSettings.objects.update_or_create(pk=1, defaults={"name": "Store Name"})
+        InvoiceSettings.objects.update(name="")
+        boss = User.objects.create_superuser("boss", "b@example.com", "S3cure-Pass!")
+        self.client.force_login(boss)
+        page = reverse("admin:ops_invoicesettings_change", args=[1])
+        self.assertContains(self.client.get(page), 'value="Store Name"')
+        form = {
+            "name": "Store Name",
+            "address": "1 Example Road",
+            "gstin": "29ABCDE1234F1Z5",
+        }
+        self.assertEqual(self.client.post(page, form).status_code, 302)
+        self.assertEqual(InvoiceSettings.load().name, "")
+        self.client.post(page, {**form, "name": "Legal Name Pvt Ltd"})
+        self.assertEqual(InvoiceSettings.load().name, "Legal Name Pvt Ltd")
+        example = self.client.get(reverse("admin:ops_invoicesettings_example"))
+        self.assertEqual(example["Content-Type"], "application/pdf")
+        self.assertEqual(Invoice.objects.count(), 0)

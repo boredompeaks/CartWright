@@ -78,8 +78,9 @@ available per policy (`rounding_mode=half_even`).
 ## GST invoices
 
 `GET .../orders/<id>/invoice/` numbers and freezes a paid or COD order's
-invoice on first use (`orders/invoices.py`). Set `TAX_SELLER_NAME`,
-`TAX_SELLER_ADDRESS` and `TAX_SELLER_GSTIN`.
+invoice on first use (`orders/invoices.py`). Seller details are the admin's
+Invoice settings; the order page has the staff download. Cancelled, refunded
+and COD-refused orders are withheld. Fonts: Noto, SIL OFL (`orders/fonts/`).
 
 ## GMV and KPIs
 

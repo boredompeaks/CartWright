@@ -1,4 +1,4 @@
-from django.core.validators import MaxValueValidator
+from django.core.validators import MaxValueValidator, RegexValidator
 from django.db import models
 
 # The return window published when ``return_window_days`` is unset: a POLICY
@@ -115,3 +115,74 @@ class SiteSettings(models.Model):
 
     def __str__(self):
         return "Site settings"
+
+
+class InvoiceSettings(models.Model):
+    """Singleton seller details printed on GST invoices, edited in the admin."""
+
+    name = models.CharField(
+        "Seller name",
+        max_length=120,
+        blank=True,
+        default="",
+        help_text="Blank uses the store name from Site settings.",
+    )
+    address = models.TextField("Seller address", max_length=500, blank=True, default="")
+    gstin = models.CharField(
+        "GSTIN",
+        max_length=15,
+        blank=True,
+        default="",
+        validators=[
+            RegexValidator(
+                r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$",
+                "Enter the 15-character GSTIN, in capitals.",
+            )
+        ],
+    )
+    phone = models.CharField(
+        max_length=32,
+        blank=True,
+        default="",
+        help_text="Blank uses the support phone from Site settings.",
+    )
+    email = models.EmailField(
+        blank=True,
+        default="",
+        help_text="Blank uses the support email from Site settings.",
+    )
+    footer_note = models.TextField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Printed under the totals, e.g. return terms or a thank-you.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Invoice settings"
+        verbose_name_plural = "Invoice settings"
+
+    def __str__(self):
+        return "Invoice settings"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def seller(self):
+        """What an invoice prints: blank fields fall back to Site settings."""
+        store = SiteSettings.load()
+        return {
+            "name": self.name or store.name,
+            "address": self.address,
+            "gstin": self.gstin,
+            "phone": self.phone or store.support_phone,
+            "email": self.email or store.support_email,
+            "footer": self.footer_note,
+        }
