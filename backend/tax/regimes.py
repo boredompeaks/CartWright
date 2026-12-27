@@ -248,6 +248,13 @@ _INDIA_STATE_CODES = {
     "UT": "UK",
 }
 
+
+def state_name(code):
+    """The first listed name of a GST state code, or "" when unknown."""
+    names = (name for name, value in _INDIA_STATE_CODES.items() if value == code)
+    return next(names, "").title().replace(" And ", " and ")
+
+
 _REGISTRY: dict[str, TaxRegime] = {}
 
 

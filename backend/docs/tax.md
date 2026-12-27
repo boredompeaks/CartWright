@@ -75,6 +75,12 @@ available per policy (`rounding_mode=half_even`).
 - `TAX_POLICY_ENABLED` without `TAX_DEFAULT_COUNTRY` and
   `TAX_SELLER_JURISDICTION` fails `manage.py check` (`tax.E001`).
 
+## GST invoices
+
+`GET .../orders/<id>/invoice/` numbers and freezes a paid or COD order's
+invoice on first use (`orders/invoices.py`). Set `TAX_SELLER_NAME`,
+`TAX_SELLER_ADDRESS` and `TAX_SELLER_GSTIN`.
+
 ## GMV and KPIs
 
 - **GMV (gross payable)**: sum of `Order.total_amount` over orders in the

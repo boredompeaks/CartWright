@@ -1406,6 +1406,10 @@ TAX_REGIME = (os.getenv("TAX_REGIME") or "IN-GST").strip().upper()
 # the checkout address has only a state; both feed place-of-supply resolution.
 TAX_SELLER_JURISDICTION = (os.getenv("TAX_SELLER_JURISDICTION") or "").strip().upper()
 TAX_DEFAULT_COUNTRY = (os.getenv("TAX_DEFAULT_COUNTRY") or "").strip().upper()
+# Printed on GST invoices; no invoice is issued until all three are set.
+TAX_SELLER_NAME = (os.getenv("TAX_SELLER_NAME") or "").strip()
+TAX_SELLER_ADDRESS = (os.getenv("TAX_SELLER_ADDRESS") or "").strip()
+TAX_SELLER_GSTIN = (os.getenv("TAX_SELLER_GSTIN") or "").strip().upper()
 
 REST_FRAMEWORK = {
     # Fail closed: DRF's own default is AllowAny, so an endpoint that forgets
@@ -1439,6 +1443,7 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
+        "invoice": os.getenv("THROTTLE_INVOICE_RATE", "30/min"),
         "cart": os.getenv("THROTTLE_CART_RATE", "60/min"),
         # The guest checkout door gets its own budget, independent of the
         # session-cart funnel it terminates (task: T-20261120-006).

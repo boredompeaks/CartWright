@@ -1,0 +1,188 @@
+"""GST tax invoices: a numbered, frozen copy of what checkout already stored.
+
+Every amount comes from the order, its items and its ``OrderTaxLine`` rows;
+nothing is re-quoted and no order row is written.
+"""
+
+import re
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
+from django.db import IntegrityError, transaction
+from django.db.models import Max
+from django.utils import timezone
+
+from tax.policy import TaxNotReconciled
+from tax.regimes import state_name
+
+from .models import Invoice
+from .state import CAPTURED_MONEY_PAYMENT_STATUSES
+from .tax import assert_order_tax_reconciles
+
+# India's financial year and invoice dates are IST, whatever TIME_ZONE says.
+INVOICE_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+GST_KINDS = frozenset({"cgst", "sgst", "utgst", "igst", "cess"})
+INVOICEABLE_STATUSES = frozenset({"confirmed", "shipped", "delivered"})
+# Paid, or cash still expected; a refused COD parcel was never a sale.
+INVOICEABLE_PAYMENTS = CAPTURED_MONEY_PAYMENT_STATUSES | {
+    "cod_pending",
+    "cod_collected",
+}
+_GSTIN = re.compile(r"[0-9]{2}[0-9A-Z]{13}")
+_PAISA = Decimal("0.01")
+_NUMBER_ATTEMPTS = 25
+_LAST_SEQUENCE = 999_999
+
+
+class InvoiceUnavailable(Exception):
+    """No invoice can be issued for this order; the message says why."""
+
+
+def issue_invoice(order):
+    """The order's invoice, numbering and freezing it on first use."""
+    existing = Invoice.objects.filter(order=order).first()
+    if existing is not None:
+        return existing
+    data = _snapshot(order)
+    _check_printable(data)
+    issued_on = timezone.localdate(timezone=INVOICE_TIME_ZONE)
+    start = issued_on.year - (issued_on.month < 4)
+    year = f"{start % 100:02d}-{(start + 1) % 100:02d}"
+    for _ in range(_NUMBER_ATTEMPTS):
+        series = Invoice.objects.filter(financial_year=year)
+        sequence = (series.aggregate(last=Max("sequence"))["last"] or 0) + 1
+        if sequence > _LAST_SEQUENCE:
+            raise InvoiceUnavailable("this year's invoice series is full")
+        try:
+            with transaction.atomic():
+                return Invoice.objects.create(
+                    order=order,
+                    financial_year=year,
+                    sequence=sequence,
+                    # 16 characters, the CGST Rule 46(b) ceiling.
+                    number=f"INV/{year}/{sequence:06d}",
+                    issued_on=issued_on,
+                    data=data,
+                )
+        except IntegrityError:
+            existing = Invoice.objects.filter(order=order).first()
+            if existing is not None:
+                return existing
+    raise InvoiceUnavailable("invoice numbering is busy, try again")
+
+
+def _check_printable(value):
+    """Refuse text the built-in PDF font would print as boxes."""
+    if isinstance(value, dict):
+        value = value.values()
+    elif isinstance(value, str):
+        try:
+            value.encode("cp1252")
+        except UnicodeEncodeError:
+            raise InvoiceUnavailable(
+                "the invoice font cannot print some of this order's text"
+            ) from None
+        return
+    elif not isinstance(value, list):
+        return
+    for item in value:
+        _check_printable(item)
+
+
+def _seller():
+    seller = {
+        "name": settings.TAX_SELLER_NAME,
+        "address": settings.TAX_SELLER_ADDRESS,
+        "gstin": settings.TAX_SELLER_GSTIN,
+    }
+    if not all(seller.values()) or not _GSTIN.fullmatch(seller["gstin"]):
+        raise InvoiceUnavailable("the seller name, address and GSTIN are not set")
+    return seller
+
+
+def _snapshot(order):
+    """Everything the invoice prints, as strings."""
+    if (
+        order.status not in INVOICEABLE_STATUSES
+        or order.held_for_refund_at is not None
+        or order.payment_status not in INVOICEABLE_PAYMENTS
+    ):
+        raise InvoiceUnavailable("this order is not in an invoiceable state")
+    rows = list(order.tax_lines.all())
+    if order.currency != "INR" or not rows:
+        raise InvoiceUnavailable("this order has no GST record")
+    if any(row.tax_kind not in GST_KINDS for row in rows):
+        raise InvoiceUnavailable("this order was not taxed under GST")
+    try:
+        assert_order_tax_reconciles(order)
+    except TaxNotReconciled as exc:
+        raise InvoiceUnavailable(str(exc)) from None
+
+    lines = [
+        _line(
+            f"{item.product_name} ({item.sku})" if item.sku else item.product_name,
+            str(item.quantity),
+            [row for row in rows if row.order_item_id == item.pk],
+        )
+        for item in order.items.order_by("pk")
+    ]
+    shipping = [row for row in rows if row.order_item_id is None]
+    if shipping or order.shipping_amount:
+        lines.append(_line("Shipping", "", shipping, untaxed=order.shipping_amount))
+
+    # Per-line rounding can leave paise between the columns and the amount paid.
+    rounding = order.total_amount - sum(Decimal(line["amount"]) for line in lines)
+    if abs(rounding) > _PAISA * len(lines):
+        raise InvoiceUnavailable("the stored tax record does not add up to the total")
+
+    place = rows[0].place_of_supply
+    charges_tax = any(row.rate and not _exempt(row) for row in rows)
+    return {
+        "title": "Tax Invoice" if charges_tax else "Bill of Supply",
+        "seller": _seller(),
+        "order_number": order.order_number or str(order.pk),
+        "recipient": {
+            "name": order.full_name,
+            "phone": order.phone,
+            "address": order.address,
+            "city": order.city,
+            "state": order.state,
+            "pincode": order.pincode,
+            "gstin": rows[0].customer_tax_id,
+        },
+        "place_of_supply": state_name(place.removeprefix("IN-")) or place,
+        "reverse_charge": any(row.reverse_charge for row in rows),
+        "lines": lines,
+        "discount": str(order.discount_amount),
+        "rounding": str(rounding),
+        "tax_total": str(order.tax_amount),
+        "total": str(order.total_amount),
+    }
+
+
+def _exempt(row):
+    """Nothing charged although the rate would have charged something."""
+    due = row.taxable_base * row.rate / 100
+    return not row.tax_amount and not row.reverse_charge and due >= _PAISA
+
+
+def _line(description, quantity, rows, *, untaxed=Decimal("0.00")):
+    # Components of one line share a taxable value; an exempt one may not.
+    charged = [row for row in rows if row.tax_amount] or rows
+    taxable = charged[0].taxable_base if charged else untaxed
+    return {
+        "description": description,
+        "hsn": rows[0].hsn_code if rows else "",
+        "quantity": quantity,
+        "taxable": str(taxable),
+        "amount": str(taxable + sum(row.tax_amount for row in rows)),
+        "taxes": [
+            {
+                "kind": row.tax_kind.upper(),
+                "rate": "exempt" if _exempt(row) else f"{row.rate.normalize():f}%",
+                "amount": str(row.tax_amount),
+            }
+            for row in rows
+        ],
+    }

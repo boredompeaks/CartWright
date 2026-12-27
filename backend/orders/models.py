@@ -2204,3 +2204,27 @@ class GuestClaimCode(models.Model):
     def __str__(self):
         # No digest and no code: this label lands in admin grids and logs.
         return f"Guest claim code #{self.pk} for order {self.order_id}"
+
+
+class Invoice(models.Model):
+    """A numbered GST invoice and the frozen content it was issued with."""
+
+    order = models.OneToOneField(
+        Order, on_delete=models.PROTECT, related_name="invoice"
+    )
+    financial_year = models.CharField(max_length=5)
+    sequence = models.PositiveIntegerField()
+    number = models.CharField(max_length=16, unique=True)
+    issued_on = models.DateField()
+    data = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("financial_year", "sequence"), name="invoice_year_sequence"
+            )
+        ]
+
+    def __str__(self):
+        return self.number
