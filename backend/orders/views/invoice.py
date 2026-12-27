@@ -34,5 +34,5 @@ def order_invoice(request: Request, order_id: int) -> HttpResponse:
     try:
         invoice = issue_invoice(order)
     except InvoiceUnavailable as exc:
-        return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+        return Response({"error": exc.message}, status=status.HTTP_409_CONFLICT)
     return invoice_response(invoice)

@@ -16,7 +16,7 @@ from django.utils import timezone
 from accounts.models import TOTPDevice
 from common import totp
 from orders.management.commands import seed_e2e
-from orders.models import Coupon, Order, OrderItem
+from orders.models import Coupon, Invoice, Order, OrderItem
 from products.models import Product
 from shipping.lifecycle import sync_order_status
 from shipping.models import (
@@ -487,6 +487,22 @@ class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
         self.assertTrue(Order.objects.filter(pk=foreign_order.pk).exists())
         self.assertTrue(Shipment.objects.filter(pk=foreign_shipment.pk).exists())
         self.assertTrue(ShippingProvider.objects.filter(pk=provider.pk).exists())
+
+    def test_cleanup_removes_an_invoiced_seeded_order(self):
+        _run()
+        for number, order in enumerate(Order.objects.all(), start=1):
+            Invoice.objects.create(
+                order=order,
+                financial_year="26-27",
+                sequence=number,
+                number=f"INV/26-27/{number:06d}",
+                issued_on=timezone.localdate(),
+                data={},
+            )
+        self.assertTrue(Invoice.objects.exists())
+        _run("--cleanup")
+        self.assertFalse(Invoice.objects.exists())
+        self.assertFalse(Order.objects.exists())
 
     def test_cleanup_keeps_the_customer_account_when_it_owns_an_order(self):
         _run()

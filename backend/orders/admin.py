@@ -457,7 +457,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         try:
             return invoice_response(issue_invoice(order))
         except InvoiceUnavailable as exc:
-            self.message_user(request, f"No invoice: {exc}.", messages.ERROR)
+            self.message_user(request, f"No invoice: {exc.message}.", messages.ERROR)
             return HttpResponseRedirect(
                 reverse("admin:orders_order_change", args=[order.pk])
             )

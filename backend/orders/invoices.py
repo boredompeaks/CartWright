@@ -37,7 +37,11 @@ _LAST_SEQUENCE = 999_999
 
 
 class InvoiceUnavailable(Exception):
-    """No invoice can be issued for this order; the message says why."""
+    """No invoice can be issued for this order; ``message`` is fit to show."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
 
 
 def issue_invoice(order):
