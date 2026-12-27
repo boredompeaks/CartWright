@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.conf import settings
+from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import JsonResponse
@@ -247,9 +248,8 @@ def dashboard(request):
     )
     out_of_stock_items = sellable_queryset().filter(sellable=0).order_by("name")[:10]
 
-    return render(
-        request,
-        "ops/dashboard.html",
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Store dashboard",
             "health": health,
@@ -262,8 +262,9 @@ def dashboard(request):
             "sales_series": sales_series,
             "sales_max_revenue": sales_max_revenue,
             "sales_summary": sales_summary,
-        },
+        }
     )
+    return render(request, "ops/dashboard.html", context)
 
 
 @capability_required("staff.manage")
@@ -320,12 +321,12 @@ def audit_log(request):
         entry.detail_items = (
             list(entry.detail.items()) if isinstance(entry.detail, dict) else []
         )
-    return render(
-        request,
-        "ops/audit_log.html",
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Audit log",
             "entries": page,
             "filter_querystring": filter_params.urlencode(),
-        },
+        }
     )
+    return render(request, "ops/audit_log.html", context)

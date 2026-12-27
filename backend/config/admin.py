@@ -21,6 +21,8 @@ from django.contrib.admin import AdminSite
 
 from accounts.mfa_form import MFAAdminAuthenticationForm
 from accounts.mfa_messages import MFA_ENROLLMENT_REQUIRED
+from backoffice.branding import admin_branding
+from backoffice.nav import regroup_app_list
 from config.apps import MFAAdminConfig  # noqa: F401
 
 
@@ -32,7 +34,11 @@ class MFAAdminSite(AdminSite):
     def each_context(self, request):
         context = super().each_context(request)
         context["mfa_enroll_url"] = settings.MFA_ENROLL_URL
+        context.update(admin_branding())
         return context
+
+    def get_app_list(self, request, app_label=None):
+        return regroup_app_list(super().get_app_list(request, app_label))
 
     def login(self, request, extra_context=None):
         response = super().login(request, extra_context)
