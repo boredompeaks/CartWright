@@ -53,6 +53,9 @@ def _check_edge(target, expected_from, attestation, failure_code):
     )
 
 
+# (#167/#168/#183) FAILED->PENDING needs attestation
+# "provider_refused_locked_retry" or "expired_reopen_verified";
+# ->FAILED(reservation_expired) needs "sweep".
 _REFUND_CREATE_STATUSES = {Refund.Status.PENDING, Refund.Status.PROCESSED}
 
 
@@ -90,6 +93,7 @@ def transition_refund(
     updates["status"] = target
     updates.setdefault("updated_at", timezone.now())
     claim_qs = Refund.objects.filter(pk=refund.pk, status=expected_from)
+    # task: PR193-delta2 -- settle/refuse gate.
     if expected_claim_token is not None:
         claim_qs = claim_qs.filter(claim_token=expected_claim_token)
     updated = claim_qs.update(**updates)

@@ -10,6 +10,13 @@ A definitive provider refusal leaves a FAILED row. An ambiguous outcome leaves
 the row PENDING, because money may have moved; only the sweep or
 ``reconcile_refund_attempts`` may release it.
 
+Boundaries: the PENDING commit is what makes the promise visible to every other
+writer, and the gateway call never holds the order lock. A crashed process
+leaves ``gateway_attempted_at`` set, so the sweep records
+``reconcile_required``, which refuses new reservations until
+``reconcile_refund_attempts`` binds the provider's answer. Amounts use the same
+HALF_EVEN rounding as capture.
+
 Layers, lowest first: ``errors``, ``values``, ``amounts``, ``fsm``, ``ledger``,
 ``gateway``, ``audit``, ``attribution``, ``admission``, ``settlement``,
 ``execution``, ``reopen``, ``service``. Each imports only from layers below it;

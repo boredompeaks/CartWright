@@ -27,7 +27,13 @@ def echo_candidate(order, expired):
     if expired.gateway_refund_id:
         return None
     if expired.reconciled_absent_at is not None:
+        # A complete provider listing already proved this attempt moved nothing, so an
+        # amount-only echo could be another attempt's money. The same-key retry reissues
+        # under the row-derived key, which the provider dedupes.
         return None
+    # The window closes at the sweep stamp (expired.updated_at): a real
+    # lost-response echo lands while the reservation is still pending. Keyed rows
+    # are independent attempts and must never be coalesced away.
     echo = (
         Refund.objects.filter(
             order=order,
@@ -56,6 +62,8 @@ def expired_attempt(order, idempotency_key):
             failure_code__in=(
                 Refund.FailureCode.RESERVATION_EXPIRED,
                 Refund.FailureCode.SETTLE_OVERDRAWN,
+                # Possibly moved: same provider verification and row-derived key as
+                # expiry.
                 Refund.FailureCode.RECONCILE_REQUIRED,
             ),
         )
@@ -78,7 +86,12 @@ def record_is_owned_by(record, refund):
 
 
 def echo_may_belong_to_another(order, echo, *, exclude_pk):
-    """True when another attempt could have issued the echo."""
+    """True when another attempt could have issued the echo.
+
+    A swept ``reconcile_required`` row may have moved money too, so any attempt
+    that committed a gateway call counts. A known gateway id decides; otherwise
+    amount plus attempt time. A PROCESSED row with another id cannot own it.
+    """
     others = (
         Refund.objects.filter(order=order)
         .exclude(pk__in=[exclude_pk, echo.pk])

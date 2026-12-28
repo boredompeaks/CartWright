@@ -6,7 +6,9 @@ from decimal import Decimal
 
 from ..models import Order, Refund
 
-# After this a PENDING row stops reserving money; the sweep marks it FAILED.
+# A reservation lapses after this if the gateway call or the settlement never
+# completes: the PENDING row stops reducing the refundable balance and the sweep
+# records it as FAILED. It is never silently deleted or left dangling.
 RESERVATION_TTL = timedelta(minutes=10)
 
 
@@ -27,5 +29,8 @@ class Reservation:
     order: Order
     remaining: Decimal
     replayed: bool
+    # task: PR193-delta2 -- worker claim token; None on the sync path (ungated).
     claim_token: str | None = None
+    # task: PR356-r3 -- the provider already issued this row's money (the
+    # settle-timeout marker): a retry only settles it, never resizes or refuses it.
     issued_at_gateway: bool = False

@@ -10,6 +10,9 @@ from common.money import quantize_money
 from ..models import Refund
 from ..state import payment_transition_allowed
 
+# Post-book seam: the ledger cannot import the subscribers that reserve money
+# against it (held capture, ...), so they register a hook that runs inside the
+# booking transaction, under the order lock. Idempotent, in registration order.
 _REFUND_BOOKED_HOOKS: list = []
 
 
@@ -33,6 +36,9 @@ def apply_refund_to_payment(order, *, now=None):
 
     Shared by the refund writer and the webhook. Returns the fields the caller
     must save, empty when the state machine refuses the move.
+
+    An order that never reached captured money is not advanced; the Refund row
+    still records what the provider reported.
     """
     refunded_total = Refund.refunded_total(order)
     target = (
@@ -56,6 +62,10 @@ def echo_pairing(order, *, exclude_pks=(), now=None, require_attempt_evidence=Fa
     as ``unattributable`` so admission defers.
 
     Returns ``(unrepresented_total, unattributable)``.
+
+    An echo and its reservation are ONE provider money. A wrong pair over-sizes
+    a worker call and starves the competing attempt. Settlement keeps the lenient
+    default: the money already moved, so a false overdraw refusal is worse.
     """
     now = now or timezone.now()
     pending = list(
@@ -74,6 +84,8 @@ def echo_pairing(order, *, exclude_pks=(), now=None, require_attempt_evidence=Fa
     )
     represented_pks: set[int] = set()
     used_echo_pks: set[int] = set()
+    # task: PR299-pair-identity -- exact provider id first, before any amount
+    # heuristic can consume the echo it names.
     for reservation in pending:
         if not reservation.gateway_refund_id:
             continue
@@ -92,6 +104,7 @@ def echo_pairing(order, *, exclude_pks=(), now=None, require_attempt_evidence=Fa
             if echo.pk in used_echo_pks:
                 continue
             if quantize_money(echo.amount) != quantize_money(reservation.amount):
+                # No provider call was ever committed, so the echo cannot be its money.
                 continue
             if echo.created_at < reservation.created_at:
                 continue

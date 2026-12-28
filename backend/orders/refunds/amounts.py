@@ -24,12 +24,18 @@ def parse_amount(value, currency):
 
     Refused unless positive, finite and exact in both the currency's minor
     units and the store's 2-dp columns. 2-dp currencies round HALF_EVEN.
+
+    Exactness matters: KWD ``1.005`` is whole fils but cannot be stored at 2 dp,
+    and JPY ``0.60`` is not a whole yen; either would move different money.
     """
     code = str(currency or "").strip().upper()
     try:
+        # Stringified first, so a JSON number never becomes binary-float money.
         parsed = Decimal(str(value))
     except (ArithmeticError, TypeError, ValueError):
         raise RefundRefused("amount must be a decimal amount", code="invalid") from None
+    # NaN/Infinity parse as Decimals and comparing one raises, so is_finite() must
+    # short-circuit first.
     if not parsed.is_finite() or parsed <= Decimal("0"):
         raise RefundRefused("amount must be a positive decimal amount", code="invalid")
     exponent = currency_exponent(currency)
@@ -50,6 +56,7 @@ def parse_amount(value, currency):
             "store's 2-decimal money columns",
             code="invalid",
         ) from None
+    # Too large for 2-dp money: refuse, never raise out of the arithmetic.
     except (ArithmeticError, TypeError, ValueError):
         raise RefundRefused("amount must be a decimal amount", code="invalid") from None
     if amount <= Decimal("0.00"):
@@ -58,7 +65,11 @@ def parse_amount(value, currency):
 
 
 def has_legacy_capture_scale(order):
-    """True for a non-2-dp order captured under the old x100 scale."""
+    """True for a non-2-dp order captured under the old x100 scale.
+
+    A refund computed locally would move the wrong money: reconcile with the
+    gateway first.
+    """
     exponent = currency_exponent(order.currency)
     if exponent in (None, 2):
         return False

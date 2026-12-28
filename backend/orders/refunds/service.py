@@ -35,7 +35,12 @@ def issue_refund(
     ``idempotency_key`` is required, so one operator action never moves money
     twice. ``on_settled(receipt)`` runs inside the settlement transaction.
     Raises ``RefundRefused``, ``RefundGatewayRefused`` or ``RefundGatewayError``.
+
+    A definitive refusal releases the reservation; an ambiguous outcome keeps the
+    row PENDING. Either way payment status and ``refunded_at`` are not touched. A
+    failing ``on_settled`` rolls back only itself (savepoint).
     """
+    # A programming error, not a domain refusal, so refused before any database work.
     idempotency_key = (
         idempotency_key.strip() if isinstance(idempotency_key, str) else ""
     )
@@ -46,8 +51,12 @@ def issue_refund(
 
     reason = (reason or "").strip() if isinstance(reason, str) else ""
     if not reason:
+        # The reconciliation trail has to explain every refund, so the reason is
+        # required.
         raise RefundRefused("A refund reason is required", code="invalid")
 
+    # Outside every lock: an expired row may trace to a lost response that already
+    # moved money, so it is never reopened blind.
     verified_receipt, expired_reopen_verified = verify_expired_reopen(
         request=request,
         order_id=order_id,
@@ -86,10 +95,14 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
 
     Only the holder of ``claim_token`` may call the gateway. Returns None when
     another executor owns the row, it lapsed, or admission must defer.
+
+    The claim re-admits against the CURRENT balance, may resize the row down, and
+    takes a lease of at least ``2 * RAZORPAY_TIMEOUT + 60`` seconds.
     """
     refund = Refund.objects.filter(pk=refund_id).first()
     if refund is None or refund.status != Refund.Status.PENDING:
         return None
+    # Lapsed: left to the sweep, then verification (#179).
     if refund.reserved_until is not None and refund.reserved_until <= timezone.now():
         return None
     token = uuid.uuid4().hex
@@ -101,12 +114,17 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         now = timezone.now()
         if row.reserved_until is not None and row.reserved_until <= now:
             return None
+        # Same admission rule as reserve_refund: no second call while another attempt
+        # may have moved money without a gateway id.
         if Refund.unresolved_attempts(order, now=now, exclude_pk=row.pk).exists():
             raise RefundRefused(
                 "This order has a refund attempt whose gateway outcome is "
                 "unknown; reconcile it before refunding again",
                 code="conflict",
             )
+        # task: PR299-pair-identity -- an echo that may belong to another live
+        # reservation has no identity: crediting it over-sizes this call, ignoring it
+        # shrinks this intent. Defer instead of guessing.
         others, unattributable = echo_pairing(
             order,
             exclude_pks={row.pk},
@@ -122,6 +140,7 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
                 order.pk,
             )
             return None
+        # PR193-delta3: one lease covering the gateway call, never shortened.
         lease_until = max(
             row.reserved_until or now,
             now + timedelta(seconds=2 * settings.RAZORPAY_TIMEOUT + 60),
@@ -129,9 +148,16 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         claimed = Refund.objects.filter(
             pk=row.pk, status=Refund.Status.PENDING, claim_token__isnull=True
         ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
+        # Not claimed means another executor holds a live claim.
         if claimed != 1:
             return None
         # An already-issued row keeps the amount the provider paid.
+        # task: PR299-worker -- an echo is already in refunded_total, so counting it and
+        # its reservation would under-size this call. An echo committing after this
+        # admission is not seen: settle can refuse an overdraw but not top up.
+        # Order.refundable_remaining does not pair, and this path only clamps down.
+        # task: PR356-r3 -- a row already issued at the gateway keeps the amount the
+        # provider paid; this admission only re-claims it and finishes settlement.
         issued = row.gateway_refund_id is not None
         available = (
             quantize_money(order.total_amount) - Refund.refunded_total(order) - others
@@ -140,6 +166,7 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
             if available <= Decimal("0.00"):
                 raise RefundRefused("Order has no refundable balance left")
             if quantize_money(row.amount) > available:
+                # Re-admission resize: settle what is left, never stale.
                 row.amount = available
                 row.kind = Refund.Kind.FULL
                 row.reserved_until = lease_until
