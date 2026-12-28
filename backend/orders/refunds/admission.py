@@ -67,7 +67,7 @@ def _refuse_cash_on_delivery(order):
         or order.payment_status in COD_PAYMENT_STATUSES
     ):
         raise RefundRefused(
-            "Cash on delivery orders cannot be refunded through the " "payment gateway",
+            "Cash on delivery orders cannot be refunded through the payment gateway",
             code="invalid",
         )
 

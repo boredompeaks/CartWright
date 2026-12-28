@@ -213,8 +213,7 @@ def record_settled(request, refund, order, *, amount, gateway_refund_id, source)
             )
     except Exception:
         logger.exception(
-            "Refund %s settled (gateway %s) but its AuditEvent could "
-            "not be written.",
+            "Refund %s settled (gateway %s) but its AuditEvent could not be written.",
             refund.pk,
             gateway_refund_id,
         )
