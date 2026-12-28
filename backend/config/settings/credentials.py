@@ -16,11 +16,31 @@ from .env import SETTINGS_LOGGER, _is_test_run
 from .payments import RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET
 from .shipping import DELHIVERY_WEBHOOK_TOKEN, SHIPROCKET_WEBHOOK_TOKEN
 
+# PRISTINE-13d2a (#52 P0 prerequisite): the key that encrypts secrets at rest
+# (common.fields.EncryptedCharField; the first consumer is the TOTP device
+# secret). Fernet wants exactly 32 random bytes in urlsafe base64, so an
+# explicit value is validated HERE: a typo'd key must fail the boot, not the
+# first staff login. With no key, development (DEBUG, or the test runner's
+# argv) derives one deterministically from SECRET_KEY so a row written before
+# a restart still decrypts, and every other boot is REFUSED - a missing key
+# that silently downgraded the column to plaintext is the defect this avoids.
+#
+# Deliberately resolved AFTER the other SPEC-22-03 boot guards: a boot that is
+# missing two keys must still name the one the operator was already looking
+# at, and the deployment-contract pins assert that by name.
 _TOTP_KEY_LABEL = b"cartwright-store/totp-encryption-key/v1:"
 
 
 def _derive_development_totp_key(secret_key):
-    """A stable Fernet key from SECRET_KEY, for development and tests only."""
+    """The deterministic development Fernet key, derived from SECRET_KEY.
+
+    Deterministic on purpose: a test database or a long-lived dev database
+    keeps rows written before this process started, and a random per-process
+    key would make every one of them undecryptable. Derived rather than
+    written down so no usable key exists in the repository; it is still only
+    a development convenience, which is why the resolver admits it only where
+    DEBUG or a test run already permits an unconfigured secret.
+    """
     if not secret_key:
         raise ImproperlyConfigured(
             "SECRET_KEY is empty, so a development TOTP encryption key cannot "
@@ -31,7 +51,15 @@ def _derive_development_totp_key(secret_key):
 
 
 def _totp_encryption_key(raw, secret_key, debug, test_run):
-    """A valid Fernet key; required when DEBUG is off outside tests."""
+    """Resolve TOTP_ENCRYPTION_KEY, refusing a boot that cannot encrypt.
+
+    A supplied key is shape-checked (Fernet, not merely "non-empty") because a
+    malformed key accepted at boot would fail on the first encrypted write.
+    Without one, DEBUG and the test runner get the derived development key and
+    ONE warning; every other environment is refused by name. The refusal is
+    the point: the field raises on a missing key at use time anyway, and this
+    moves that failure to the boot where an operator can see it.
+    """
     key = (raw or "").strip()
     if key:
         try:
@@ -66,6 +94,7 @@ TOTP_ENCRYPTION_KEY = _totp_encryption_key(
     _is_test_run(),
 )
 
+# A key of near-identical bytes is a placeholder, never 32 random ones.
 if (
     not _WEAK_SECRETS_ALLOWED
     and len(set(base64.urlsafe_b64decode(TOTP_ENCRYPTION_KEY))) < 5
@@ -75,6 +104,7 @@ if (
         "the output of: openssl rand -base64 32 | tr '+/' '-_'"
     )
 
+# Blank means "not configured" and stays allowed.
 if not _WEAK_SECRETS_ALLOWED:
     for _name, _value in (
         ("RAZORPAY_KEY_ID", RAZORPAY_KEY_ID),

@@ -9,11 +9,13 @@ from django.conf.locale import LANG_INFO
 
 from .env import SETTINGS_LOGGER
 
+# BCP 47 shape: a 2-3 letter primary subtag plus optional alphanumeric subtags.
 _LANGUAGE_TAG = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$")
 
 
 def _env_time_zone(name, default):
-    """An IANA zone, or the default with a warning."""
+    """Resolve an IANA time zone; an unknown value would raise on the first
+    localized read, so it falls back with a warning."""
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return default
@@ -28,7 +30,8 @@ def _env_time_zone(name, default):
 
 
 def _env_language_code(name, default):
-    """A language Django ships, or the default with a warning."""
+    """Resolve a Django language tag; a value with no shipped translations
+    (LANG_INFO) cannot change any string, so it falls back with a warning."""
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return default

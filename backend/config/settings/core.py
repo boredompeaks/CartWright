@@ -7,15 +7,16 @@ from django.core.exceptions import ImproperlyConfigured
 
 from .env import _env_hosts, _host_list
 
-# Fails closed: unset means False.
+# Fails CLOSED: an absent DJANGO_DEBUG means DEBUG=False.
 DEBUG = os.getenv("DJANGO_DEBUG", "false").lower() == "true"
 
 # "testserver" is what the test runner appends to ALLOWED_HOSTS.
 THIS_MACHINE_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "testserver"})
+
 _DEVELOPMENT_SECRET_KEY = "unsafe-development-key-change-me"
 
-# Example and test values this repository has published. Markers match inside a
-# value; words are too short for that and must match it whole.
+# Example and test values this repository has published. A value containing a
+# marker is refused; a word is too short to match inside a real value.
 _PUBLISHED_MARKERS = (
     "change-me",
     "unsafe-development-key",
@@ -46,7 +47,8 @@ def _is_published(value):
 
 
 def _allows_weak_secrets(debug, argv):
-    """True only for a test run, or a debug local/ci boot that names only this machine."""
+    """A test run, or a debug boot that declares local/ci and names only this
+    machine. Nothing left unset grants it."""
     if argv[1:2] == ["test"]:
         return True
     declared = (os.getenv("DJANGO_ENV") or "").strip().lower()
@@ -76,11 +78,17 @@ elif _is_weak_secret_key(SECRET_KEY):
         "openssl rand -hex 32"
     )
 
+# The environment this deployment separates itself from; declared, validated and
+# mandatory outside development.
 _VALID_DEPLOY_ENVIRONMENTS = frozenset({"local", "ci", "staging", "production"})
 
 
 def _deployment_environment(debug):
-    """The declared DJANGO_ENV; mandatory when DEBUG is off."""
+    """Return the declared deployment environment.
+
+    Development may stay undeclared; every non-debug boot must name it, and an
+    unknown value is refused rather than guessed at.
+    """
     raw = (os.getenv("DJANGO_ENV") or "").strip().lower()
     if not raw:
         if debug:

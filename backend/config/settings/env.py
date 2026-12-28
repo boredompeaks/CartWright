@@ -11,18 +11,20 @@ from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 SETTINGS_LOGGER = "config.settings"
-# The backend/ directory.
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 load_dotenv()
 
 
 def _host_list(raw):
+    """Split a comma-separated host/origin list, tolerating padding and blanks;
+    an untrimmed entry would match nothing."""
     return [entry.strip() for entry in raw.split(",") if entry.strip()]
 
 
 def _env_hosts(name, default, debug):
-    """Comma-separated hosts or origins; the default is refused when DEBUG is off."""
+    """Return a comma-separated host/origin list, refusing the development
+    default outside development."""
     raw = (os.getenv(name) or "").strip()
     if not raw:
         if not debug:
@@ -36,14 +38,17 @@ def _env_hosts(name, default, debug):
 
 
 def _env_bool(name, default):
-    """Unset gives the default; anything but 1/true/yes/on is False."""
+    """Resolve an env boolean, falling back to the documented default instead of
+    raising."""
     raw = os.getenv(name)
     if raw is None:
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+# Env ints never take the app down at startup: a malformed value falls back.
 def _env_int(name, default):
+    # Declared before the Email block, which is the first consumer.
     try:
         return int(os.getenv(name, str(default)))
     except ValueError:
@@ -51,7 +56,11 @@ def _env_int(name, default):
 
 
 def _env_positive_int(name, default):
-    """Like _env_int, but also falls back on zero or a negative value."""
+    """Resolve an env int the consumer cannot accept zero/negative for.
+
+    ``_env_int`` refuses a value it cannot parse; this refuses one the consumer
+    cannot use (``settimeout(0)`` is non-blocking), falling back with a warning.
+    """
     value = _env_int(name, default)
     if value < 1:
         logging.getLogger(SETTINGS_LOGGER).warning(
@@ -61,11 +70,16 @@ def _env_positive_int(name, default):
     return value
 
 
+# Importable dotted path only: a filesystem path, URL or trailing dot cannot import.
 _DOTTED_PATH = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
 
 
 def _env_dotted_path(name, default):
-    """A dotted import path; only its shape is checked, nothing is imported."""
+    """Resolve an importable dotted path, refusing a malformed value at boot.
+
+    Only the shape is checked: importing an operator-supplied module at
+    settings-import time is out.
+    """
     raw = (os.getenv(name) or "").strip() or default
     if not _DOTTED_PATH.fullmatch(raw):
         raise ImproperlyConfigured(
@@ -76,12 +90,17 @@ def _env_dotted_path(name, default):
 
 
 def _is_test_run():
-    """argv is the only signal available while settings are imported."""
+    """True for a test-runner invocation; argv is the only signal available at
+    settings-import time, before the runner object exists."""
     return "test" in sys.argv[1:]
 
 
 def _env_dotted_path_list(name):
-    """Comma-separated dotted paths; only their shape is checked."""
+    """Resolve a comma-separated list of importable dotted paths, default [].
+
+    Only the shape is checked here (see ``_env_dotted_path``): the classes are
+    imported lazily by their loader and step by the boot check, never here.
+    """
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return []
@@ -95,7 +114,7 @@ def _env_dotted_path_list(name):
 
 
 def _env_json_dict(name):
-    """A JSON object, or {} with a warning."""
+    """Resolve a JSON-object env value, falling back to {} with a warning."""
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return {}
@@ -112,7 +131,7 @@ def _env_json_dict(name):
 
 
 def _env_float(name, default):
-    """A float, or the default with a warning."""
+    """Resolve an env float, falling back with a warning instead of raising."""
     raw = (os.getenv(name) or "").strip() or str(default)
     try:
         return float(raw)
