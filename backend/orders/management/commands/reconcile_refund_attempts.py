@@ -83,6 +83,9 @@ def _classify(record, *, currency, expected_minor, expected_note, bound):
         and record.amount_minor == expected_minor
         and record.currency.upper() == str(currency).upper()
     )
+    # Another attempt's refund is proven by its own note. With no note it cannot
+    # be attributed here, and only a different amount rules it out, even when its
+    # gateway id is already bound to another row.
     if note is None:
         # Excludable only when its amount proves it is not ours.
         if amount_readable and not amount_matches:
@@ -131,6 +134,10 @@ def _proof_still_applies(fresh, listed, now):
     listing says nothing about.
     """
     return (
+        # The listing was taken against `listed`'s marker. An attempt made since then
+        # (marker moved, lapsed, swept back) may have moved money the snapshot never
+        # saw, so proving absence would clear its block. The grace is re-checked on
+        # the FRESH marker for the same reason.
         fresh.status == Refund.Status.FAILED
         and fresh.failure_code == Refund.FailureCode.RECONCILE_REQUIRED
         and fresh.reconciled_absent_at is None
@@ -315,6 +322,9 @@ class Command(BaseCommand):
         The row stays FAILED reconcile_required: the same-key retry is what
         re-verifies and executes it.
         """
+        # Verified absence: the listing is complete and nothing in it can be this
+        # attempt's refund. Only the proof is recorded. A re-armed PENDING row would
+        # have no executor and would lapse back into reconciliation.
         if _within_grace(row.gateway_attempted_at, now):
             self.stdout.write(
                 f"{label}: attempt is younger than the absence grace window; "
