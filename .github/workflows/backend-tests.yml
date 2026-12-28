@@ -553,7 +553,7 @@ jobs:
       # (#87) - RBAC maps, lifecycle machine, refunds/webhooks/inventory/
       # provider/returns/checkout/payment/views and their order-module
       # neighbours - where a wrong value is a security or money defect;
-      # orders/state.py is also the mutation job's target. orders/admin.py
+      # orders/state.py is also the mutation job's target. orders/admin/
       # stays out (see pyproject.toml override note / PR Risks).
       # Paths are on the command line, not a config `files` setting, so CI and a
       # local run cannot disagree: the config carries the RULES, this line the

@@ -122,7 +122,7 @@ ignore = ["E501", "DJ001", "DJ012", "SIM117"]
 # than a cosmetic one -- and `orders/state.py` is additionally the file the
 # weekly mutation job targets (`paths_to_mutate` below), so a type error there
 # is an error in the code the mutation gate is already reasoning about.
-# `orders/admin.py` is the one orders module still excluded: its
+# `orders/admin/` is the one orders module still excluded: its
 # capability_map override conflicts with the frozenset-typed base attribute
 # in common/permissions.py (30 errors at #87 baseline), a type-design fix
 # for a follow-up, not a typing-slice annotation.

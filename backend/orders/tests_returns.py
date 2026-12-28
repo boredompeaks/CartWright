@@ -33,15 +33,15 @@ from ops.models import (
     MAX_RETURN_WINDOW_DAYS,
     SiteSettings,
 )
-from orders import admin as orders_admin
 from orders import returns as returns_module
 from orders import urls as orders_urls
 from orders.admin import (
-    RETURN_CAPABILITY_MAP,
     RETURNS_READ,
     RETURNS_WRITE,
     ReturnRequestAdminForm,
 )
+from orders.admin import return_request as return_request_admin
+from orders.admin.return_request import RETURN_CAPABILITY_MAP
 from orders.models import (
     RETURN_ALLOWED_TRANSITIONS,
     RETURN_OPEN_STATUSES,
@@ -1188,7 +1188,9 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self._require_refund_link()
         request_pk = self._file()
 
-        with patch.object(orders_admin, "ensure_refund_capability") as capability:
+        with patch.object(
+            return_request_admin, "ensure_refund_capability"
+        ) as capability:
             res = self._post_status(request_pk, ReturnRequest.Status.APPROVED)
         self.assertEqual(res.status_code, 302)
         capability.assert_called_once()
@@ -1641,7 +1643,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
 
     def test_the_unwrapped_changeform_is_only_for_hooked_posts(self):
         self._require_refund_link()
-        from orders.admin import _needs_unwrapped_changeform
+        from orders.admin.return_request import _needs_unwrapped_changeform
 
         self.assertFalse(_needs_unwrapped_changeform(RequestFactory().get("/")))
         self.assertFalse(

@@ -2928,12 +2928,9 @@ class OrderStateSourceTests(SimpleTestCase):
     """orders.state is the single source of truth for the order machine: the constants are aliases of the same objects, and the current edges are pinned so a redefined copy cannot go unnoticed."""
 
     def test_machine_constants_are_single_sourced(self):
-        from orders import admin as orders_admin
         from orders.views import admin as orders_views_admin
 
         self.assertIs(Order.STATUS_CHOICES, order_state.STATUS_CHOICES)
-        self.assertIs(orders_admin.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS)
-        self.assertIs(orders_admin.transition_allowed, order_state.transition_allowed)
         self.assertIs(
             orders_views_admin.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS
         )

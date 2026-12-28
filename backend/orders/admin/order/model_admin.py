@@ -1,0 +1,248 @@
+from django.contrib import admin, messages
+from django.db import transaction
+from django.utils import timezone
+
+from common.admin import RoleAwareModelAdmin
+from common.saved_filters import SavedFilterMixin
+from shipping import lifecycle as shipping_lifecycle
+
+from ...events import notify_transition
+from ...models import Order
+from ...state import (
+    ALLOWED_TRANSITIONS,
+    CAPTURED_MONEY_PAYMENT_STATUSES,
+    TRIGGER_ADMIN_CHANGE_FORM,
+    fulfilment_for_status,
+    precondition_failures,
+    transition_allowed,
+)
+from .bulk_status import BulkStatusMixin
+from .cancellation import CancellationMixin
+from .documents import GstDocumentsMixin
+from .export import CsvExportMixin
+from .inlines import OrderItemInline
+from .packing import PackingQueueMixin
+from .refund_action import RefundActionMixin
+from .transitions import _append_status_event, release_stock_holds
+
+SHORT_ADDRESS_MAX_LENGTH = 40
+_REFUND_ROUTE = "POST /api/v1/admin/orders/<id>/refund/"
+
+
+def _status_change_refusal(order, old):
+    """Why the admin may not move ``order`` from ``old`` to its new status."""
+    new = order.status
+    if (
+        old == "pending"
+        and new == "cancelled"
+        and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
+    ):
+        return (
+            "cannot cancel — a captured payment is held against this order. "
+            f"Issue a refund via {_REFUND_ROUTE}."
+        )
+    # Any cancel would strand a charge that is queued but not yet applied.
+    if old != "cancelled" and new == "cancelled" and order.has_queued_capture():
+        return (
+            "cannot cancel — a captured payment is queued against this order "
+            "and has not been applied yet. Wait for the queued capture to "
+            f"settle, then refund via {_REFUND_ROUTE} if needed."
+        )
+    if not transition_allowed(old, new):
+        allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
+        hint = (
+            f"Cancelling a paid order needs a refund — issue one via {_REFUND_ROUTE}."
+            if old in ("confirmed", "shipped", "delivered")
+            else ""
+        )
+        return f"cannot move from '{old}' to '{new}'. Allowed from '{old}': {allowed}. {hint}"
+    reasons = precondition_failures(order, new)
+    if reasons:
+        return f"cannot move to '{new}' — " + "; ".join(reasons) + "."
+    return None
+
+
+@admin.register(Order)
+class OrderAdmin(
+    PackingQueueMixin,
+    BulkStatusMixin,
+    CancellationMixin,
+    RefundActionMixin,
+    GstDocumentsMixin,
+    CsvExportMixin,
+    SavedFilterMixin,
+    RoleAwareModelAdmin,
+):
+    """Orders come from checkout, so the admin never adds or deletes them."""
+
+    capability_map = {
+        "view": "orders.read",
+        "add": None,
+        "change": "orders.fulfill",
+        "delete": None,
+    }
+    action_capabilities = {
+        "mark_confirmed": "orders.fulfill",
+        "mark_shipped": "orders.fulfill",
+        "mark_delivered": "orders.fulfill",
+        "cancel_pending": "orders.cancel",
+        "export_csv": "orders.read",
+        "issue_refund": "refunds.create",
+    }
+    confirmation_required_actions = frozenset({"cancel_pending"})
+    confirmation_reason_actions = frozenset({"cancel_pending"})
+    list_display = (
+        "id",
+        "order_number",
+        "user",
+        "full_name",
+        "short_address",
+        "status",
+        "total_amount",
+        "discount_amount",
+        "currency",
+        "coupon",
+        "payment_ref",
+        "created_at",
+        "paid_at",
+        "cancelled_at",
+    )
+    list_editable = ("status",)
+    list_filter = ("status", "created_at")
+    search_fields = ("order_number",) + (
+        "id",
+        "user__username",
+        "user__email",
+        "guest_email",
+        "full_name",
+        "phone",
+        "address",
+    )
+    date_hierarchy = "created_at"
+    ordering = ("-created_at",)
+    list_per_page = 25
+    inlines = (OrderItemInline,)
+    actions = (
+        "mark_confirmed",
+        "mark_shipped",
+        "mark_delivered",
+        "cancel_pending",
+        "export_csv",
+        "issue_refund",
+    )
+    readonly_fields = (
+        "created_at",
+        "updated_at",
+        "paid_at",
+        "fulfilled_at",
+        "shipped_at",
+        "delivered_at",
+        "cancelled_at",
+        "refunded_at",
+        "total_amount",
+        "discount_amount",
+        "tax_amount",
+        "tax_inclusive",
+        "currency",
+        "coupon",
+        "razorpay_order_id",
+        "razorpay_payment_id",
+        "gst_invoice",
+    )
+    fieldsets = (
+        (
+            "Customer",
+            {"fields": ("user", "guest_email", "full_name", "phone")},
+        ),
+        ("Delivery address", {"fields": ("address", "city", "state", "pincode")}),
+        ("GST invoice", {"fields": ("gst_invoice",)}),
+        (
+            "Payment (server-computed — read only)",
+            {
+                "fields": (
+                    "status",
+                    "total_amount",
+                    "discount_amount",
+                    "tax_amount",
+                    "tax_inclusive",
+                    "currency",
+                    "coupon",
+                    "razorpay_order_id",
+                    "razorpay_payment_id",
+                )
+            },
+        ),
+        (
+            "Timestamps",
+            {
+                "fields": (
+                    "created_at",
+                    "updated_at",
+                    "paid_at",
+                    "fulfilled_at",
+                    "shipped_at",
+                    "delivered_at",
+                    "cancelled_at",
+                    "refunded_at",
+                )
+            },
+        ),
+    )
+
+    @admin.display(description="Address")
+    def short_address(self, obj):
+        address = " ".join((obj.address or "").split())
+        if len(address) <= SHORT_ADDRESS_MAX_LENGTH:
+            return address
+        return f"{address[: SHORT_ADDRESS_MAX_LENGTH - 1].rstrip()}…"
+
+    @admin.display(description="Payment ref")
+    def payment_ref(self, obj):
+        return obj.razorpay_payment_id or "—"
+
+    def get_urls(self):
+        return self.refund_urls() + self.document_urls() + super().get_urls()
+
+    def _status_change_blocked(self, request, obj, old):
+        refusal = _status_change_refusal(obj, old)
+        if refusal:
+            self.message_user(request, f"Order #{obj.pk}: {refusal}", messages.ERROR)
+            return True
+        if obj.status == "cancelled" and obj.cancelled_at is None:
+            obj.cancelled_at = timezone.now()
+        return False
+
+    def save_model(self, request, obj, form, change):
+        old = None
+        if change:
+            # A capture webhook queues under this same row lock, so the check
+            # and the write cannot interleave with it.
+            with transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=obj.pk)
+                old = locked.status
+                # refresh, not assign: Order.save rejects editing a gateway field.
+                obj.refresh_from_db(fields=["payment_status"])
+                if self._status_change_blocked(request, obj, old):
+                    return
+        # A same-status edit must not re-derive a partially fulfilled order.
+        if not change or old != obj.status:
+            obj.fulfilment_status = fulfilment_for_status(obj.status)
+        else:
+            obj.fulfilment_status = locked.fulfilment_status
+        with transaction.atomic():
+            super().save_model(request, obj, form, change)
+            if change and old != obj.status:
+                _append_status_event(
+                    obj,
+                    from_status=old,
+                    to_status=obj.status,
+                    actor=request.user,
+                    trigger=TRIGGER_ADMIN_CHANGE_FORM,
+                )
+                if obj.status == "cancelled":
+                    release_stock_holds(obj)
+                notify_transition(obj, old, obj.status)
+        # Carriers are told after the commit, so an outage cannot roll it back.
+        if change and old != obj.status and obj.status == "cancelled":
+            for shipment in obj.shipments.all():
+                shipping_lifecycle.cancel_shipment_booking(shipment)
