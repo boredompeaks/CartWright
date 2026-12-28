@@ -16,10 +16,10 @@ from django.utils import timezone
 from common import notifications
 from common.roles import ROLE_FINANCE, ROLE_INVENTORY, ROLE_SUPPORT
 from common.testing import ApiTestCase
+from orders.access import GUEST_TOKEN_HEADER
 from orders.models import Order, OrderItem, OrderStatusEvent, PaymentEvent, Refund
 from orders.serializers import OrderSerializer
 from orders.state import TRIGGER_ORDER_CREATE
-from orders.views.checkout import GUEST_TOKEN_HEADER
 from products.models import StockMovement, StockReservation
 
 GUEST_EMAIL = "guest@example.com"

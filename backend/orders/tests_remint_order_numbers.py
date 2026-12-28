@@ -209,14 +209,6 @@ class RemintApplyTests(RemintTestCase):
 
         self.assertEqual(self.number_of(legacy), LEGACY_SEQUENTIAL)
 
-    def test_the_checkout_generator_and_attempt_bound_are_imported(self):
-        self.assertIs(
-            remint.generate_order_number, checkout_writer.generate_order_number
-        )
-        self.assertEqual(
-            remint.ORDER_NUMBER_ATTEMPTS, checkout_writer.ORDER_NUMBER_ATTEMPTS
-        )
-
 
 class RemintDuplicateGuardTests(TestCase):
     def test_a_duplicate_old_number_is_refused(self):

@@ -10,9 +10,6 @@ from django.utils import timezone
 
 from common.testing import ApiTestCase
 from orders.admin import OrderAdmin
-
-# Patch targets must reach the module that owns the helpers: a function resolves its
-# own globals, so rebinding them elsewhere would not affect the code under test.
 from orders.checkout import placement as checkout_placement
 from orders.checkout import writer as checkout_writer
 from orders.models import Order
