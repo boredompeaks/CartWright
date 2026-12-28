@@ -62,6 +62,10 @@ def _coalesce_echo(order, refund, gateway_refund_id, now):
     A webhook may have bound the id first. A keyed row is restored to PENDING
     for its own call to finish; a keyless echo is deleted. Order lock held.
     """
+    # A webhook for this refund may already have bound the provider id to another
+    # row (the oldest same-amount pending one, or a fresh echo). Coalesce before
+    # settlement writes the id, so the unique constraint cannot reject money the
+    # provider already moved.
     echoed = (
         Refund.objects.filter(order=order, gateway_refund_id=gateway_refund_id)
         .exclude(pk=refund.pk)
@@ -76,6 +80,8 @@ def _coalesce_echo(order, refund, gateway_refund_id, now):
             echoed.pk,
         )
         if echoed.idempotency_key is not None:
+            # After #168 webhook rows are keyless echoes; a keyed PROCESSED row is a
+            # prior adoption, so its own attempt's PENDING reservation is restored.
             transition_refund(
                 echoed,
                 Refund.Status.PENDING,
@@ -84,6 +90,7 @@ def _coalesce_echo(order, refund, gateway_refund_id, now):
                 gateway_refund_id=None,
                 reserved_until=now + RESERVATION_TTL,
                 failure_code=None,
+                # task: PR193-delta2 -- restored row is reclaimable.
                 claim_token=None,
                 updated_at=now,
             )
@@ -114,6 +121,9 @@ def _fail_if_overdrawn(
     """FAIL a row the balance cannot absorb; return its receipt, else None."""
     refund = reservation.refund
     amount = refund.amount
+    # task: PR356-r3 -- a row already issued at the gateway moved exactly this
+    # amount: settle it and let the post-settle total check stay loud. Failing it
+    # would leave provider-paid money unrecorded.
     if (
         available is None
         or reservation.issued_at_gateway
@@ -182,7 +192,8 @@ def _mark_processed(*, reservation, order, gateway_refund_id, now):
     current_status = (
         Refund.objects.filter(pk=refund.pk).values_list("status", flat=True).first()
     )
-    # The gateway moved the money: never drop the settlement.
+    # (#183) Force whatever the row says now (attested); audit, payment and event
+    # run only if this update actually transitions the row.
     forced = (
         transition_refund(
             refund,
@@ -219,13 +230,18 @@ def settle_refund(
     source,
     on_settled,
 ):
-    """Apply a gateway-settled refund in one transaction, no network call."""
+    """Apply a gateway-settled refund in one transaction, no network call.
+
+    The money has already moved, so the row becomes PROCESSED with the order's
+    payment status; hook and audit run inside, each in its own savepoint.
+    """
     refund = reservation.refund
     amount = refund.amount
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=reservation.order.pk)
         now = timezone.now()
-        # Claim first, so a lost claim never deletes the webhook echo below.
+        # PR193-delta3: claim ownership first, so a lost claim never deletes the webhook
+        # echo before discovering it lost.
         if _claim_lost(reservation):
             return _dropped_settle(refund, order)
         echoed = _coalesce_echo(order, refund, gateway_refund_id, now)
@@ -250,6 +266,7 @@ def settle_refund(
             return unbooked
 
         refund = Refund.objects.get(pk=refund.pk)
+        # #183: the flip already happened, so an over-total sum is logged, never silent.
         settled_total = Refund.refunded_total(order)
         if settled_total > quantize_money(order.total_amount):
             logger.critical(
@@ -260,14 +277,18 @@ def settle_refund(
                 order.pk,
                 order.total_amount,
             )
+        # [R-8.16] Shared with the webhook, so both agree on what "refunded" means.
         payment_fields = apply_refund_to_payment(order, now=now)
         if payment_fields:
             order.save(update_fields=payment_fields)
 
         receipt = RefundReceipt(refund=refund, order=order, replayed=False)
 
+        # The hook may fail but must never roll back money the provider has moved.
         run_on_settled(on_settled, receipt)
 
+        # [6.12.6] Same transaction. A failed audit insert is logged, never rolls back
+        # the money.
         record_settled(
             request,
             refund,
@@ -276,7 +297,8 @@ def settle_refund(
             gateway_refund_id=gateway_refund_id,
             source=source,
         )
-        # Durable intent in this transaction, not an on-commit hook.
+        # Issue #110 R1/R2: durable intent in this transaction, not the on-commit
+        # lifecycle hook, whose crash window would lose the mail.
         notifications.enqueue_durable(
             AuditEvent.EventType.REFUND_SETTLED,
             {

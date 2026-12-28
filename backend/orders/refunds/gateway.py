@@ -17,6 +17,9 @@ def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
     ``idempotency_key`` stops a retry moving the same money twice. Raises
     ``RefundGatewayRefused`` for a definitive refusal, ``RefundGatewayError``
     for anything ambiguous.
+
+    ``amount`` is store money, scaled here with the order's ``currency``. The key
+    rides as Razorpay's ``X-Refund-Idempotency`` header.
     """
     if not payment_id:
         raise RefundGatewayError("no captured payment reference to refund")
@@ -28,10 +31,15 @@ def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
             payment_id, minor_units(amount, currency), idempotency_key
         )
     except ProviderRefundRefused as exc:
+        # The provider explicitly said no and no money moved: release is safe.
         raise RefundGatewayRefused(str(exc)) from exc
     except ProviderUnavailable as exc:
+        # AMBIGUOUS: the request may have reached the provider and money may have
+        # moved, so the writer must not touch the reservation.
         raise RefundGatewayError(str(exc)) from exc
     except Exception as exc:
+        # AMBIGUOUS (safe default): conversion failures and unexpected adapter errors
+        # leave the reservation untouched rather than escaping raw.
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
 
 
@@ -44,5 +52,8 @@ def gateway_refund_key(refund):
     """The row's provider idempotency key, also sent as its attempt note.
 
     Razorpay needs at least 10 characters of ``[A-Za-z0-9_-]``.
+
+    Derived from the row alone, so every retry presents the same key, and
+    reconciliation correlates a provider refund to its attempt by it.
     """
     return f"refund-{refund.pk}-order-{refund.order_id}"

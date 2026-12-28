@@ -25,12 +25,21 @@ from .values import RESERVATION_TTL, Reservation
 
 
 def _fingerprint_reason(reason):
-    """The reason part of a key's fingerprint, ``(amount, reason)``."""
+    """The reason part of a key's fingerprint, ``(amount, reason)``.
+
+    task: PR356-r5 -- SC-3.7 also names line allocation, which this write path
+    does not carry. Both sides are stripped, as ``issue_refund`` stores it.
+    """
     return (reason or "").strip()
 
 
 def _claim_issued_marker(refund):
-    """Claim a PENDING row the provider already paid, or return None."""
+    """Claim a PENDING row the provider already paid, or return None.
+
+    task: PR356-r4 -- a PENDING row with a gateway id was issued but not settled.
+    Any retry may finish it, one at a time, under the worker's claim; a live claim
+    stays a refusal and recovers when its holder settles or the lease lapses.
+    """
     if refund.gateway_refund_id is None or refund.claim_token is not None:
         return None
     now = timezone.now()
@@ -154,6 +163,9 @@ def _refundable_balance_or_refuse(order):
     if remaining <= Decimal("0.00"):
         raise RefundRefused("Order has no refundable balance left")
 
+    # [R-10.1] Eligibility is asked of the state machine, not restated here: the
+    # current payment status must declare an edge to a refunded status
+    # (captured or partially_refunded today), so pending/failed are refused.
     if not any(
         payment_transition_allowed(order.payment_status, target)
         for target in REFUND_TARGET_PAYMENT_STATUSES
@@ -163,6 +175,7 @@ def _refundable_balance_or_refuse(order):
             f"only a captured payment can be refunded."
         )
 
+    # No provider payment to reverse: never write a refund row no money moved behind.
     if not order.razorpay_payment_id:
         raise RefundRefused("Order has no captured payment to refund at the gateway")
 
@@ -186,6 +199,8 @@ def _attempt_amount(order, reservation, amount, explicit_amount, remaining):
     else:
         amount = parse_amount(amount, order.currency)
 
+    # The provider moves whole minor units: a rounded amount (0.60 JPY -> 1 JPY)
+    # would record 0.60 while 1 was paid, leaving the balance wrong.
     if not is_exact_minor_units(amount, order.currency):
         raise RefundRefused(
             f"Refund of {amount} {order.currency} is not an exact number "
@@ -193,6 +208,7 @@ def _attempt_amount(order, reservation, amount, explicit_amount, remaining):
             code="invalid",
         )
 
+    # Retries too: another refund may have consumed money since the failed attempt.
     if amount > remaining:
         raise RefundRefused(
             f"Refund of {amount} exceeds the refundable balance of {remaining}"
@@ -254,9 +270,11 @@ def _reopen_failed_row(
         # Any old id is stale. gateway_attempted_at is kept on purpose: a crash
         # before the next call must not read as an untouched expiry.
         gateway_refund_id=None,
+        # A retry invalidates the absence proof.
         reconciled_absent_at=None,
         reason=reason,
         actor=request.user,
+        # task: PR193-delta2 -- clear any stuck worker claim.
         claim_token=None,
     )
 
@@ -276,6 +294,9 @@ def reserve_refund(
     The one admission path. Locks the order, recomputes the balance and commits
     a PENDING row. A keyed retry of a PROCESSED row replays it; of a PENDING row
     is refused unless the provider already paid it; of a FAILED row reuses it.
+
+    The gateway call happens after this returns, outside the transaction and the
+    lock. A lapsed PENDING row is never resurrected: its outcome is unknown.
     """
     with transaction.atomic():
         order = _lock_order(order_id)
@@ -309,10 +330,15 @@ def reserve_refund(
                     claim_issued=claim_issued,
                 )
             if reservation.status == Refund.Status.FAILED and amount is not None:
+                # Retry in place: the unique index owns this key. A different amount is
+                # a different request, not a retry. An expired row only gets here after
+                # verify_expired_reopen checked the provider, outside this lock.
                 explicit_amount = _matching_amount(order, reservation, amount)
 
         _refuse_unresolved_attempts(
             order,
+            # A verified retry of the blocking row reuses the row and its provider
+            # idempotency key, so it is not a new reservation.
             exclude_pk=(
                 reservation.pk
                 if reservation is not None and expired_reopen_verified

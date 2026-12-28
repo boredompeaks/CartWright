@@ -30,6 +30,8 @@ from .values import RESERVATION_TTL, RefundReceipt, Reservation
 
 
 def raise_if_settle_overdrawn(receipt):
+    # task: PR193-delta4 -- a fresh settle_overdrawn surfaces as failure, not as a
+    # success receipt (returns/admin/API).
     refund = receipt.refund
     if (
         not receipt.replayed
@@ -56,6 +58,10 @@ def recover_and_settle(
     """Drop a verified echo and settle the attempt in one transaction.
 
     Ownership of the echo is re-decided here, under the order lock.
+
+    One transaction, so a crash cannot delete the echo and lose the only ledger
+    row for moved money. Order lock first. A vanished or unowned echo raises
+    ``EchoNotAdoptable`` before any write.
     """
 
     def _once():
@@ -86,6 +92,7 @@ def recover_and_settle(
                 gateway_refund_id=gateway_refund_id,
                 reserved_until=timezone.now() + RESERVATION_TTL,
                 failure_code=None,
+                # No new provider call happens before this settle.
                 gateway_attempted_at=None,
                 reconciled_absent_at=None,
             )
@@ -162,6 +169,9 @@ def _settle_verified(
         detail = "the expired row changed concurrently during verification"
         record_reopen_blocked(request, expired, order, detail, source)
         raise RefundGatewayError(detail) from None
+    # task: PR299-r5-ownership -- adopting another attempt's echo would settle this
+    # row with its money and leave our own remainder unpaid. Reopen under the
+    # row-derived key, which the provider dedupes if this attempt already paid.
     except EchoNotAdoptable as exc:
         logger.info(
             "Refund %s (order %s): echo %s cannot be attributed to this "
@@ -184,6 +194,10 @@ def verify_expired_reopen(
     Runs outside every lock. Returns ``(receipt, verified)``: a receipt when
     the provider already settled it, ``(None, True)`` when the reopen is safe,
     ``(None, False)`` when there is nothing to check. Anything else raises.
+
+    The network call must never park the order row. An echo whose attempt note
+    does not name this row is ignored: adopting it would settle this row with
+    another attempt's money.
     """
     order = Order.objects.filter(pk=order_id).first()
     if order is None:
@@ -195,6 +209,7 @@ def verify_expired_reopen(
         expired.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN
         and quantize_money(expired.amount) > order.refundable_remaining
     ):
+        # PR193-delta3: still overdrawn stays FAILED quietly, with no fetch.
         logger.info(
             "Refund %s settle_overdrawn still exceeds available %s "
             "for order %s; stays FAILED for a later reconcile.",
@@ -203,6 +218,9 @@ def verify_expired_reopen(
             order.pk,
         )
         return RefundReceipt(refund=expired, order=order, replayed=True), True
+    # Lost-response recovery (#189): with #168 the webhook echo lands as its own
+    # PROCESSED row while this reservation never learned the provider id. The echo
+    # is only a candidate until the fetch and clean binding below verify it.
     echo_pk, echo_gateway_id = echo_candidate(order, expired) or (None, None)
     record = _fetch_expired_refund(
         request,
@@ -216,6 +234,7 @@ def verify_expired_reopen(
 
     gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
     if record_settles_row(record, order, expired, gateway_refund_id):
+        # #183: an explicit amount binds the clean settle too, as in the locked retry.
         if amount is not None:
             explicit_amount = parse_amount(amount, order.currency)
             if explicit_amount != quantize_money(expired.amount):
@@ -235,6 +254,8 @@ def verify_expired_reopen(
             on_settled=on_settled,
         )
 
+    # At the provider but not settleable (still pending, or amount/currency/payment
+    # does not bind): keep FAILED and surface ambiguous instead of reopening.
     attach_gateway_id(expired, gateway_refund_id)
     detail = (
         f"gateway refund {gateway_refund_id} exists at the provider "

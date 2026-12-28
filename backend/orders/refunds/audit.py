@@ -36,6 +36,8 @@ def record_reopen_blocked(request, refund, order, detail, source="system"):
             "Failed to record audit trail for blocked refund reopen %s.",
             refund.pk,
         )
+    # #186: the audit page reads AuditEvent only, so the LogEntry is mirrored there;
+    # separate savepoints keep an audit failure from disturbing the outcome.
     try:
         with transaction.atomic():
             AuditEvent.record(
@@ -58,6 +60,8 @@ def record_reopen_blocked(request, refund, order, detail, source="system"):
 
 def record_refused(request, refund, order, amount, source):
     """Trail for a definitive provider refusal."""
+    # Savepoints: losing an audit insert must not turn the FAILED row back into a
+    # live reservation. #186 mirrors to AuditEvent for the audit page.
     try:
         with transaction.atomic():
             log_api_action(
@@ -96,6 +100,7 @@ def record_refused(request, refund, order, amount, source):
 
 def record_unknown(request, refund, order, amount, held_until, source):
     """Trail for an ambiguous gateway outcome."""
+    # Savepoints: an audit failure must not disturb the held reservation (#186).
     try:
         with transaction.atomic():
             log_api_action(
@@ -153,6 +158,7 @@ def record_overdrawn(
             "Refund %s settle_overdrawn audit could not be written.",
             refund.pk,
         )
+    # PR193-delta3: a system actor has no LogEntry user_id.
     try:
         with transaction.atomic():
             AuditEvent.record(
@@ -177,6 +183,8 @@ def record_overdrawn(
 
 def record_settled(request, refund, order, *, amount, gateway_refund_id, source):
     """Trail for one settlement."""
+    # A system caller (reconcile, held-capture auto-refund) has no staff actor, so
+    # no fake LogEntry; the AuditEvent below still records the money (#186).
     if getattr(request, "user", None) is not None:
         try:
             with transaction.atomic():
