@@ -4,6 +4,7 @@ Inputs are generated from fixed seeds (or enumerated, where the space is
 finite), so a failure reproduces exactly.
 """
 
+import contextlib
 import itertools
 import random
 from decimal import Decimal
@@ -20,9 +21,10 @@ from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
     RefundRefused,
+    issue_refund,
+    parse_amount,
 )
 from orders.refunds import gateway as refund_gateway
-from orders.refunds import issue_refund, parse_amount
 from orders.refunds.fsm import _check_edge
 from orders.tests_refunds import RefundTestBase
 
@@ -157,7 +159,7 @@ class RefundBalanceProperties(RefundTestBase):
                     with mock.patch.object(
                         refund_gateway, "refund_payment", side_effect=gateway_effect
                     ) as call:
-                        try:
+                        with contextlib.suppress(RefundRefused, RefundGatewayError):
                             issue_refund(
                                 request,
                                 order_id=order.pk,
@@ -165,8 +167,6 @@ class RefundBalanceProperties(RefundTestBase):
                                 reason="property",
                                 idempotency_key=f"prop-{run}-{step}",
                             )
-                        except (RefundRefused, RefundGatewayError):
-                            pass
                     self.assertEqual(call.call_count, int(fits))
                     if fits and outcome == "paid":
                         done += amount

@@ -34,9 +34,8 @@ from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.utils import timezone
 
 from orders.models import Order, Refund
-from orders.refunds import RefundRefused
+from orders.refunds import RefundRefused, issue_refund
 from orders.refunds import gateway as refund_gateway
-from orders.refunds import issue_refund
 
 User = get_user_model()
 
