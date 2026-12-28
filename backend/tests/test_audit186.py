@@ -19,16 +19,15 @@ from django.utils import timezone
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_FINANCE
 from common.testing import ApiTestCase
-from orders import refunds as refunds_module
 from orders.models import Order, Refund
 from orders.provider import ProviderUnavailable
 from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
-    _Reservation,
-    _settle_refund,
-    issue_refund,
+    Reservation,
 )
+from orders.refunds import gateway as refund_gateway
+from orders.refunds import issue_refund, settle_refund
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 
@@ -84,7 +83,7 @@ class Audit186RefundVisibilityTests(ApiTestCase):
     def test_refund_settled_is_visible_on_the_page_exactly_once(self):
         order = self.captured_order()
         with mock.patch.object(
-            refunds_module, "refund_payment", return_value="rfnd_A186SETTLED"
+            refund_gateway, "refund_payment", return_value="rfnd_A186SETTLED"
         ):
             receipt = issue_refund(
                 self.request_by(),
@@ -123,8 +122,8 @@ class Audit186RefundVisibilityTests(ApiTestCase):
             status=Refund.Status.PENDING,
             actor=self.finance,
         )
-        receipt = _settle_refund(
-            reservation=_Reservation(
+        receipt = settle_refund(
+            reservation=Reservation(
                 refund=row,
                 order=order,
                 remaining=order.refundable_remaining,
@@ -146,7 +145,7 @@ class Audit186RefundVisibilityTests(ApiTestCase):
     def test_refund_gateway_refused_is_visible_on_the_page(self):
         order = self.captured_order()
         with mock.patch.object(
-            refunds_module,
+            refund_gateway,
             "refund_payment",
             side_effect=RefundGatewayRefused("provider refused"),
         ):
@@ -176,7 +175,7 @@ class Audit186RefundVisibilityTests(ApiTestCase):
     def test_refund_gateway_unknown_is_visible_on_the_page(self):
         order = self.captured_order()
         with mock.patch.object(
-            refunds_module,
+            refund_gateway,
             "refund_payment",
             side_effect=RefundGatewayError("provider timed out"),
         ):
@@ -221,7 +220,7 @@ class Audit186RefundVisibilityTests(ApiTestCase):
                 raise AssertionError("blocked reopen must not create")
 
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=_StubAdapter()
+            refund_gateway, "get_provider_adapter", return_value=_StubAdapter()
         ):
             with self.assertRaises(RefundGatewayError):
                 issue_refund(

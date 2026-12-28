@@ -40,10 +40,10 @@ from orders.provider import (
     list_refunds_for_payment,
 )
 from orders.refunds import (
-    _ExpiredRowChanged,
-    _gateway_refund_key,
-    _recover_and_settle,
-    _transition_refund,
+    ExpiredRowChanged,
+    gateway_refund_key,
+    recover_and_settle,
+    transition_refund,
 )
 
 logger = logging.getLogger(__name__)
@@ -155,7 +155,7 @@ class Command(BaseCommand):
             self.stdout.write(f"{label}: amount has no minor unit ({exc})")
             return "ambiguous"
 
-        expected_note = _gateway_refund_key(row)
+        expected_note = gateway_refund_key(row)
         candidates = []
         undecidable = []
         for record in records:
@@ -235,7 +235,7 @@ class Command(BaseCommand):
                 self.stdout.write(f"{label}: would adopt gateway refund {record.id}")
                 return "adopted"
             try:
-                receipt = _recover_and_settle(
+                receipt = recover_and_settle(
                     expired=row,
                     order=order,
                     echo_pk=None,
@@ -244,7 +244,7 @@ class Command(BaseCommand):
                     source=SOURCE,
                     on_settled=None,
                 )
-            except _ExpiredRowChanged:
+            except ExpiredRowChanged:
                 self.stdout.write(f"{label}: row changed concurrently; skipped")
                 return "ambiguous"
             if receipt.refund.status != Refund.Status.PROCESSED:
@@ -312,7 +312,7 @@ class Command(BaseCommand):
             ):
                 self.stdout.write(f"{label}: row changed concurrently; skipped")
                 return "ambiguous"
-            updated = _transition_refund(
+            updated = transition_refund(
                 fresh,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.FAILED,

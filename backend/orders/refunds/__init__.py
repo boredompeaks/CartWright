@@ -1,0 +1,69 @@
+"""The one place this store gives money back.
+
+A refund commits in three steps, never one transaction:
+
+1. ``reserve_refund`` locks the order and commits a PENDING row.
+2. The gateway call runs outside any transaction and any lock.
+3. Settlement is one short atomic block.
+
+A definitive provider refusal leaves a FAILED row. An ambiguous outcome leaves
+the row PENDING, because money may have moved; only the sweep or
+``reconcile_refund_attempts`` may release it.
+
+Layers, lowest first: ``errors``, ``values``, ``amounts``, ``fsm``, ``ledger``,
+``gateway``, ``audit``, ``attribution``, ``admission``, ``settlement``,
+``execution``, ``reopen``, ``service``. Each imports only from layers below it;
+code outside the package imports from the package itself.
+"""
+
+from ..models import REFUND_ALLOWED_TRANSITIONS
+from .admission import reserve_refund
+from .amounts import parse_amount
+from .attribution import ExpiredRowChanged, echo_candidate
+from .errors import (
+    RefundGatewayError,
+    RefundGatewayRefused,
+    RefundRecoveryPending,
+    RefundRefused,
+)
+from .execution import execute_reservation
+from .fsm import transition_refund
+from .gateway import gateway_refund_key, refund_payment
+from .ledger import (
+    apply_refund_to_payment,
+    register_refund_booked_hook,
+    run_refund_booked_hooks,
+    unrepresented_reserved_total,
+)
+from .reopen import recover_and_settle, verify_expired_reopen
+from .service import execute_reserved_refund, issue_refund
+from .settlement import settle_refund
+from .values import RESERVATION_TTL, RefundReceipt, Reservation
+
+__all__ = [
+    "ExpiredRowChanged",
+    "REFUND_ALLOWED_TRANSITIONS",
+    "RESERVATION_TTL",
+    "RefundGatewayError",
+    "RefundGatewayRefused",
+    "RefundReceipt",
+    "RefundRecoveryPending",
+    "RefundRefused",
+    "Reservation",
+    "apply_refund_to_payment",
+    "echo_candidate",
+    "execute_reservation",
+    "execute_reserved_refund",
+    "gateway_refund_key",
+    "issue_refund",
+    "parse_amount",
+    "recover_and_settle",
+    "refund_payment",
+    "register_refund_booked_hook",
+    "reserve_refund",
+    "run_refund_booked_hooks",
+    "settle_refund",
+    "transition_refund",
+    "unrepresented_reserved_total",
+    "verify_expired_reopen",
+]

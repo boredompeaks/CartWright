@@ -474,7 +474,7 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
             [
                 "orders/events.py",
                 "orders/recorded_refunds.py",
-                "orders/refunds.py",
+                "orders/refunds/settlement.py",
                 "orders/returns.py",
                 "orders/views/checkout.py",
                 "orders/views/guest_claim.py",

@@ -33,9 +33,10 @@ from django.contrib.auth import get_user_model
 from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.utils import timezone
 
-from orders import refunds as refunds_module
 from orders.models import Order, Refund
-from orders.refunds import RefundRefused, issue_refund
+from orders.refunds import RefundRefused
+from orders.refunds import gateway as refund_gateway
+from orders.refunds import issue_refund
 
 User = get_user_model()
 
@@ -95,7 +96,7 @@ class PendingReservationTests(TestCase):
         )
 
         with mock.patch.object(
-            refunds_module, "refund_payment", return_value="rfnd_GATE0"
+            refund_gateway, "refund_payment", return_value="rfnd_GATE0"
         ) as gateway:
             with self.assertRaises(RefundRefused):
                 issue_refund(
@@ -163,7 +164,7 @@ class ConcurrentPartialRefundTests(TransactionTestCase):
                 connection.close()
 
         with mock.patch.object(
-            refunds_module, "refund_payment", side_effect=slow_gateway
+            refund_gateway, "refund_payment", side_effect=slow_gateway
         ):
             first = threading.Thread(target=attempt, args=("gate0-race-a",))
             second = threading.Thread(target=attempt, args=("gate0-race-b",))

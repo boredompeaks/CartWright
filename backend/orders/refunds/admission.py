@@ -1,0 +1,350 @@
+"""Admission: the one path that reserves refundable balance."""
+
+import uuid
+from datetime import timedelta
+from decimal import Decimal
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from common.money import is_exact_minor_units, quantize_money
+
+from ..models import Order, Refund
+from ..state import (
+    COD_PAYMENT_STATUSES,
+    PAYMENT_METHOD_COD,
+    REFUND_TARGET_PAYMENT_STATUSES,
+    payment_transition_allowed,
+)
+from ._log import logger
+from .amounts import has_legacy_capture_scale, parse_amount
+from .errors import RefundRefused
+from .fsm import transition_refund
+from .values import RESERVATION_TTL, Reservation
+
+
+def _fingerprint_reason(reason):
+    """The reason part of a key's fingerprint, ``(amount, reason)``."""
+    return (reason or "").strip()
+
+
+def _claim_issued_marker(refund):
+    """Claim a PENDING row the provider already paid, or return None."""
+    if refund.gateway_refund_id is None or refund.claim_token is not None:
+        return None
+    now = timezone.now()
+    token = uuid.uuid4().hex
+    lease_until = max(
+        refund.reserved_until or now,
+        now + timedelta(seconds=2 * settings.RAZORPAY_TIMEOUT + 60),
+    )
+    claimed = Refund.objects.filter(
+        pk=refund.pk,
+        status=Refund.Status.PENDING,
+        gateway_refund_id__isnull=False,
+        claim_token__isnull=True,
+    ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
+    if claimed != 1:
+        return None
+    refund.claim_token = token
+    refund.reserved_until = lease_until
+    return token
+
+
+def _lock_order(order_id):
+    """The order row, locked for the caller's transaction."""
+    try:
+        return Order.objects.select_for_update().get(id=order_id)
+    except Order.DoesNotExist as error:
+        raise RefundRefused("Order not found", code="not_found") from error
+
+
+def _refuse_cash_on_delivery(order):
+    """COD money never touched the gateway, so it is never refunded there."""
+    if (
+        order.payment_method == PAYMENT_METHOD_COD
+        or order.payment_status in COD_PAYMENT_STATUSES
+    ):
+        raise RefundRefused(
+            "Cash on delivery orders cannot be refunded through the " "payment gateway",
+            code="invalid",
+        )
+
+
+def _matching_amount(order, reservation, amount):
+    """A keyed retry's explicit amount must equal the stored one."""
+    explicit_amount = parse_amount(amount, order.currency)
+    if explicit_amount != quantize_money(reservation.amount):
+        raise RefundRefused(
+            "Idempotency-Key was used with a different amount",
+            code="conflict",
+        )
+    return explicit_amount
+
+
+def _replay_processed(order, reservation):
+    """A keyed retry of a settled refund: same row, no gateway call."""
+    logger.info(
+        "Refund idempotency: refund %s replayed for order %s (Idempotency-Key)",
+        reservation.id,
+        order.pk,
+    )
+    return Reservation(
+        refund=reservation,
+        order=order,
+        remaining=order.refundable_remaining,
+        replayed=True,
+    )
+
+
+def _resume_pending(order, reservation, *, amount, reason, claim_issued):
+    """A keyed retry of a PENDING row: refuse, or finish an issued marker.
+
+    ``claim_issued=False`` is for enqueue-only callers, which cannot hand a
+    claim to the worker.
+    """
+    if amount is not None:
+        _matching_amount(order, reservation, amount)
+    if reservation.gateway_refund_id is not None:
+        if _fingerprint_reason(reservation.reason) != _fingerprint_reason(reason):
+            raise RefundRefused(
+                "Idempotency-Key was used with a different reason",
+                code="conflict",
+            )
+        if not claim_issued:
+            return Reservation(
+                refund=reservation,
+                order=order,
+                remaining=order.refundable_remaining,
+                replayed=False,
+                issued_at_gateway=True,
+            )
+    claim_token = _claim_issued_marker(reservation)
+    if claim_token is None:
+        raise RefundRefused(
+            "A refund with this idempotency key is already in progress",
+            code="conflict",
+        )
+    return Reservation(
+        refund=reservation,
+        order=order,
+        remaining=order.refundable_remaining,
+        replayed=False,
+        claim_token=claim_token,
+        issued_at_gateway=True,
+    )
+
+
+def _refuse_unresolved_attempts(order, *, exclude_pk):
+    """Refuse while an earlier attempt may have moved money."""
+    if Refund.unresolved_attempts(
+        order, now=timezone.now(), exclude_pk=exclude_pk
+    ).exists():
+        raise RefundRefused(
+            "This order has a refund attempt whose gateway outcome is "
+            "unknown; reconcile it before refunding again",
+            code="conflict",
+        )
+
+
+def _refundable_balance_or_refuse(order):
+    """The balance a new attempt may draw on, or a refusal."""
+    remaining = order.refundable_remaining
+    if remaining <= Decimal("0.00"):
+        raise RefundRefused("Order has no refundable balance left")
+
+    if not any(
+        payment_transition_allowed(order.payment_status, target)
+        for target in REFUND_TARGET_PAYMENT_STATUSES
+    ):
+        raise RefundRefused(
+            f"Order payment is '{order.payment_status}'; "
+            f"only a captured payment can be refunded."
+        )
+
+    if not order.razorpay_payment_id:
+        raise RefundRefused("Order has no captured payment to refund at the gateway")
+
+    if has_legacy_capture_scale(order):
+        raise RefundRefused(
+            "This order was captured at the legacy currency scale; "
+            "reconcile it with the gateway before refunding.",
+            code="conflict",
+        )
+    return remaining
+
+
+def _attempt_amount(order, reservation, amount, explicit_amount, remaining):
+    """The money this attempt will ask the provider to move."""
+    if reservation is not None:
+        amount = (
+            quantize_money(reservation.amount) if amount is None else explicit_amount
+        )
+    elif amount is None:
+        amount = remaining
+    else:
+        amount = parse_amount(amount, order.currency)
+
+    if not is_exact_minor_units(amount, order.currency):
+        raise RefundRefused(
+            f"Refund of {amount} {order.currency} is not an exact number "
+            f"of {order.currency} minor units",
+            code="invalid",
+        )
+
+    if amount > remaining:
+        raise RefundRefused(
+            f"Refund of {amount} exceeds the refundable balance of {remaining}"
+        )
+    return amount
+
+
+def _create_reservation(
+    request,
+    order,
+    *,
+    amount,
+    remaining,
+    reason,
+    idempotency_key,
+    reserved_until,
+):
+    """Insert the PENDING row for a new attempt."""
+    reservation = Refund(
+        order=order,
+        amount=amount,
+        reason=reason,
+        kind=(Refund.Kind.FULL if amount == remaining else Refund.Kind.PARTIAL),
+        actor=request.user,
+        idempotency_key=idempotency_key,
+    )
+    transition_refund(
+        reservation,
+        Refund.Status.PENDING,
+        expected_from=None,
+        reserved_until=reserved_until,
+    )
+    return reservation
+
+
+def _reopen_failed_row(
+    request,
+    reservation,
+    *,
+    reason,
+    expired_reopen_verified,
+    reserved_until,
+):
+    """Flip a FAILED row back into an active reservation."""
+    if reservation.failure_code in (
+        Refund.FailureCode.RESERVATION_EXPIRED,
+        Refund.FailureCode.RECONCILE_REQUIRED,
+    ):
+        attestation = "expired_reopen_verified" if expired_reopen_verified else None
+    else:
+        attestation = "provider_refused_locked_retry"
+    transition_refund(
+        reservation,
+        Refund.Status.PENDING,
+        expected_from=Refund.Status.FAILED,
+        attestation=attestation,
+        reserved_until=reserved_until,
+        failure_code=None,
+        # Any old id is stale. gateway_attempted_at is kept on purpose: a crash
+        # before the next call must not read as an untouched expiry.
+        gateway_refund_id=None,
+        reconciled_absent_at=None,
+        reason=reason,
+        actor=request.user,
+        claim_token=None,
+    )
+
+
+def reserve_refund(
+    request,
+    *,
+    order_id,
+    amount=None,
+    reason="",
+    idempotency_key=None,
+    expired_reopen_verified=False,
+    claim_issued=True,
+):
+    """Reserve refundable balance for one gateway attempt.
+
+    The one admission path. Locks the order, recomputes the balance and commits
+    a PENDING row. A keyed retry of a PROCESSED row replays it; of a PENDING row
+    is refused unless the provider already paid it; of a FAILED row reuses it.
+    """
+    with transaction.atomic():
+        order = _lock_order(order_id)
+        _refuse_cash_on_delivery(order)
+
+        # Every refund writer takes the order lock first, so the balance read here
+        # holds until commit.
+        order_refunds = list(Refund.objects.select_for_update().filter(order=order))
+
+        reservation = None
+        if idempotency_key is not None:
+            reservation = next(
+                (
+                    row
+                    for row in order_refunds
+                    if row.idempotency_key == idempotency_key
+                ),
+                None,
+            )
+
+        explicit_amount = None
+        if reservation is not None:
+            if reservation.status == Refund.Status.PROCESSED:
+                return _replay_processed(order, reservation)
+            if reservation.status == Refund.Status.PENDING:
+                return _resume_pending(
+                    order,
+                    reservation,
+                    amount=amount,
+                    reason=reason,
+                    claim_issued=claim_issued,
+                )
+            if reservation.status == Refund.Status.FAILED and amount is not None:
+                explicit_amount = _matching_amount(order, reservation, amount)
+
+        _refuse_unresolved_attempts(
+            order,
+            exclude_pk=(
+                reservation.pk
+                if reservation is not None and expired_reopen_verified
+                else None
+            ),
+        )
+        remaining = _refundable_balance_or_refuse(order)
+        amount = _attempt_amount(order, reservation, amount, explicit_amount, remaining)
+
+        reserved_until = timezone.now() + RESERVATION_TTL
+        if reservation is None:
+            reservation = _create_reservation(
+                request,
+                order,
+                amount=amount,
+                remaining=remaining,
+                reason=reason,
+                idempotency_key=idempotency_key,
+                reserved_until=reserved_until,
+            )
+        else:
+            _reopen_failed_row(
+                request,
+                reservation,
+                reason=reason,
+                expired_reopen_verified=expired_reopen_verified,
+                reserved_until=reserved_until,
+            )
+
+        return Reservation(
+            refund=reservation,
+            order=order,
+            remaining=remaining,
+            replayed=False,
+        )

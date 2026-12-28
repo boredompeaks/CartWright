@@ -21,7 +21,7 @@ from common.testing import ApiTestCase
 from ops import alerts
 from orders.events import notify_transition
 from orders.models import Order, Refund, ReturnRequest
-from orders.refunds import _Reservation, _settle_refund
+from orders.refunds import Reservation, settle_refund
 from orders.returns import transition_return
 
 
@@ -61,8 +61,8 @@ class RefundSettledNotificationTests(ApiTestCase):
         )
         request = RequestFactory().post("/")
         request.user = self.finance
-        return _settle_refund(
-            reservation=_Reservation(
+        return settle_refund(
+            reservation=Reservation(
                 refund=refund,
                 order=order,
                 remaining=order.refundable_remaining,
@@ -1187,8 +1187,8 @@ class DeadLetterAlertTransactionTests(TransactionTestCase):
         )
         request = RequestFactory().post("/")
         request.user = self.finance
-        return _settle_refund(
-            reservation=_Reservation(
+        return settle_refund(
+            reservation=Reservation(
                 refund=refund,
                 order=order,
                 remaining=order.refundable_remaining,

@@ -30,11 +30,12 @@ from django.utils import timezone
 
 from cart.models import CartItem
 from orders import held_auto_refund
-from orders import refunds as refund_module
 from orders._deadlock import with_deadlock_retries
 from orders.inventory import bind_held_capture
 from orders.models import Order, PaymentEvent, Refund
+from orders.refunds import gateway as refund_gateway
 from orders.refunds import issue_refund
+from orders.refunds import settlement as refund_settlement
 from orders.state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_EVENT_REFUND_DONE
 from orders.tests import OrderTestBase
 from orders.tests_refunds import RefundTestBase
@@ -237,10 +238,10 @@ class RefundSettleDeadlockRetryTests(RefundTestBase):
 
         with (
             mock.patch.object(
-                refund_module, "refund_payment", side_effect=fake_gateway
+                refund_gateway, "refund_payment", side_effect=fake_gateway
             ),
             mock.patch.object(
-                refund_module, "_settle_refund", side_effect=flaky_settle
+                refund_settlement, "settle_refund", side_effect=flaky_settle
             ),
         ):
             return issue_refund(
@@ -460,7 +461,7 @@ class RealSettleDeadlockRetryTests(TransactionTestCase):
         inventory_logger.addHandler(capture)
         try:
             with mock.patch.object(
-                refund_module, "refund_payment", side_effect=fake_gateway
+                refund_gateway, "refund_payment", side_effect=fake_gateway
             ):
                 worker.start()
                 # Confirm the pauser's ACCESS EXCLUSIVE request is queued
