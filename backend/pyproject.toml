@@ -49,9 +49,9 @@ extend-exclude = ["*.md"]
 # not lint-only, carved out in `ignore` below with their counts:
 #   DJ001 (11): dropping `null=True` from string fields is a schema change.
 #     The NULLs are deliberate and documented at the sites -- e.g. the
-#     orders/models.py mint/idempotency tokens must stay NULL-distinct.
+#     orders/models mint/idempotency tokens must stay NULL-distinct.
 #   DJ012 (24): pure model-body ordering. Satisfying it moves whole methods
-#     (orders/models.py `save()` alone is ~110 lines) and detaches the
+#     (the old orders `save()` alone is ~110 lines) and detaches the
 #     rationale comments sitting beside them, for no bug signal.
 #   SIM117 (259): merging nested `with` statements (overwhelmingly tests
 #     pairing assertRaises/atomic/subTest) measured as a 1795-line churn
@@ -145,7 +145,7 @@ files = [
     "orders/inventory.py",
     "orders/lifecycle.py",
     "orders/maintenance.py",
-    "orders/models.py",
+    "orders/models",
     "orders/provider.py",
     "orders/refunds.py",
     "orders/replay.py",
@@ -244,17 +244,17 @@ strict_equality = true
 # members and treats the MRO as empty. Editing correct code to satisfy that
 # would be the wrong fix.
 #
-# orders/models.py -- `sorted(RETURN_ALLOWED_TRANSITIONS.get(status, set()))`
+# orders/models/returns.py -- `sorted(RETURN_ALLOWED_TRANSITIONS.get(status, set()))`
 # is reported as passing `set[tuple[str, str]]` where `Iterable[str]` is
 # expected. `RETURN_ALLOWED_TRANSITIONS` is inferred from a dict literal whose
 # values are sets of two-tuples elsewhere in the file, while this call site
 # passes a bare `set()` default and joins the result with ", " -- so the
 # annotation is a stale inference from a DIFFERENT use of the same constant,
-# not a runtime fault. `orders/models.py` is in the #87 scope now, but
+# not a runtime fault. `orders/models` is in the #87 scope now, but
 # correcting this unrelated module's stale inference is the follow-up that
 # `django-stubs` would settle properly, so the suppression stays.
 [[tool.mypy.overrides]]
-module = ["common.saved_filters", "orders.models"]
+module = ["common.saved_filters", "orders.models.*"]
 # `attr-defined` = the missing-superclass-member report above. `misc` =
 # "changelist_view undefined in superclass", the same absence. `arg-type` =
 # the set-vs-tuple inference above. Follow-imports stays on so the REAL
