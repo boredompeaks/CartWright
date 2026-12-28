@@ -32,11 +32,11 @@ class IdempotencyTestBase(ApiTestCase):
 
         The HTTP entry refuses keyless requests (#122 C3), but the internal
         placement helpers keep their None branches for direct callers; this
-        drives ``_place_order(request, None)`` the way such a caller would.
+        drives ``place_order(request, None)`` the way such a caller would.
         """
         from types import SimpleNamespace
 
-        from orders.views.checkout import _place_order
+        from orders.checkout.placement import place_order
 
         request = SimpleNamespace(
             user=self.buyer,
@@ -44,7 +44,7 @@ class IdempotencyTestBase(ApiTestCase):
             headers={},
             session={},
         )
-        return _place_order(request, None)
+        return place_order(request, None)
 
     def second_session(self):
         client = self.fresh_client()
@@ -528,7 +528,7 @@ class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
         # these orders (the ORM seeds bypass it): ids the guest browser
         # placed, so both the candidate collapse and the K1 replay are
         # disclosed to this session only.
-        from orders.views.checkout import GUEST_ORDER_SESSION_KEY
+        from orders.checkout.replay import GUEST_ORDER_SESSION_KEY
 
         placed_session = self.guest.session
         placed_session[GUEST_ORDER_SESSION_KEY] = [

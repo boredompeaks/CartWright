@@ -472,11 +472,11 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
         self.assertEqual(
             self._production_callers_of("enqueue_durable"),
             [
+                "orders/checkout/placement.py",
                 "orders/events.py",
                 "orders/recorded_refunds.py",
                 "orders/refunds.py",
                 "orders/returns.py",
-                "orders/views/checkout.py",
                 "orders/views/guest_claim.py",
                 "orders/views/payment.py",
                 "orders/webhooks.py",

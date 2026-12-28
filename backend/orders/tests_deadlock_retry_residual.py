@@ -32,13 +32,13 @@ from cart.models import CartItem
 from orders import held_auto_refund
 from orders import refunds as refund_module
 from orders._deadlock import with_deadlock_retries
+from orders.checkout import placement as checkout_placement
 from orders.inventory import bind_held_capture
 from orders.models import Order, PaymentEvent, Refund
 from orders.refunds import issue_refund
 from orders.state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_EVENT_REFUND_DONE
 from orders.tests import OrderTestBase
 from orders.tests_refunds import RefundTestBase
-from orders.views import checkout as checkout_module
 from orders.webhooks import replay_recorded_event
 from products.models import StockReservation
 from tests.lock_wait_support import relaxed_lock_timeout
@@ -93,7 +93,7 @@ class SqlstateDeadlockClassifierTests(SimpleTestCase):
 @tag("orders")
 class CheckoutDeadlockRetryTests(OrderTestBase):
     def test_deadlock_once_inside_atomic_creates_exactly_one_order_and_holds(self):
-        real_mint = checkout_module._mint_order_reservations
+        real_mint = checkout_placement.mint_order_reservations
         attempts = []
 
         def flaky_mint(order, lines, user):
@@ -103,7 +103,7 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
             return real_mint(order, lines, user)
 
         with mock.patch.object(
-            checkout_module, "_mint_order_reservations", side_effect=flaky_mint
+            checkout_placement, "mint_order_reservations", side_effect=flaky_mint
         ):
             res = self.checkout()
         self.assertEqual(res.status_code, 201, res.data)
@@ -122,8 +122,8 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
         # capture empties the linked cart when it commits; the retry then
         # answers the empty-cart refusal instead of minting a second order
         # from the stale snapshot.
-        real_mint = checkout_module._mint_order_reservations
-        real_resolve = checkout_module._resolve_checkout_cart
+        real_mint = checkout_placement.mint_order_reservations
+        real_resolve = checkout_placement.resolve_checkout_cart
         mint_calls = []
         resolve_calls = []
 
@@ -141,10 +141,12 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
 
         with (
             mock.patch.object(
-                checkout_module, "_mint_order_reservations", side_effect=flaky_mint
+                checkout_placement, "mint_order_reservations", side_effect=flaky_mint
             ),
             mock.patch.object(
-                checkout_module, "_resolve_checkout_cart", side_effect=clearing_resolve
+                checkout_placement,
+                "resolve_checkout_cart",
+                side_effect=clearing_resolve,
             ),
         ):
             res = self.checkout()
@@ -162,7 +164,7 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
             raise OperationalError("connection refused")
 
         with mock.patch.object(
-            checkout_module, "_mint_order_reservations", side_effect=fail_mint
+            checkout_placement, "mint_order_reservations", side_effect=fail_mint
         ):
             with self.assertRaises(OperationalError):
                 self.checkout()
@@ -186,8 +188,8 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
                     raise exc
 
                 with mock.patch.object(
-                    checkout_module,
-                    "_mint_order_reservations",
+                    checkout_placement,
+                    "mint_order_reservations",
                     side_effect=always_deadlocked,
                 ):
                     with self.assertLogs("orders.inventory", level="ERROR") as logs:
@@ -209,8 +211,8 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
 
         with (
             mock.patch.object(
-                checkout_module,
-                "_mint_order_reservations",
+                checkout_placement,
+                "mint_order_reservations",
                 side_effect=always_deadlocked,
             ),
             override_settings(ERROR_ENVELOPE_STRICT=True),

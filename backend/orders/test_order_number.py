@@ -10,12 +10,13 @@ from django.utils import timezone
 
 from common.testing import ApiTestCase
 from orders.admin import OrderAdmin
-from orders.models import Order
-from orders.serializers import OrderSerializer
 
 # Patch targets must reach the module that owns the helpers: a function resolves its
-# own globals, so rebinding them on the views facade would not affect the code under test.
-from orders.views import checkout as checkout_views
+# own globals, so rebinding them elsewhere would not affect the code under test.
+from orders.checkout import placement as checkout_placement
+from orders.checkout import writer as checkout_writer
+from orders.models import Order
+from orders.serializers import OrderSerializer
 
 
 class OrderNumberTestBase(ApiTestCase):
@@ -84,7 +85,9 @@ class OrderNumberFormatTests(OrderNumberTestBase):
         other_client = self.fresh_client()
         self.api_login("other", client=other_client)
         self.seed_session_cart([(self.product, 2)], client=other_client)
-        with mock.patch.object(checkout_views, "_current_year", return_value=next_year):
+        with mock.patch.object(
+            checkout_writer, "_current_year", return_value=next_year
+        ):
             res = other_client.post(
                 "/api/v1/store/orders/checkout/",
                 self.checkout_payload(),
@@ -105,7 +108,7 @@ class OrderNumberEntropyTests(OrderNumberTestBase):
         with contextlib.ExitStack() as stack:
             token_hex = stack.enter_context(
                 mock.patch.object(
-                    checkout_views.secrets, "token_hex", return_value="deadbeef"
+                    checkout_writer.secrets, "token_hex", return_value="deadbeef"
                 )
             )
             for name in ("getrandbits", "choice", "randint", "randrange"):
@@ -116,7 +119,7 @@ class OrderNumberEntropyTests(OrderNumberTestBase):
                         side_effect=AssertionError(f"random.{name} was called"),
                     )
                 )
-            number = checkout_views._generate_order_number()
+            number = checkout_writer.generate_order_number()
 
         self.assertEqual(number, f"ORD-{year}-DEADBEEF")
         token_hex.assert_called_once_with(4)
@@ -135,12 +138,12 @@ class OrderNumberRaceTests(OrderNumberTestBase):
     def test_collision_retries_with_a_fresh_candidate(self):
         first_res = self.checkout()
         first = Order.objects.get(id=first_res.data["id"])
-        fresh = checkout_views._generate_order_number()
+        fresh = checkout_writer.generate_order_number()
         self.assertNotEqual(fresh, first.order_number)
 
         with mock.patch.object(
-            checkout_views,
-            "_generate_order_number",
+            checkout_writer,
+            "generate_order_number",
             side_effect=[first.order_number, fresh],
         ) as generate:
             res = self.second_buyer_checkout()
@@ -174,12 +177,12 @@ class OrderNumberRaceTests(OrderNumberTestBase):
             session={},
         )
         with mock.patch.object(
-            checkout_views,
-            "_generate_order_number",
-            side_effect=[first.order_number] * checkout_views.ORDER_NUMBER_ATTEMPTS,
+            checkout_writer,
+            "generate_order_number",
+            side_effect=[first.order_number] * checkout_writer.ORDER_NUMBER_ATTEMPTS,
         ):
             with self.assertRaises(IntegrityError):
-                checkout_views._place_order(request, None)
+                checkout_placement.place_order(request, None)
 
         self.assertEqual(Order.objects.count(), 1)
         self.assertEqual(Order.objects.get().order_number, first.order_number)
