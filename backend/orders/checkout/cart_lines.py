@@ -9,7 +9,10 @@ from cart.services import resolve_cart
 
 
 def resolve_checkout_cart(request):
-    """``(cart, items, refusal)`` under the cart endpoints' ownership rule."""
+    """``(cart, items, refusal)`` under the cart endpoints' ownership rule (D-04a/D-07).
+
+    A signed-in customer checks out the account cart. ``create=False`` keeps the
+    404 instead of minting an empty cart."""
     cart = resolve_cart(request, create=False)
 
     if cart is None:
@@ -32,7 +35,11 @@ def resolve_checkout_cart(request):
 
 
 def cart_snapshot_changed(cart, cart_items, coupon_id):
-    """Whether the locked cart differs from the lines and coupon read before the lock."""
+    """Whether the locked cart differs from what was read before the lock.
+
+    A capture may clear or reprice lines while we wait, and the coupon endpoints
+    write under this same lock, so lines and coupon are both compared. Sorted,
+    because neither queryset is ordered."""
     if cart.coupon_id != coupon_id:
         return True
     locked_lines = sorted(
@@ -46,7 +53,12 @@ def cart_snapshot_changed(cart, cart_items, coupon_id):
 
 
 def public_unit_price(product, variant=None):
-    """The catalogue price of a line, or None when the product has no sellable price."""
+    """The price of a line, or None when nothing gives it a public price.
+
+    A named variant charges its own price, never ``Product.price`` or a sibling's
+    minimum. A legacy line reads the active-variant minimum, as
+    ``ProductSerializer.get_price`` does; only a product with no variant rows keeps
+    the column price (#108/#130 slice E)."""
     if variant is not None:
         return variant.price
     variants = list(product.variants.all())
@@ -63,7 +75,8 @@ def public_unit_price(product, variant=None):
 
 
 def resolve_line_variant(cart_item):
-    """``(variant, ambiguous)``; a legacy line resolves only to a sole active variant."""
+    """``(variant, ambiguous)``. A legacy line resolves only to a sole active variant
+    (the #121 backfill shape); several active variants leave it ambiguous."""
     if cart_item.variant_id is not None:
         return cart_item.variant, False
     rows = list(cart_item.product.variants.all())
@@ -78,7 +91,8 @@ def resolve_line_variant(cart_item):
 
 
 def _cart_line_variant_unavailable(cart_item):
-    """A retired or foreign variant makes the line unbuyable."""
+    """True for a retired or foreign variant: the cart row can outlive it while the
+    parent product stays on sale through another."""
     variant = cart_item.variant
     if variant is None:
         return False
@@ -86,7 +100,18 @@ def _cart_line_variant_unavailable(cart_item):
 
 
 def scan_cart_lines(cart_items):
-    """Advisory scan of the lines. Stock is authoritative only under the product locks."""
+    """Delisted products, short lines, subtotal, per-line price and variant, and shape.
+
+    SPEC-6-01: stock can drop after add-to-cart. The gate is advisory on raw
+    on-hand; authoritative ATS is decided under product locks, so an unlocked holds
+    read is never a second authority.
+
+    MERCHANT-DELIST: a delisted line refuses the whole checkout (skipping it would
+    charge for a cart nobody submitted) and stays in the cart for the customer to
+    remove. A retired variant is refused the same way.
+
+    The price and variant are returned so the order snapshots what was charged,
+    never a second read that a catalogue edit could move."""
     unavailable = []
 
     delisted = []
@@ -118,6 +143,8 @@ def scan_cart_lines(cart_items):
             delisted.append(product)
             continue
 
+        # One resolved variant gives both price and identity: a second read could charge
+        # a sibling's price for the reserved variant.
         price = public_unit_price(product, resolved_variant)
         if price is None:
             delisted.append(product)
@@ -141,6 +168,8 @@ def scan_cart_lines(cart_items):
         subtotal_amount += price * cart_item.quantity
         unit_prices[cart_item.id] = price
 
+    # #187-F7: one product must not mix variant and legacy lines, which would share
+    # one stock authority and hold key. Different products may mix.
     shape_rejection = None
     if named_variant_products & legacy_products:
         shape_rejection = "mixed"
@@ -158,7 +187,8 @@ def scan_cart_lines(cart_items):
 
 
 def cart_line_rejection(delisted, unavailable, shape_rejection=None):
-    """The 400 for the scan: cart shape first, then delisted, then short stock."""
+    """Shape first (such a cart cannot be priced line by line), then delisted (no
+    quantity fixes it), then short stock."""
     if shape_rejection == "mixed":
         return Response(
             {
@@ -176,6 +206,7 @@ def cart_line_rejection(delisted, unavailable, shape_rejection=None):
             status=status.HTTP_400_BAD_REQUEST,
         )
     if delisted:
+        # The cart queryset is unordered; a stable body lets clients match entries.
         delisted.sort(key=lambda product: product.id)
         names = ", ".join(f'"{product.name}"' for product in delisted)
         if len(delisted) == 1:

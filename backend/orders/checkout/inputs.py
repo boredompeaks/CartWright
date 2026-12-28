@@ -11,6 +11,7 @@ from rest_framework.response import Response
 from ..models import Order
 from ..state import PAYMENT_METHOD_COD, PAYMENT_METHOD_PREPAID
 
+# No sign, exponent or special value: nothing Decimal() reads beyond plain money.
 EXPECTED_TOTAL_PATTERN = re.compile(r"[0-9]{1,8}(\.[0-9]{1,2})?")
 
 
@@ -28,7 +29,10 @@ def expected_total(body):
 
 
 def requested_payment_method(body):
-    """``(method, rejection)``; absent or blank is prepaid, explicit null is refused."""
+    """``(method, rejection)`` for payment_method; absent or blank is prepaid.
+
+    An explicit JSON ``null`` is not absent: it is refused, instead of silently
+    pricing prepaid."""
     if "payment_method" not in body:
         return PAYMENT_METHOD_PREPAID, None
     raw = body.get("payment_method")
@@ -46,12 +50,17 @@ def requested_payment_method(body):
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 
 
+# Mirrors the Order.idempotency_key width: a 400 here, not a database error.
 IDEMPOTENCY_KEY_MAX_LENGTH = 128
 
 
+# The key is stored and matched by equality, so it must be printable and stable:
+# no whitespace, commas, controls (Postgres refuses NUL) or non-ASCII
+# confusables (zero-width, emoji).
 IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
 
 
+# Shared with the storefront's AddressForm. "000000" is not a pincode.
 PHONE_PATTERN = re.compile(r"[0-9]{10,15}")
 
 
@@ -59,12 +68,14 @@ PINCODE_PATTERN = re.compile(r"[1-9][0-9]{5}")
 
 
 def object_body(data):
-    """The body if it is a JSON object, else ``{}``."""
+    """The body if it is a JSON object, else ``{}``: a list has no ``.get`` and would
+    500 a public write endpoint."""
     return data if isinstance(data, dict) else {}
 
 
 def _field_length_rejection(field, value):
-    """SQLite ignores varchar widths, so they are enforced here."""
+    """SQLite ignores ``varchar(n)`` while Postgres raises ``DataError``, so the limit
+    is read off the model field."""
     max_length = Order._meta.get_field(field).max_length
     if max_length is None:
         return None
@@ -90,7 +101,12 @@ def requested_shipping_code(payload):
 
 
 def validate_checkout_payload(body):
-    """All missing fields are reported before any shape or width."""
+    """Required fields, shapes and widths, refused before any row, hold or provider call.
+
+    A non-string JSON value passes a truthiness test: ``["560001"]`` reaches
+    ``.strip()`` in shipping (500), a list ``full_name`` is stringified into the
+    INSERT, and a NUL byte is a psycopg ``DataError`` (500). All missing fields are
+    answered before any shape or width, the order this endpoint has always used."""
     required_fields = [
         "full_name",
         "phone",
@@ -123,6 +139,8 @@ def validate_checkout_payload(body):
                 {"error": f"{field} is required"}, status=status.HTTP_400_BAD_REQUEST
             )
 
+    # [R-1.13] SQLite does not enforce these widths, so an over-length value was a
+    # 201 in the suite and a DataError on production Postgres.
     for field in SHIPPING_FIELDS:
         length_rejection = _field_length_rejection(field, body[field])
 
@@ -163,7 +181,8 @@ def is_coupon_code(value):
 
 
 def canonical_guest_email(body):
-    """``(email, rejection)``; lower-cased so one guest dedupes across sessions."""
+    """``(email, rejection)``. ``strip().lower()`` before validation, so one guest
+    dedupes across sessions; the column width is refused here, not at insert."""
     raw = body.get("guest_email")
     email = str(raw).strip().lower() if raw is not None else ""
 

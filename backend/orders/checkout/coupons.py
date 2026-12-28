@@ -17,7 +17,8 @@ from .inputs import is_coupon_code
 
 
 def checkout_coupon_code(body, cart):
-    """The submitted code, else the one saved on the cart."""
+    """The submitted code, else the cart's saved one [R-9.3.5]. Every rule re-runs at
+    checkout; a deleted coupon is already gone (SET_NULL)."""
     coupon_code = body.get("coupon_code")
 
     if not coupon_code and cart.coupon_id:
@@ -88,12 +89,15 @@ def _load_checkout_coupon(coupon_code, subtotal_amount):
             Response(
                 {
                     "error": "Minimum order amount is required",
+                    # A string: DRF's encoder would turn a bare Decimal into the float 5000.0.
                     "minimum_order_amount": money_string(coupon.minimum_order_amount),
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             ),
         )
 
+    # Shared with the preview so they cannot disagree (F-11). Free shipping returns
+    # 0.00 here and is waived on the delivery quote.
     discount_amount = coupon_merchandise_discount(coupon, subtotal_amount)
 
     return coupon, discount_amount, None
@@ -109,7 +113,16 @@ def resolve_checkout_coupon(body, cart, subtotal_amount):
 
 
 def reserve_coupon(coupon, order):
-    """Take a usage slot under the coupon row lock. Lock order is Order then Coupon."""
+    """Hold one usage slot before the order can reach capture.
+
+    The earlier ``used_count`` read is unlocked, so two submissions can both see the
+    last slot. Lock the coupon after the order row (writers' Order -> Coupon order)
+    and count holding orders: those rows are the reservation, so a rollback frees
+    the slot. ``used_count`` stays the capture-time record.
+
+    A prepaid hold lapses with the stock-reservation window. A COD ``cod_pending``
+    hold lasts until collection, cancellation or refusal (#236); cancelled COD rows
+    keep ``cod_pending``, so the cancelled exclusion is load-bearing."""
     if coupon is None:
         return
 
@@ -134,7 +147,8 @@ def _uniform_coupon_rejection():
 
 
 def validate_redeemable_coupon(code, cart):
-    """Gate for the public preview; every failure answers alike, so codes cannot be probed."""
+    """``(coupon, subtotal, None)`` or ``(None, None, rejection)``. Every failure answers
+    alike, so codes cannot be probed."""
     if not is_coupon_code(code):
         return None, None, _uniform_coupon_rejection()
 
@@ -146,6 +160,8 @@ def validate_redeemable_coupon(code, cart):
 
     now = timezone.now()
 
+    # Committed uses plus live holds (#236): an aged COD hold can take the last slot.
+    # The locked checkout admission stays authoritative.
     if (
         not coupon.active
         or now < coupon.valid_from
@@ -173,7 +189,8 @@ def validate_redeemable_coupon(code, cart):
 
 
 def coupon_merchandise_discount(coupon, subtotal):
-    """The only discount math. Free shipping discounts no merchandise."""
+    """The only discount math. A free-shipping coupon discounts no merchandise: it is
+    waived on the delivery quote."""
     if coupon.discount_type == Coupon.FREE_SHIPPING:
         return Decimal("0.00")
 

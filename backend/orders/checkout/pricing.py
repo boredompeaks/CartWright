@@ -34,9 +34,11 @@ from .inputs import PINCODE_PATTERN, requested_payment_method, requested_shippin
 logger = logging.getLogger("orders.views.checkout")
 
 
+# PR215-delta1: the caller did not pre-resolve a carrier amount.
 _ADAPTER_NOT_RESOLVED = object()
 
 
+# Fixed public text: the rate detail is logged, never returned.
 TAX_REFUSED_MESSAGE = (
     "Tax could not be priced for this order. Please check the delivery "
     "address and try again."
@@ -44,7 +46,10 @@ TAX_REFUSED_MESSAGE = (
 
 
 def resolve_adapter_amount(body, cart_items, merchandise_total, line_variants=None):
-    """Carrier quote. Callers run this outside any transaction or lock."""
+    """Carrier quote. Callers run this outside any transaction or lock (PR215-delta1).
+
+    The COD flag comes from the server-validated payment_method, never a raw client
+    flag."""
     threshold = settings.SHIPPING_FREE_THRESHOLD
     if threshold is not None and merchandise_total >= threshold:
         return None
@@ -65,7 +70,14 @@ def _price_delivery(
     adapter_amount=_ADAPTER_NOT_RESOLVED,
     lock=True,
 ):
-    """Price delivery from destination and method code; no client amount is read."""
+    """``(quote, amount, method_id, method_code, total)``, inside the caller's atomic
+    block [R-1.07]: after both collapse guards, so a replay never reprices and a
+    rollback takes the shipping cost with it.
+
+    Only the destination and a method code are read; no client amount has a reader,
+    so a forged ``shipping_amount: 0`` cannot reach the total. ``lock=True`` holds
+    the rate row against a mid-checkout staff edit."""
+    # Direct callers only: the carrier call must never run under a lock.
     if adapter_amount is _ADAPTER_NOT_RESOLVED:
         adapter_amount = resolve_adapter_amount(
             body, cart_items, merchandise_total, line_variants
@@ -78,6 +90,7 @@ def _price_delivery(
         lock=lock,
     )
 
+    # No quote means no shipping is configured: a real zero, not "could not price".
     shipping_amount = (
         shipping_quote.amount if shipping_quote is not None else Decimal("0.00")
     )
@@ -87,6 +100,10 @@ def _price_delivery(
         and not shipping_quote.free_shipping
     ):
         shipping_amount = adapter_amount
+    # A free-shipping product (SPEC-C-04) and coupon zero the one order-level charge,
+    # so they cannot double-count. Any one free line waives the cart. The quote still
+    # ran (unserviceable is still refused) and the method is kept, which tells this
+    # zero from the unconfigured one.
     free_delivery = any(item.product.free_shipping for item in cart_items) or (
         coupon is not None and coupon.discount_type == Coupon.FREE_SHIPPING
     )
@@ -95,9 +112,13 @@ def _price_delivery(
     shipping_method_id = (
         shipping_quote.method_id if shipping_quote is not None else None
     )
+    # [R-8.13] Snapshotted so the order still names its option if the method row is
+    # deleted.
     shipping_method_code = (
         shipping_quote.method_code if shipping_quote is not None else ""
     )
+    # SPEC-1-B05: make the silent zero audible. Still a 201: an unconfigured store is
+    # not broken.
     if shipping_quote is None and lock:
         logger.warning(
             "Checkout priced with NO shipping charge for user=%s: the store "
@@ -117,7 +138,8 @@ def _price_delivery(
 
 
 def resolve_tax(body, cart_items, unit_prices, line_variants):
-    """``(policy, lines, error)``; the error is raised later so keyed replays answer first."""
+    """``(policy, lines, error)``, resolved before the lock. The error is raised inside
+    the transaction, so a keyed replay is answered first."""
     tax_policy = None
     tax_lines = None
     tax_error = None
@@ -165,7 +187,9 @@ def price_order(
     tax_error,
     lock=True,
 ):
-    """The one place an order total is computed; raises every pricing refusal."""
+    """``(delivery, tax_quote)``: the one place an order total is computed. Raises every
+    pricing refusal, the COD switch and cap included."""
+    # Replays answer before pricing, so placed COD orders are still returned.
     if payment_method == PAYMENT_METHOD_COD and not settings.COD_ENABLED:
         raise CodDisabled
 
@@ -180,6 +204,7 @@ def price_order(
         lock=lock,
     )
 
+    # Before any order row exists, so a refusal rolls back whole.
     tax_quote = None
     if tax_error is not None:
         raise tax_error
@@ -192,6 +217,7 @@ def price_order(
         )
         shipping = shipping[:4] + (quantize_money(shipping[4] + tax_quote.tax_payable),)
 
+    # The cap judges the priced total; at the cap is allowed.
     if payment_method == PAYMENT_METHOD_COD:
         cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
         if shipping[4] > cap:
@@ -201,7 +227,8 @@ def price_order(
 
 
 def quote_cod_total(request, body):
-    """What a COD checkout would charge now, or None if it would be refused."""
+    """What a COD checkout would charge now, or None if refused. Read only; checkout
+    stays the authority."""
     if not PINCODE_PATTERN.fullmatch(body["pincode"]):
         return None
     cart, cart_items, rejection = resolve_checkout_cart(request)

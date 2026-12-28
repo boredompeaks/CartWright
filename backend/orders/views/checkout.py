@@ -132,13 +132,15 @@ _APPLY_COUPON_REQUEST = inline_serializer(
     },
 )
 @api_view(["POST"])
-# AllowAny is deliberate: guests use this endpoint.
+# AllowAny is deliberate: an anonymous caller is a guest, not a 401.
 @permission_classes([AllowAny])
 @throttle_scope("checkout_guest")
 @_maintenance_gated
 @map_deadlock_exhaustion
 def create_order(request):
 
+    # The key is required at this HTTP entry (#122 C3), so no keyless request can
+    # create a payable order.
     raw_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
 
     if not raw_key.strip():
@@ -152,6 +154,7 @@ def create_order(request):
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
         )
 
+    # Matched exactly as received: strip() would hide non-ASCII edge whitespace.
     if not IDEMPOTENCY_KEY_PATTERN.fullmatch(raw_key):
         return Response(
             {
@@ -164,6 +167,8 @@ def create_order(request):
         )
     idempotency_key = raw_key
 
+    # Retry wraps the whole placement (#115): a capture may empty the cart while a
+    # deadlocked attempt rolls back, so each attempt re-resolves it.
     return with_deadlock_retries(place_order, request, idempotency_key, attempts=3)
 
 
@@ -189,6 +194,7 @@ def guest_order_detail(request, order_number=None):
     token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
         return _guest_lookup_miss()
+    # PostgreSQL refuses NUL: treat it as a miss, not a DataError 500 (#82).
     if order_number is not None and not is_lookup_safe(order_number):
         return _guest_lookup_miss()
     lookup = Order.objects.filter(guest_token=token)
@@ -225,6 +231,7 @@ def apply_coupon(request):
             {"error": "Coupon code is required"}, status=status.HTTP_400_BAD_REQUEST
         )
 
+    # Cart first, so a cartless caller cannot probe codes by the error they get.
     cart = resolve_cart(request, create=False)
 
     if cart is None:

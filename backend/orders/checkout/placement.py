@@ -83,6 +83,7 @@ from .writer import (
 logger = logging.getLogger("orders.views.checkout")
 
 
+# The locked cart no longer matches the snapshot: re-resolve, never order it.
 _STALE_CART = object()
 
 
@@ -96,6 +97,8 @@ def place_order(request, idempotency_key, _stale_retried=False):
         body = body.copy()
         body["pincode"] = body["pincode"].strip()
 
+    # [R-1.13] Settle the owner once, so probe, key, row, event and holds agree. An
+    # account ignores body guest_email; a row has exactly one owner.
     if request.user.is_authenticated:
         user = request.user
         guest_email = ""
@@ -143,6 +146,7 @@ def place_order(request, idempotency_key, _stale_retried=False):
     if rejection is not None:
         return rejection
 
+    # Shipping is added later, so a replay never reprices an existing order.
     merchandise_total = subtotal_amount - discount_amount
 
     tax_policy, tax_lines, tax_error = resolve_tax(
@@ -179,6 +183,8 @@ def place_order(request, idempotency_key, _stale_retried=False):
     result = _create_order_atomically(attempt, cart)
     if result is not _STALE_CART:
         return result
+    # The cart changed (typically a capture): answer the keyed replay from the
+    # validated purchase before the snapshot is lost.
     replay = replay_stale_cart(
         request, user, owner, idempotency_key, cart, cart_items, coupon, body
     )
@@ -189,6 +195,7 @@ def place_order(request, idempotency_key, _stale_retried=False):
             {"error": "Cart changed while placing the order; retry"},
             status=status.HTTP_409_CONFLICT,
         )
+    # Reprice the cart as it is now. One retry, then the 409.
     return place_order(request, idempotency_key, _stale_retried=True)
 
 
@@ -231,12 +238,19 @@ _PLACEMENT_REFUSALS = (
 
 
 def _create_order_atomically(attempt, cart, _race_retried=False):
-    """Refusals propagate out of the atomic block so no partial order commits."""
+    """Create the order and its rows, or return the collapse/refusal response.
+
+    A refusal must PROPAGATE out of the atomic block: returning from inside it
+    commits what was written, and an order with no shipping cost is a free
+    shipment.
+    """
     try:
         with transaction.atomic():
-            # User row is outermost (docs/conventions.md, "Lock order").
+            # User row outermost (docs/conventions.md, "Lock order"): captures check the user
+            # FK at COMMIT, so taking it first is one wait, not a cycle.
             lock_user(attempt.user)
 
+            # Same-session submissions serialize on the cart row; the loser re-runs dedup.
             snapshot_coupon_id = cart.coupon_id
             current = locked_cart(cart)
             if current is None:
@@ -266,6 +280,8 @@ def _create_order_atomically(attempt, cart, _race_retried=False):
         include_guest_token=attempt.user is None,
     )
     if attempt.user is None:
+        # A failed post-commit session write must not replace this response: its token is
+        # the only credential for the order.
         response.guest_credential = True
     return response
 
@@ -307,7 +323,12 @@ def _place_on_locked_cart(attempt, cart, snapshot_coupon_id):
 
 
 def _serialize_keyless_guest(attempt):
-    """Keyless guests lock only their own carts, so serialize same-email placements."""
+    """Keyless cross-session race (#82 F6a).
+
+    Each session locks only its own cart, so two same-email keyless guests can
+    both miss the dedup probe. An advisory lock serializes them; the loser
+    re-probes after the winner commits. A hash collision only delays.
+    """
     if (
         attempt.user is None
         and attempt.idempotency_key is None
@@ -350,13 +371,18 @@ def _answer_from_existing_order(attempt, cart):
 
 def _lock_and_price(attempt):
     """Locks in the order of docs/conventions.md, then prices."""
+    # Product rows before shipping rows: a capture holds products and may ask for a
+    # shipping row at COMMIT, so pricing first would deadlock.
     lock_product_rows(attempt.cart_items)
 
+    # A COD order takes its lines now (lines follow products in the lock order).
     if attempt.payment_method == PAYMENT_METHOD_COD:
         CartItem.objects.filter(
             pk__in=[line.pk for line in attempt.cart_items]
         ).delete()
 
+    # Coupon before shipping in the lock order; reserve_coupon re-locks the same row
+    # after the order insert, when shipping is already held.
     if attempt.coupon is not None:
         Coupon.objects.select_for_update().get(pk=attempt.coupon.pk)
 
@@ -375,6 +401,7 @@ def _lock_and_price(attempt):
         attempt.tax_error,
     )
 
+    # Raised, so the COD line removal rolls back with it.
     shown_total, _rejection = expected_total(attempt.body)
     if shown_total is not None and shown_total != shipping[4]:
         raise TotalChanged(shipping[4])
@@ -396,6 +423,8 @@ def _write_order(attempt, cart, shipping, tax_quote):
         tax=tax_quote,
     )
 
+    # Bound in this transaction so a capture, even a session-less webhook, can find and
+    # empty the cart.
     cart.order = order
     cart.save(update_fields=["order"])
     claim_cart_lines(
@@ -404,6 +433,7 @@ def _write_order(attempt, cart, shipping, tax_quote):
         taken=attempt.payment_method == PAYMENT_METHOD_COD,
     )
 
+    # So a same-browser retry can prove ownership without the token.
     if user is None:
         remember_guest_order(attempt.request, order)
 
@@ -423,11 +453,14 @@ def _write_order(attempt, cart, shipping, tax_quote):
         )
         assert_order_tax_reconciles(order)
 
+    # The oversell gate: checkouts serialize on product rows and the loser is refused
+    # before a payment intent exists.
     order_lines = list(order.items.select_related("product").all())
     lock_available_products(order_lines, exclude_order=order)
 
     mint_order_reservations(order, order_lines, user)
 
+    # Product locks precede the coupon lock: Cart -> Order -> Product -> Coupon.
     reserve_coupon(attempt.coupon, order)
 
     record_order_trail(user, order, attempt.cart_items, attempt.coupon, shipping)
@@ -446,7 +479,12 @@ def _key_conflict():
 
 
 def _answer_lost_key_race(attempt, cart):
-    """Another session committed this (email, key) first. None if no winner yet."""
+    """Collapse onto the committed winner of a key-bind race (#82), never a 500.
+
+    Two guest sessions can share (email, key) and both pass the probes. None
+    means both binds aborted with no winner yet: the caller retries once, then
+    answers 409.
+    """
     winner = (
         Order.objects.filter(**attempt.owner, idempotency_key=attempt.idempotency_key)
         .prefetch_related("items")
@@ -487,6 +525,7 @@ def _refusal_response(exc):
             },
             status=status.HTTP_400_BAD_REQUEST,
         )
+    # Full envelope: the handler would label it "conflict".
     if isinstance(exc, TotalChanged):
         return Response(
             {
@@ -499,6 +538,7 @@ def _refusal_response(exc):
             },
             status=status.HTTP_409_CONFLICT,
         )
+    # A 400 with the reason: never a 500, never silent free shipping.
     if isinstance(exc, ShippingUnavailable):
         return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
     if isinstance(exc, UnknownRegion):
@@ -520,6 +560,7 @@ def _refusal_response(exc):
         )
     if isinstance(exc, CouponUsageUnavailable):
         return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    # Tax: refuse, never charge zero.
     logger.warning("Checkout refused: tax could not be priced: %s", exc)
     return Response(
         {"error": TAX_REFUSED_MESSAGE},

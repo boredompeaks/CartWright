@@ -29,9 +29,11 @@ from .inputs import (
 logger = logging.getLogger("orders.views.checkout")
 
 
+# Orders this browser placed, so a retry proves ownership without the token.
 GUEST_ORDER_SESSION_KEY = "guest_order_ids"
 
 
+# The email each was placed under: conversion clears the column.
 GUEST_ORDER_EMAILS_SESSION_KEY = "guest_order_emails"
 
 
@@ -39,7 +41,8 @@ GUEST_ORDER_SESSION_LIMIT = 20
 
 
 def checkout_response(order, status_code, include_guest_token=False):
-    """The guest token is disclosed only on the minting 201."""
+    """SC-3.6: the guest token is disclosed only on the minting 201. A lost 201 is
+    recovered through the emailed claim code, never by replaying."""
     context = {"include_guest_token": True} if include_guest_token else {}
     return Response(OrderSerializer(order, context=context).data, status=status_code)
 
@@ -56,7 +59,8 @@ def _sole_active_variant_id(product_id, cache):
 
 
 def _order_lines(cart_items):
-    """Order identity, independent of line order."""
+    """Sorted (product, variant, quantity). A legacy line resolves as the snapshot
+    does, so a replayed legacy cart still matches its order."""
     cache: dict[int, int | None] = {}
     triples = []
     for item in cart_items:
@@ -68,6 +72,7 @@ def _order_lines(cart_items):
 
 
 def same_purchase(order, cart_items, coupon, payload):
+    """Lines, coupon, shipping payload and delivery option all agree."""
     if _order_lines(order.items.all()) != _order_lines(cart_items):
         return False
     if order.coupon_id != (coupon.pk if coupon else None):
@@ -86,6 +91,7 @@ def _same_delivery(order, payload):
 
 
 def _same_shipping_choice(order, payload):
+    """A replay naming no option agrees with what the server chose."""
     requested = requested_shipping_code(payload)
     if requested is None:
         return True
@@ -94,7 +100,9 @@ def _same_shipping_choice(order, payload):
 
 
 def _converted_guest_fingerprints(order_ids):
-    """Guest-email fingerprints of orders since converted to accounts."""
+    """``{order_id: keyed guest-email fingerprint}`` from the conversion audit, which
+    survives the guest columns being cleared. Keyed and order-scoped, so the log
+    alone cannot confirm or link it."""
     events = AuditEvent.objects.filter(
         event_type="order.guest_converted", order_id__in=list(order_ids)
     ).values_list("order_id", "detail")
@@ -105,7 +113,8 @@ def _converted_guest_fingerprints(order_ids):
 
 
 def find_duplicate_pending_order(owner, cart_items, coupon, payload):
-    """The owner's recent unpaid order with the same payload, if any."""
+    """The owner's recent unpaid order with the same payload. Checkout does not clear
+    the cart, so a double-click would otherwise mint a second charge target."""
     cutoff = timezone.now() - timedelta(seconds=settings.CHECKOUT_DEDUP_WINDOW_SECONDS)
     candidates = (
         Order.objects.filter(
@@ -113,12 +122,15 @@ def find_duplicate_pending_order(owner, cart_items, coupon, payload):
             status="pending",
             created_at__gte=cutoff,
         )
+        # Payable gate mirrors verify_payment.
         .filter(Q(razorpay_payment_id__isnull=True) | Q(razorpay_payment_id=""))
         .prefetch_related("items")
         .order_by("-created_at")
     )
     candidates = list(candidates)
     if isinstance(owner, dict) and owner.get("user") is not None:
+        # Never adopt a converted guest order: its key was cleared, so a fresh account key
+        # would bind to the import and every retry would return it.
         converted_ids = _converted_guest_fingerprints(
             [candidate.pk for candidate in candidates]
         )
@@ -146,12 +158,15 @@ def replay_placed_cod(request, user, owner, idempotency_key, cart, body):
         )
         if order is None or guest_replay_refused(user, request, order, cart):
             return None
+        # A guest key names one submission; the lines have left the cart, so only what the
+        # body repeats can be compared.
         if user is None:
             if cart is None:
                 code = body.get("coupon_code")
             else:
                 code = checkout_coupon_code(body, cart)
             used = order.coupon.code if order.coupon_id else ""
+            # No coupon named is a change only on the cart that placed the order.
             comparable = code or (cart is not None and cart.order_id == order.pk)
             if not _same_delivery(order, body) or (
                 comparable and str(code or "").lower() != used.lower()
@@ -177,9 +192,11 @@ def remember_guest_order(request, order):
 
 
 def _guest_replay_proof(user, request, order, cart):
-    """An email is no credential: need the token or the placing session."""
+    """The email in the body is no credential. Needs the token, the cart binding (orders
+    older than the session list) or the session's placed ids."""
     if user is not None:
         return True
+    # Direct helper callers only; production always passes the request.
     if request is None:
         return True
     if owns_order(request, order):
@@ -191,13 +208,19 @@ def _guest_replay_proof(user, request, order, cart):
 
 
 def guest_replay_refused(user, request, order, cart):
+    """One predicate, so dedup, adoption and keyed replay cannot drift on who sees a
+    guest order."""
     return user is None and not _guest_replay_proof(user, request, order, cart)
 
 
 def replay_stale_cart(
     request, user, owner, idempotency_key, cart, cart_items, coupon, body
 ):
-    """Keyed replay after the cart changed. Locks user, then cart."""
+    """Keyed replay after a capture changed the cart, from the validated snapshot.
+
+    Locks user then cart, and proves a guest against the locked cart, whose order
+    binding may postdate preflight. A sign-in merge may have deleted the cart: then
+    replay without it, else the ordinary empty-cart 400, never a 500."""
     if idempotency_key is None:
         return None
     with transaction.atomic():
@@ -223,6 +246,7 @@ def replay_stale_cart(
 
 
 def _bind_key_if_keyless(duplicate, idempotency_key):
+    """Conditional UPDATE: binds only while the row has no key."""
     bound = Order.objects.filter(pk=duplicate.pk, idempotency_key__isnull=True).update(
         idempotency_key=idempotency_key
     )
@@ -233,7 +257,9 @@ def _bind_key_if_keyless(duplicate, idempotency_key):
 def collapse_onto_duplicate(
     duplicate, idempotency_key, user, owner=None, request=None, cart=None
 ):
-    """Collapse onto a duplicate, adopting the key if it has none."""
+    """The 200 collapse and any key adoption, or None to go on to the keyed probe.
+    A guest duplicate is shown only to its token holder or placing session."""
+    # Direct account-path callers (a log test); production passes the scope.
     if owner is None:
         owner = {"user": user}
     if idempotency_key is None:
@@ -244,6 +270,7 @@ def collapse_onto_duplicate(
             )
             return order_not_found()
 
+        # INFO: a benign double-submit must not spam WARNING on every re-click.
         logger.info(
             "Checkout dedup: order %s replayed (identical pending submission)",
             duplicate.id,
@@ -251,6 +278,8 @@ def collapse_onto_duplicate(
 
         return checkout_response(duplicate, status.HTTP_200_OK)
 
+    # [R-9.3.14] Another key's order is a different submission. This must precede the
+    # proof check: it is neither disclosed nor adopted, so needs no proof.
     if duplicate.idempotency_key not in (None, idempotency_key):
         return None
 
@@ -262,10 +291,13 @@ def collapse_onto_duplicate(
         return order_not_found()
 
     if duplicate.idempotency_key is None:
+        # Accounts serialize adoption on the user row. A guest has none: its cart row is
+        # locked and the (guest_email, key) constraint is the authority.
         lock_user(user)
 
         duplicate.refresh_from_db(fields=["idempotency_key"])
 
+        # Re-read under the lock: a key that already owns an order is never re-bound.
         if duplicate.idempotency_key is None and not (
             Order.objects.filter(**owner, idempotency_key=idempotency_key).exists()
         ):
@@ -277,7 +309,12 @@ def collapse_onto_duplicate(
 def replay_by_key(
     user, owner, idempotency_key, cart_items, coupon, body, request=None, cart=None
 ):
-    """The response when this key already owns an order. A guest must also match the purchase."""
+    """The response when this key already owns an order [R-9.3.14, SPEC-9-01].
+
+    The user row lock serializes same-key submissions, so probe-then-bind is
+    race-free; the (user, key) constraint is the last resort. An account replay
+    collapses whatever the payload. A guest key names one purchase, so any drift is
+    a 409, and email plus key never proves ownership."""
     if idempotency_key is None:
         return None
 
@@ -308,9 +345,14 @@ def replay_by_key(
             replay.id,
         )
 
+        # PR356-r5: no token on a replay, even for a proven guest.
         return checkout_response(replay, status.HTTP_200_OK)
 
     if user is None:
+        # F6b: conversion clears the guest identity and key, so a keyed replay of a
+        # converted order would mint a duplicate. Session proof plus a whole-purchase
+        # match gets the uniform miss. Sessions older than email recording fall back to
+        # the audit fingerprint. No session proof, no match.
         placed_ids = (
             request.session.get(GUEST_ORDER_SESSION_KEY, [])
             if request is not None
