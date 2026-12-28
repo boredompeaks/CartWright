@@ -637,6 +637,8 @@ def quote_tax(*, policy, lines, shipping_amount):
     lines = tuple(lines)
     _validate_amounts(lines, shipping_amount)
 
+    # Reconciled per tax kind, so each kind's lines sum exactly and the grand
+    # total is their sum by construction.
     components = _price_components(policy, lines, shipping_amount)
     quotes = tuple(
         _line_quote(component, amount, currency=policy.currency)
@@ -645,6 +647,9 @@ def quote_tax(*, policy, lines, shipping_amount):
 
     merchandise_tax = _sum_amounts(q for q in quotes if not q.is_shipping)
     shipping_tax = _sum_amounts(q for q in quotes if q.is_shipping)
+    tax_total = merchandise_tax + shipping_tax
+    if tax_total != _sum_amounts(quotes):
+        raise TaxNotReconciled("tax total disagrees with its lines")
     net = sum((line.gross - line.discount_share for line in lines), Decimal("0.00"))
     return TaxQuote(
         currency=policy.currency,
@@ -655,7 +660,7 @@ def quote_tax(*, policy, lines, shipping_amount):
         lines=quotes,
         merchandise_tax=merchandise_tax,
         shipping_tax=shipping_tax,
-        tax_total=merchandise_tax + shipping_tax,
+        tax_total=tax_total,
         payable_total=net
         + shipping_amount
         + _sum_amounts(q for q in quotes if not q.inclusive),
