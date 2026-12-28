@@ -1,6 +1,9 @@
-"""The one place a sale is committed to inventory, shared by the customer
-callback and the signed webhook. Refusals are raised before anything is written.
-"""
+"""The one place a sale is committed to inventory, shared by the customer callback
+and the signed webhook so the two capture paths cannot disagree.
+
+It re-locks order and products (ascending pk, against deadlocks), is idempotent
+on the captured-payment state, refuses having written nothing, and takes only
+the purchased units out of the cart, after commit."""
 
 import logging
 from datetime import timedelta
@@ -70,12 +73,15 @@ class CouponUsageExceeded(Exception):
 
 
 def coupon_hold_cutoff():
-    """Prepaid holds older than this no longer count."""
+    """Oldest creation still counting as a live prepaid hold. wt38 (#236): COD cash
+    lands days later, so a COD hold follows the order lifecycle instead."""
     return timezone.now() - timedelta(seconds=settings.RESERVATION_TTL)
 
 
 def _pending_coupon_holds(coupon):
-    """Unpaid orders holding the coupon; a cancelled COD row stays cod_pending."""
+    """Orders that can still consume ``coupon``. ``cod_collected`` is already in
+    ``used_count`` and ``cod_refused`` released its slot. A cancelled COD order keeps
+    ``cod_pending``, so the cancelled exclusion is load-bearing."""
     return (
         Order.objects.filter(coupon_id=coupon.pk)
         .exclude(status="cancelled")
@@ -85,14 +91,16 @@ def _pending_coupon_holds(coupon):
 
 
 def _live_coupon_holds(coupon):
-    """Pending holds still in force: recent ones, and COD ones at any age."""
+    """Holds consuming a slot now: COD ``cod_pending`` at any age, so the TTL cannot
+    free it for a second admission; prepaid only inside the reservation window."""
     return _pending_coupon_holds(coupon).filter(
         Q(payment_status="cod_pending") | Q(created_at__gte=coupon_hold_cutoff())
     )
 
 
 def coupon_committed_uses(coupon):
-    """Captures already counted against the coupon."""
+    """``used_count`` plus COD redemptions collected at the limit and recorded capped
+    (#236): without them a later limit increase hands those slots out twice."""
     used = getattr(coupon, "used_count", 0) or 0
     coupon_id = getattr(coupon, "pk", None)
     if coupon_id is None:
@@ -112,7 +120,9 @@ def valid_coupon_hold_count(coupon, *, exclude_order=None):
 
 
 def coupon_holds_ahead(coupon, order):
-    """Holds ranking ahead of ``order``: live before lapsed, then oldest first."""
+    """Holds ranking ahead of ``order``: live before lapsed, then oldest first, which is
+    deterministic even if rows over-subscribe the limit. Lapsed orders do not count
+    against each other: the first to capture takes the slot."""
     holds = _live_coupon_holds(coupon).exclude(pk=order.pk)
     cutoff = coupon_hold_cutoff()
     order_is_live = (
@@ -128,7 +138,8 @@ def coupon_holds_ahead(coupon, order):
 
 
 def coupon_capture_available(coupon, order):
-    """True when ``order`` may take one of the remaining captures."""
+    """True when ``order`` may take a remaining capture. The one definition shared by
+    the callback pre-check and the sale writer."""
     if coupon.usage_limit is None:
         return True
     return (
@@ -138,7 +149,8 @@ def coupon_capture_available(coupon, order):
 
 
 def coupon_capture_eligible(coupon, order, *, now=None):
-    """Active, inside its window and with a capture slot left."""
+    """Validity window plus capture slot, so payment initiation and the capture writers
+    refuse the same coupons."""
     if coupon is None:
         return True
     now = now or timezone.now()
@@ -161,9 +173,10 @@ def required_quantities(lines):
 def lock_product_rows(lines):
     """Lock products then variants, id-ascending (docs/conventions.md, "Lock order").
 
-    NO KEY UPDATE, so FK checks at COMMIT do not wait behind these locks.
-    Returns ``(products_by_id, variants_by_product_id)``.
-    """
+    Products come before shipping rows, so checkout calls this before pricing.
+    NO KEY UPDATE, not FOR UPDATE: the FK checks at COMMIT take KEY SHARE on these
+    rows and would hit lock_timeout behind FOR UPDATE.
+    Returns ``(products_by_id, variants_by_product_id)``."""
     product_ids = {line.product_id for line in lines}
     locked_products = {
         product.id: product
@@ -186,10 +199,11 @@ def lock_available_products(lines, *, exclude_order=None):
 
     Returns ``(products_by_id, resolved_variants)``, the latter keyed by
     ``(product_id, variant_id)``. Raises ``StockUnavailable`` before the caller
-    mints or converts anything.
-    """
+    mints or converts anything."""
     required = required_quantities(lines)
     product_ids = {product_id for product_id, _variant_id in required}
+    # All variants of demanded products are locked, after the products: the aggregate
+    # reads every active one, and product -> variant keeps writers deadlock-free.
     locked_products, variants_by_product = lock_product_rows(lines)
     holds = _live_holds(product_ids, exclude_order)
     demanded, resolved_variants = resolve_demand(
@@ -245,11 +259,13 @@ def _resolve_variant(product_id, variant_id, wanted, rows, holds):
         raise StockUnavailable(product_id, wanted, 0)
     if not rows:
         return None
+    # A legacy line on a one-live-variant product resolves to it (#121 backfill).
     sole = _sole_active(rows)
     if sole is not None:
         return sole
-    # A variant-less line on a multi-variant product exists only on orders
-    # minted before variants: take the first active one that covers it alone.
+    # A variant-less line on a multi-variant product is reachable only at capture, for
+    # orders minted before variants (new checkouts refuse it). Allocate to the first
+    # active variant, in id order, that covers it alone.
     free = [
         (row, row.stock - holds.get((product_id, row.pk), 0))
         for row in rows
@@ -270,6 +286,8 @@ def _sole_active(rows):
 def _variant_available(variant, rows, holds):
     """Stock net of holds. A variant-less hold belongs to the sole active row."""
     held = holds.get((variant.product_id, variant.pk), 0)
+    # PR174-delta1: a NULL hold belongs to the sole ACTIVE variant, never a retired
+    # row, which would double-count it in the aggregate.
     if variant.is_active and _sole_active(rows) is not None:
         held += holds.get((variant.product_id, None), 0)
     return variant.stock - held
@@ -300,6 +318,8 @@ def enforce_available(demanded, products, variants_by_product, holds):
         available = _variant_available(variant, rows, holds)
         if wanted > available:
             raise StockUnavailable(product_id, wanted, available)
+        # Safety stock is product-level (#108/#130 slice E assumes the sum of variant ATS
+        # covers it): check the aggregate once, on the product's first demanded variant.
         if product_id not in aggregate_checked:
             aggregate_checked.add(product_id)
             _enforce_aggregate(
@@ -367,8 +387,9 @@ def restore_cod_holds():
 def commit_order_sale(order, *, actor=None, session_key=None):
     """Convert holds, decrement stock and write the ledger.
 
-    Idempotent. Call inside the transaction that records the capture.
-    """
+    Idempotent on captured-payment state; must run in the caller's atomic block that
+    writes it. Refuses having written nothing. ``actor`` is the movement's
+    ``created_by`` (captures pass none); ``session_key`` also cleans that cart."""
     with transaction.atomic():
         # Re-locked rather than trusting the caller's instance: the guard reads
         # committed payment state, not a caller's uncommitted edits.
@@ -476,11 +497,13 @@ def commit_order_sale(order, *, actor=None, session_key=None):
 
 
 def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
-    """Record a captured payment that cannot be fulfilled, for automatic refund.
+    """Bind captured money to ``order`` as held for refund: sale refused, no stock or
+    coupon consumed, still refundable.
 
-    Releases the holds and sells nothing. Call inside the caller's atomic block
-    with the order row locked; mutates ``order``. This is its only writer.
-    """
+    The sole writer of this shape for every held site (#66). ``held_for_refund_at``
+    is stamped once and kept after settlement. Call inside the caller's atomic block
+    with the order row locked; it mutates ``order`` so the recorded-refund
+    reconcile sees the captured state. The caller records the refusal audit."""
     order.payment_status = PAYMENT_CAPTURED
     order.razorpay_payment_id = gateway_payment_id
     order.paid_at = order.paid_at or timezone.now()
