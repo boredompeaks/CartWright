@@ -1,6 +1,8 @@
 from django.db.models import Expression
 
-# Written once each; a save never regresses a committed stamp to NULL.
+# The business-event stamps, written once each. A save must never regress
+# a committed stamp to NULL just because the saving instance was loaded
+# before the event committed (see Order._preserve_committed_timestamps).
 ORDER_EVENT_TIMESTAMP_FIELDS = (
     "paid_at",
     "held_for_refund_at",
@@ -12,7 +14,8 @@ ORDER_EVENT_TIMESTAMP_FIELDS = (
     "coupon_capped_at",
 )
 
-# Gateway-owned: written only at create or via update_fields on a locked row.
+# Gateway-owned columns (task: PR178-delta2): every legit writer stores them
+# via update_fields on a locked row or at create, never via a full save.
 ORDER_GATEWAY_FIELDS = (
     "razorpay_order_id",
     "razorpay_order_minor_units",
@@ -20,15 +23,21 @@ ORDER_GATEWAY_FIELDS = (
     "payment_status",
 )
 
-# Mint owner token/receipt/start, claimed under the row lock.
+# Two-phase mint sentinel (task: PR178-delta3): the owner token/receipt/start
+# claimed under the row lock before the unlocked provider call. Gateway-mint
+# owned like the fields above, so full saves must never clobber it either.
 ORDER_SENTINEL_FIELDS = (
     "payment_mint_token",
     "payment_mint_receipt",
     "payment_mint_started_at",
 )
 
-# Never written by a full save, so a stale instance cannot erase them. The tax
-# columns are a checkout-time snapshot.
+# Full saves write none of these (task: PR178-delta3): gateway + sentinel as
+# above, plus paid_at and held_for_refund_at -- every writer of those stamps
+# uses update_fields on a locked row, so excluding them makes the stale-save
+# erasure race impossible instead of relying on the preservation SELECT.
+# The frozen tax columns join them for the same reason: checkout writes them
+# once beside total_amount and no later full save may rewrite a snapshot.
 ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
     ORDER_GATEWAY_FIELDS
     + ORDER_SENTINEL_FIELDS
@@ -43,6 +52,8 @@ class ExcludedFieldBaseline:
     (refused). Mix in ahead of ``models.Model``.
     """
 
+    # task: PR178-delta4 -- baseline of excluded fields as loaded, so a full
+    # save can tell a stale copy (strip) from a deliberate in-memory edit (raise).
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._loaded_excluded_values = self._capture_loaded_excluded_values()
@@ -102,7 +113,7 @@ class ExcludedFieldBaseline:
                 if name in update_fields
             )
         else:
-            # Stripped on a full save; only a preserved timestamp can differ.
+            # Stripped on a full save; only a timestamp _preserve filled differs.
             written = tuple(self._mutated_excluded_fields())
         for name in written:
             if name in self.__dict__:

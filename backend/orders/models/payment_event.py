@@ -9,7 +9,13 @@ CLAIMED_ORDER_ID = KT("payload__payload__payment__entity__order_id")
 
 
 class PaymentEvent(models.Model):
-    """One provider webhook delivery, unique by event_id and payload dedup_key."""
+    """One delivery of one payment-provider webhook event.
+
+    Recorded once per ``event_id`` and per signed-payload ``dedup_key``
+    (#113); ``payload`` is a minimised/bounded copy. ``outcome`` says what
+    the handler decided; ``order`` is SET_NULL so a refusal outlives its
+    lookup. ``amount`` is NULL when the event carries none.
+    """
 
     class Outcome(models.TextChoices):
         APPLIED = "applied", "Applied"

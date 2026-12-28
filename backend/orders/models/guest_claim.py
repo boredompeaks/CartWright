@@ -9,9 +9,13 @@ from .order import Order
 
 
 class GuestClaimCode(models.Model):
-    """A one-time recovery code for a guest order whose token was lost.
+    """A one-time recovery code for a guest order whose token was lost (#82).
 
-    Only the SHA-256 digest is stored, and at most one code is live per order.
+    The plaintext code leaves the server exactly once, in the recovery email
+    to the order's ``guest_email``; only its SHA-256 hex digest is stored, so
+    a database read never yields a usable code. Recovery supersedes every
+    unconsumed code for the order, so at most one code is live at a time and
+    ``attempts`` counts failed claims against that live code for the order.
     """
 
     # 30 minutes: long enough to read the email, short enough that a leaked
@@ -59,7 +63,13 @@ class GuestClaimCode(models.Model):
         return (now or timezone.now()) + cls.TTL
 
     def consume(self, code_hash, now):
-        """Consume this code in one conditional UPDATE; True only for the winner."""
+        """Atomically consume this code iff it is live and unlocked.
+
+        One conditional UPDATE (the #152 watermark pattern): the row moves
+        only while unconsumed, unexpired, matching ``code_hash`` and under
+        the failed-attempt budget, so concurrent claims cannot both win.
+        Returns True only for the caller that consumed it.
+        """
         updated = (
             type(self)
             .objects.filter(

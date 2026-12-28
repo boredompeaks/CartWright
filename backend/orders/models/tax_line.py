@@ -37,7 +37,11 @@ class OrderTaxLineQuerySet(models.QuerySet):
 
 
 class OrderTaxLine(models.Model):
-    """One immutable tax component, frozen at checkout; NULL order_item is shipping."""
+    """One immutable tax component of an order, frozen at checkout.
+
+    The authority for historical tax. NULL ``order_item`` is the shipping charge;
+    ``rate`` is recorded even when nothing was charged.
+    """
 
     objects = OrderTaxLineQuerySet.as_manager()
 

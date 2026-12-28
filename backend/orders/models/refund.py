@@ -9,20 +9,51 @@ from common.money import quantize_money
 
 
 class Refund(models.Model):
-    """One refund attempt against an order's captured payment.
+    """[R-1.14] One refund attempt against an order's captured payment.
 
-    ``kind`` records the request (FULL cleared the remaining balance), not the
-    order's resulting state. ``status``:
+    Spec section 1 puts "Payment gateway, refunds, webhooks" in the payments
+    row of the system overview, and the finance operator's job is to
+    "reconcile payments, refunds and financial reports" ([1.31]) - which
+    needs a row per refund: what was returned, why, who returned it and which
+    refund the provider acknowledged.
 
-    * PENDING - committed before the gateway call, so it reserves balance. Past
-      ``reserved_until`` the sweep marks it FAILED ``reservation_expired``.
-    * FAILED - no money moved; ``failure_code`` says why.
-    * PROCESSED - the provider acknowledged it.
+    ``kind`` records the REQUEST, not the order's resulting state: a refund
+    is FULL when it cleared the order's remaining balance (an omitted amount,
+    or an explicit one equal to what was left) and PARTIAL when it left some
+    money still refundable. The order's payment dimension is the derived
+    answer to "what is left", never a field stored here.
 
-    NULL ``reserved_until`` means held indefinitely. ``gateway_attempted_at`` is
-    committed before the call, so a crash cannot leave a row that reads as "no
-    money moved": the sweep marks it ``reconcile_required`` and new refunds stay
-    blocked until reconciliation.
+    ``status`` is the reservation vocabulary, and it has exactly three
+    values:
+
+    * PENDING - a COMMITTED reservation. The row is written and committed
+      before the gateway is called, so its amount reserves refundable
+      balance while the provider call is in flight. A process that dies
+      before settling leaves this value behind as forensic evidence; once
+      ``reserved_until`` passes, the reservation stops reducing the balance
+      and ``sweep_refund_reservations`` records the lapse as FAILED
+      ``reservation_expired`` (the row is never deleted).
+    * FAILED - no money moved. ``failure_code`` explains how the attempt
+      failed; the reservation is released (its row deducts nothing) and the
+      row remains as the attempt's trail.
+    * PROCESSED - the provider acknowledged the refund; the money moved.
+
+    ``failure_code`` explains a FAILED row (a definitive provider refusal or
+    an expired reservation); it is NULL for rows that failed before the field
+    existed and for rows that are not FAILED.
+
+    ``reserved_until`` bounds a PENDING reservation. NULL means the
+    reservation is held indefinitely (legacy or never-expire rows).
+    ``reserved_total`` counts those conservatively; new reservations always
+    set an expiry, and settling (FAILED/PROCESSED) clears it.
+
+    ``gateway_attempted_at`` is durable evidence that a provider call may have
+    been made for this row. It is committed BEFORE the call, so a process that
+    dies after the request left cannot leave a PENDING row that reads as "no
+    money moved": the sweep settles such a row FAILED ``reconcile_required``
+    and admission stays blocked until ``reconcile_refund_attempts`` binds the
+    provider's answer. NULL means no call was attempted for the current
+    reservation.
     """
 
     class Status(models.TextChoices):
@@ -70,8 +101,11 @@ class Refund(models.Model):
         default=Status.PENDING,
     )
 
-    # When a PENDING reservation stops reducing the balance (NULL = never).
-    # Cleared on FAILED/PROCESSED.
+    # When a PENDING reservation stops reducing the order's refundable
+    # balance. NULL means "held indefinitely": legacy rows, and the
+    # conservative default for any row whose expiry was never recorded.
+    # Cleared on the FAILED/PROCESSED transitions, so only active
+    # reservations occupy this index.
     reserved_until = models.DateTimeField(null=True, blank=True)
 
     # task: PR193-delta2 -- exclusive worker claim token for execute_reserved_refund:
@@ -99,8 +133,10 @@ class Refund(models.Model):
     # swept to FAILED reconcile_required, never plain reservation_expired.
     gateway_attempted_at = models.DateTimeField(null=True, blank=True)
 
-    # Set by reconcile_refund_attempts once the provider shows no refund for this
-    # attempt; unblocks admission and is cleared by a new attempt.
+    # Set only by reconcile_refund_attempts after a complete provider listing
+    # showed no refund this attempt could have created. It clears the
+    # admission block for THIS row while keeping the FAILED trail; a new
+    # gateway attempt for the row clears it again.
     reconciled_absent_at = models.DateTimeField(null=True, blank=True)
 
     # SET_NULL, like OrderStatusEvent.actor: deleting a staff account must
@@ -151,7 +187,14 @@ class Refund(models.Model):
 
     @classmethod
     def refunded_total(cls, order):
-        """PROCESSED refunds against ``order``: money that actually moved."""
+        """Money already refunded against ``order``, quantized to 2 dp.
+
+        Only PROCESSED rows count: the provider acknowledged those refunds,
+        so this is exactly the money that moved. PENDING is a reservation,
+        not money moved, and is accounted for separately by
+        :meth:`reserved_total`; FAILED deducts nothing because its
+        reservation was released and no money moved.
+        """
         total = cls.objects.filter(
             order=order,
             status=cls.Status.PROCESSED,
@@ -160,7 +203,16 @@ class Refund(models.Model):
 
     @classmethod
     def reserved_total(cls, order):
-        """Money held by PENDING reservations that have not lapsed."""
+        """Money held by active PENDING reservations against ``order``.
+
+        A reservation counts while it has no expiry (NULL = held
+        indefinitely, the conservative legacy default) or while its expiry
+        is still in the future. A lapsed PENDING row stops reducing the
+        balance and is settled FAILED by
+        ``sweep_refund_reservations``; it is never deleted, so it remains
+        as forensic evidence while its promise no longer competes for the
+        order's money.
+        """
         now = timezone.now()
         total = (
             cls.objects.filter(
@@ -174,10 +226,14 @@ class Refund(models.Model):
 
     @classmethod
     def unresolved_attempts(cls, order, *, now=None, exclude_pk=None):
-        """Attempts that may have moved money and are still unresolved.
+        """Rows whose gateway outcome may have moved money, still unresolved.
 
-        FAILED ``reconcile_required``, or PENDING with attempt evidence and a lapsed
-        reservation, unless absence was verified. Caller holds the Order row lock.
+        Two shapes block a new reservation: a FAILED ``reconcile_required``
+        row, and a PENDING row that carries attempt evidence but whose
+        reservation has lapsed (the sweep has not recorded it yet). A row
+        whose absence was verified at the provider is resolved and blocks
+        nothing. The Order row lock is the caller's concurrency authority, as
+        it is for the balance gate.
         """
         now = now or timezone.now()
         rows = cls.objects.filter(order=order, reconciled_absent_at__isnull=True)

@@ -40,7 +40,9 @@ EDGE_CHECKS = (
 def check_lifecycle_write(order, update_fields):
     """Raise ``ValueError`` if saving ``order`` would make an illegal move.
 
-    Only columns this save writes are judged.
+    Edge guard (#66 slice): only a column this save actually writes is
+    checked; create and self-transition pass. Preconditions run here too on a
+    real status change (writers keep their own pre-checks).
     """
     written = _written_columns(update_fields)
     if not written:
@@ -55,6 +57,8 @@ def check_lifecycle_write(order, update_fields):
         return
     stored = StoredLifecycle(*row)
     before = Lifecycle(*(getattr(stored, name) for name in Lifecycle._fields))
+    # The EFFECTIVE proposed tuple: a written column reads from memory, an
+    # unwritten one from the stored row.
     proposed = Lifecycle(
         *(
             getattr(order if name in written else stored, name)
@@ -64,14 +68,19 @@ def check_lifecycle_write(order, update_fields):
     _check_edges(order, stored, written)
     if proposed.status != before.status:
         _check_preconditions(order, stored, proposed, update_fields)
-    # Only on a change: a legacy row already in a bad combination must stay
-    # editable.
+    # Joint guard on the effective tuple, and only when this save CHANGES it:
+    # an unrelated edit of a legacy row already sitting in a forbidden combo
+    # must keep saving (no new false rejections), while every move INTO one is
+    # refused.
     if proposed != before:
         _check_joint(order, stored, before, proposed, update_fields)
 
 
 def _written_columns(update_fields):
-    """A full save drops payment_status, so it counts only when listed."""
+    """A full save strips payment_status, so it counts as written only when
+    explicitly listed in update_fields; status and fulfilment_status are
+    written by a full save, so an absent update_fields counts for them.
+    """
     if update_fields is None:
         return {"status", "fulfilment_status"}
     return {name for name in Lifecycle._fields if name in update_fields}
@@ -89,7 +98,10 @@ def _check_edges(order, stored, written):
 
 
 def _is_unpaid_cod_cancel(stored, new_status):
-    """An unpaid COD order may cancel before dispatch; the table cannot say so."""
+    """F3: a confirmed but still-unpaid COD order (cod_pending) cancels
+    pre-dispatch; the status table alone cannot say so, and the refund seam
+    refuses COD outright.
+    """
     return (
         stored.status == "confirmed"
         and new_status == "cancelled"
@@ -103,12 +115,18 @@ def _refuse_edge(order, column, old, new):
 
 
 def _check_preconditions(order, stored, proposed, update_fields):
-    """Judge the row as it would be after the save, not as it is now."""
+    """Run preconditions on a real status change, against the PROPOSED row.
+
+    A capture that confirms in the same save is judged as confirmed, never as
+    the held pending shape it is leaving. Writers pre-check and keep their own
+    envelopes; this is the backstop for saves that bypass them.
+    """
     candidate = copy.copy(order)
     candidate.status = proposed.status
     candidate.payment_status = proposed.payment_status
     candidate.fulfilment_status = proposed.fulfilment_status
-    # The shipping checks read payment_method: trust memory only if written.
+    # payment_method is not lifecycle, but the COD branch of the shipped checks
+    # reads it: trust memory only when the save writes it, else the stored row.
     if update_fields is None or "payment_method" in update_fields:
         candidate.payment_method = order.payment_method
     else:
@@ -135,9 +153,11 @@ def _check_joint(order, stored, before, proposed, update_fields):
 
 
 def _records_late_held_capture(order, stored, update_fields):
-    """True only for the save that newly sets the held marker with its capture.
+    """The held-capture exemption is the bind's OWN save.
 
-    A marker left by an earlier save must never exempt a later capture.
+    It NEWLY sets the held marker while recording the capture (payment_status
+    -> captured). A marker an earlier save left behind must never arm a later
+    capture, even when re-listed in update_fields.
     """
     return (
         order.held_for_refund_at is not None

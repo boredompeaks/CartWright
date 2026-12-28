@@ -2,12 +2,28 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
-# A customer's refund request is not a ``Refund``: a PENDING Refund is a money
-# reservation, a pending request only awaits a staff decision.
+# ==================================
+# [SPEC-E-01] the customer refund-request lifecycle
+# ==================================
+#
+# A customer request is a different lifecycle from ``Refund`` above, and it is
+# deliberately a separate table rather than a new status on that one. A
+# ``Refund`` PENDING row is the first phase of the two-phase writer: a
+# reservation committed before the gateway call, which then runs outside any
+# transaction before settlement in its own atomic block. A customer request
+# pending means "the customer asked and a staff member has not decided yet".
+# Loading both meanings onto one row would make the refund writer's
+# concurrency authority ambiguous and would let a request masquerade as money
+# already moving. Approval is E-02, which is the only seam allowed to call the
+# gateway and write a ``Refund``.
 
 
 class RefundRequestStatus(models.TextChoices):
-    """Module level so the partial unique index can use it."""
+    """The decision vocabulary for a customer's refund request.
+
+    Module level so the partial unique index below can be built before the
+    model class exists; the model aliases it as ``RefundRequest.Status``.
+    """
 
     PENDING = "pending", "Pending"
     APPROVED = "approved", "Approved"
@@ -18,9 +34,12 @@ REFUND_REQUEST_STATUS_CHOICES = RefundRequestStatus.choices
 
 
 class RefundRequest(models.Model):
-    """A customer's ask for a refund; it moves no money.
+    """One customer's request for a refund on an order.
 
-    ``items`` holds order-item ids (empty = whole order), validated at the view.
+    The row is the ASK, never the money: filing one writes no ``Refund`` and
+    moves no ``payment_status``. ``requester`` and ``decided_by`` are SET_NULL
+    so deleting an account cannot erase the financial trail, and ``items``
+    holds order-item ids (empty = the whole order), validated at the view.
     """
 
     Status = RefundRequestStatus

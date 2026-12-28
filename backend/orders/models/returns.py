@@ -8,7 +8,12 @@ from .refund import Refund
 
 
 class ReturnStatus(models.TextChoices):
-    """Module level so the transition table and partial index can use it."""
+    """The return dimension's vocabulary, as a choices enum.
+
+    Module level because the machine table and the partial unique index are
+    built from these values before the model class exists; the model aliases it
+    as ``ReturnRequest.Status``.
+    """
 
     REQUESTED = "requested", "Requested"
     APPROVED = "approved", "Approved"
@@ -34,7 +39,12 @@ RETURN_ALLOWED_TRANSITIONS = {
 
 
 def return_transition_allowed(old_status, new_status):
-    """Like ``orders.state.transition_allowed``, for the return machine."""
+    """Whether a return request may move from ``old_status`` to ``new_status``.
+
+    Mirrors ``orders.state.transition_allowed``, including its self-transition
+    replay rule; separate so the audited order machine cannot acquire a
+    return's vocabulary.
+    """
     return new_status == old_status or new_status in RETURN_ALLOWED_TRANSITIONS.get(
         old_status, set()
     )
@@ -51,13 +61,25 @@ RETURN_OPEN_STATUSES = (
 
 
 def _allowed_from(status):
-    """The allowed next statuses as text, shared by model and admin errors."""
+    """The statuses ``status`` may move to, as one human-readable clause.
+
+    One formatter for both refusal messages (the save guard and the admin
+    form), so the operator is never told two different things. ``"nothing"``
+    rather than an empty string for a terminal status.
+    """
     allowed = ", ".join(sorted(RETURN_ALLOWED_TRANSITIONS.get(status, set())))
     return allowed or "nothing"
 
 
 def _reject_oversized_value(model, field_name, value):
-    """Refuse a string wider than its column (SQLite would accept it)."""
+    """Raise when ``value`` is a string wider than the column it is written to.
+
+    A per-app copy of ``shipping.models._reject_oversized``: SQLite does not
+    enforce a ``varchar(n)`` width while Postgres raises ``DataError``, so an
+    over-length save would pass the suite and 500 in production. The bound is
+    read off the field so it cannot drift from the schema; only ``str`` is
+    measured.
+    """
     max_length = getattr(model._meta.get_field(field_name), "max_length", None)
     if max_length is None or not isinstance(value, str):
         return
@@ -68,7 +90,12 @@ def _reject_oversized_value(model, field_name, value):
 
 
 def _reject_oversized_return_values(instance):
-    """Width-check every bounded column."""
+    """Apply :func:`_reject_oversized_value` to every bounded column.
+
+    Called from ``ReturnRequest.save``, the write boundary the admin form
+    funnels into; the queryset paths that bypass ``save`` are covered by the
+    same helper in ``ReturnRequestQuerySet``.
+    """
     for field in type(instance)._meta.concrete_fields:
         if not isinstance(field, models.CharField):
             continue
@@ -78,9 +105,11 @@ def _reject_oversized_return_values(instance):
 
 
 class ReturnRequestQuerySet(models.QuerySet):
-    """Refuse status moves through bulk writes.
+    """A ``ReturnRequest`` queryset that will not move a status behind the machine.
 
-    ``bulk_create()`` is not width-checked.
+    ``update()`` and ``bulk_update()`` never reach the admin's checked writer,
+    so both are refused; the width gate rides those two paths but NOT
+    ``bulk_create()``, an ORM-only gap documented rather than gated.
     """
 
     def update(self, **kwargs):
@@ -104,7 +133,13 @@ class ReturnRequestQuerySet(models.QuerySet):
         return super().update(**kwargs)
 
     def bulk_update(self, objs, fields, batch_size=None):
-        """Same refusals as ``update``, raised before Django opens a transaction."""
+        """Refuse a status move here too, and width-gate the rest.
+
+        Also refused here (not just in ``update``) because the internal route is
+        a Django implementation detail, and Django wraps the operation in
+        ``transaction.atomic(savepoint=False)``, so raising before the block
+        opens keeps the refusal recoverable.
+        """
         fields = list(fields)
         if "status" in fields:
             raise ValueError(
@@ -128,9 +163,15 @@ class ReturnRequestQuerySet(models.QuerySet):
 
 
 class ReturnRequest(models.Model):
-    """A customer's ask to return an order.
+    """One customer's request to send an order back.
 
-    Filing moves no money; approval refunds through :mod:`orders.returns`.
+    The ASK moves no money: it creates no ``Refund``, changes no
+    ``payment_status`` and touches no ``total_amount``. Approval is a
+    staff decision and the one move that issues a refund through
+    :mod:`orders.refunds` (see :mod:`orders.returns`); the request itself
+    never does. Ownership is read off the order rather than stored twice,
+    and guest requests are deliberately not offered (the spec routes
+    returns under the account section).
     """
 
     class ReasonCode(models.TextChoices):
@@ -154,7 +195,10 @@ class ReturnRequest(models.Model):
         related_name="return_requests",
     )
 
-    # The refund issued on approval; NULL until then and for uncaptured orders.
+    # The refund the approval issued through the refund seam, once one has
+    # been issued. NULL while the request is unapproved, and for an order
+    # whose money never reached the gateway (COD / uncaptured). SET_NULL so
+    # removing a refund row cannot erase the return's own history.
     refund = models.ForeignKey(
         Refund,
         on_delete=models.SET_NULL,
@@ -183,8 +227,15 @@ class ReturnRequest(models.Model):
         default="",
     )
 
-    # delivered_at snapshots the order's delivery time at filing (anchors the
-    # return window); received_at is the warehouse receipt. Each written once.
+    # The two return stamps. There is no return status-event trail to derive
+    # them from (only created_at/updated_at exist), so they are columns:
+    # ``delivered_at`` snapshots the ORDER's delivered_at at filing (the
+    # delivery instant the return window anchors on; NULL when the goods
+    # never arrived) and ``received_at`` is stamped by the ->received
+    # transition hook in orders.returns. Distinct events, distinct stamps:
+    # the warehouse receipt must never be read as the customer's delivery,
+    # or vice versa. Each is written once and immutable afterwards (the
+    # save guard below, and the queryset refuses both outright).
     delivered_at = models.DateTimeField(null=True, blank=True)
     received_at = models.DateTimeField(null=True, blank=True)
 
@@ -197,7 +248,10 @@ class ReturnRequest(models.Model):
         verbose_name = "return request"
         verbose_name_plural = "return requests"
         constraints = [
-            # One open request per order, enforced by the database.
+            # One live request per order: the writer probes under the Order
+            # lock, and this partial index makes the second INSERT raise
+            # IntegrityError. Scoped to open statuses so a closed request
+            # releases the order.
             models.UniqueConstraint(
                 fields=["order"],
                 condition=Q(status__in=RETURN_OPEN_STATUSES),
@@ -208,7 +262,15 @@ class ReturnRequest(models.Model):
     objects = ReturnRequestQuerySet.as_manager()
 
     def save(self, *args, **kwargs):
-        """Backstop for width and status-edge rules on direct ORM writes."""
+        """Refuse a width violation and an illegal status edge, then write.
+
+        The width guard catches direct ORM writes SQLite would accept and
+        Postgres would reject; the edge guard makes "no illegal transition" a
+        property of the model. Neither is a lock - the admin form's
+        ``select_for_update()`` is the critical section and this is the
+        backstop; bulk paths that never reach ``save`` are refused in
+        ``ReturnRequestQuerySet``.
+        """
         _reject_oversized_return_values(self)
         if self._state.adding:
             # PR182-delta1: stamps are lifecycle-written; a stamp carried by
@@ -269,7 +331,15 @@ class ReturnRequest(models.Model):
 
 
 def _validate_return_line(line):
-    """Backstop for direct ORM writes: right order, positive, within ordered."""
+    """The quantity invariants for one return line, as write-time guards.
+
+    The line's item must belong to the return's order, the quantity must be
+    positive, and the cumulative quantity returned for that item across
+    every non-rejected return of the order (a rejected request returned
+    nothing) must not exceed what was ordered. The API seam validates
+    first and answers 400; this guard is the backstop for direct ORM
+    writes, mirroring ``ReturnRequest.save``.
+    """
 
     def refuse(message):
         raise ValueError(message)
@@ -307,7 +377,15 @@ def _validate_return_line(line):
 
 
 class ReturnRequestLine(models.Model):
-    """A returned quantity of one order line; moves no money or stock."""
+    """One order line's returned quantity within a return request.
+
+    A return may name a subset of the order's lines (a partial return) or
+    every line at its ordered quantity (a full return); a legacy return
+    filed before this model has no lines at all, which reads as an empty
+    list - never as an implied full return. The approval refund consumes
+    these quantities where the refund seam needs an amount (see
+    ``orders.returns``); the line itself moves no money and no stock.
+    """
 
     return_request = models.ForeignKey(
         ReturnRequest,

@@ -2,5 +2,10 @@ from django.conf import settings
 
 
 def default_currency():
-    """Currency for new money rows; callable so DEFAULT_CURRENCY can be retuned."""
+    """Store-config-driven currency for new money-bearing rows.
+
+    A callable default so a deployment can retune DEFAULT_CURRENCY without a
+    code change; the 0008 backfill stamps existing rows with 'INR', so
+    migrations stay deterministic.
+    """
     return settings.DEFAULT_CURRENCY

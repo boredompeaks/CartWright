@@ -6,10 +6,14 @@ from .order import Order
 
 
 class OrderStatusEvent(models.Model):
-    """One immutable row per status transition, written in the same transaction.
+    """One immutable row per status transition.
 
-    ``from_status`` is NULL only on creation; ``actor`` is SET_NULL so deleting a
-    user never cascades into the trail.
+    Every transition appends exactly one row in the same transaction
+    (rollback-together); the save guard rejects any re-save and the admin is
+    view-only, so no code path rewrites history. ``actor`` is SET_NULL so
+    deleting a user never cascades into the audit trail, and ``from_status`` is
+    NULL only for creation events. This is the transition trail; the
+    privileged-action LogEntry trail complements it, never replaces it.
     """
 
     order = models.ForeignKey(

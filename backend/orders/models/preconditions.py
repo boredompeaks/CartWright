@@ -11,12 +11,17 @@ from ..state import (
     register_transition_preconditions,
 )
 
+# The machine stays dependency-free, so the ORM-backed precondition callables
+# live here and register into its extension hook at import; each returns a list
+# of failure reasons (empty = met).
+
 
 def _sale_committed(order):
-    """A CONVERTED hold or a SALE stock movement for this order.
-
-    A movement's note is display only and never read as evidence.
-    """
+    """Whether a sale was ever committed for ``order``: a CONVERTED hold or a
+    SALE stock movement whose order FK is this order. Either is the ledger
+    evidence the capture writers leave; a RELEASED hold with no SALE movement
+    is a refused sale, not a sold order. The movement note is display only
+    and is never read as evidence (#66 slice)."""
     if order.stock_reservations.filter(
         status=StockReservation.Status.CONVERTED
     ).exists():
@@ -29,8 +34,10 @@ def _sale_committed(order):
 
 
 def _is_held_for_refund(order):
-    # Pending with captured money is held by construction; later, the retained
-    # held_for_refund_at stamp is the evidence.
+    # PR162-delta1: pending+captured-money is held by construction (sale
+    # writers confirm atomically); past pending, the retained
+    # held_for_refund_at stamp is the evidence. Audit detail is display
+    # only and is never read here (#66 slice).
     if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
         return False
     if order.status == "pending":
@@ -39,7 +46,14 @@ def _is_held_for_refund(order):
 
 
 def _require_not_held_for_refund(order):
-    """Refuse confirming a held order, including one already auto-refunded."""
+    """PR162-delta1: fulfilment starts pending->confirmed, so the held gate
+    must refuse there too, not only at shipped (by then the row is confirmed).
+
+    #86/#193 auto-refund: a fully refunded hold leaves the captured-money
+    statuses, so `_is_held_for_refund` stops seeing it; the retained held
+    stamp plus no-sale evidence still refuses confirmation. Cancellation
+    guards keep using `_is_held_for_refund` unchanged.
+    """
     if _is_held_for_refund(order):
         return ["payment is held for refund and cannot be fulfilled"]
     if order.held_for_refund_at is not None and not _sale_committed(order):
@@ -48,11 +62,25 @@ def _require_not_held_for_refund(order):
 
 
 def _require_captured_payment(order):
-    """Ship only once the money is real.
+    """Ship only after the money is real: a shipped order whose payment later
+    fails is un-reconcilable.
 
-    COD ships only from ``cod_pending``. ``partially_refunded`` may still ship.
-    A held capture (money taken, no sale committed) is refund-only.
-    """
+    ``partially_refunded`` is real money too (the Refund row is what
+    reconciliation reads) so the remainder may ship; refusing it would strand
+    paid-for inventory with no operator route out. COD is paid at/after
+    delivery, so it waives the capture and ships on the items check alone.
+
+    A HELD capture (#158) also reads as captured money - captured dimension,
+    bound gateway id, ``paid_at`` - but no sale was committed, so the money
+    is refund-only: shipping would send goods for a charge that must be
+    returned. Rows real capture writers sold carry a SALE movement or a
+    CONVERTED hold; legacy captured rows without the bound-id/``paid_at``
+    stamp are not the held shape and keep shipping as before.
+
+    F3 replaced the blanket COD waiver: a COD order ships only from the
+    honest money state ``cod_pending`` (cash promised, not yet collected),
+    so a mislabelled pending/cod_collected/cod_refused COD row fails here
+    with a named reason instead of shipping on the method label alone."""
     if order.payment_method == PAYMENT_METHOD_COD:
         if order.payment_status != "cod_pending":
             return [

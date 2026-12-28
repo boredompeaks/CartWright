@@ -8,6 +8,8 @@ from django.utils import timezone
 
 from common.money import quantize_money
 
+# Named imports: a plain ``from .. import state`` would be shadowed inside the
+# Order class body by its address ``state`` field.
 from ..state import (
     FULFILMENT_STATUS_CHOICES,
     PAYMENT_METHOD_CHOICES,
@@ -28,7 +30,9 @@ from .lifecycle_guard import check_lifecycle_write
 from .payment_event import PaymentEvent
 from .refund import Refund
 
-# Queryset writes cannot run the state machine, so they are refused.
+# The three lifecycle columns a queryset write cannot machine-check (#66
+# slice): refused in update()/bulk_update(); instance save() edge-checks
+# all three against the stored row.
 ORDER_QS_REFUSED_COLUMNS = ("status", "payment_status", "fulfilment_status")
 
 
@@ -65,8 +69,10 @@ TaxComponent = namedtuple("TaxComponent", "tax_kind rate amount currency")
 class Order(ExcludedFieldBaseline, models.Model):
     """A checkout-created purchase.
 
-    ``id`` is the internal key, ``order_number`` the customer reference. A row is
-    an account order or a guest order, never both (see Meta constraints).
+    The sequential ``id`` stays the internal key while ``order_number`` is the
+    customer-facing reference (a guest checkout keys on it plus
+    ``guest_token``). A row is EITHER an account order or a guest order, never
+    a hybrid, and the Meta constraints below make that a database fact.
     """
 
     # Single-sourced in orders.state; kept for existing consumers.
@@ -84,8 +90,13 @@ class Order(ExcludedFieldBaseline, models.Model):
         unique=True,
     )
 
-    # Nullable for guest checkout. PROTECT: an order is a financial record, so
-    # erasing a person deidentifies the account and keeps the order.
+    # [R-1.13] SPEC-1-B04: nullable because a guest checks out without an
+    # account (spec line 74). PROTECT, never CASCADE: an order is a financial
+    # record under docs/retention.md, so erasing the person must deidentify
+    # the account row and keep the order (with its payments and refunds) the
+    # tax and dispute windows require. Deleting an account that owns an order
+    # is refused rather than silently destroying the sale; a guest row has no
+    # account to protect.
     user = models.ForeignKey(
         User,
         on_delete=models.PROTECT,
@@ -102,9 +113,13 @@ class Order(ExcludedFieldBaseline, models.Model):
         default="",
     )
 
-    # A guest's only read credential: unguessable, unique, NULL for account
-    # orders. Disclosed only by the minting checkout and a claim response; never
-    # in URLs, logs, email or default serializer reads.
+    # The guest's retrieval credential: possession is the ONLY authorization to
+    # read a guest order (there is no session to check), so it must be
+    # unguessable and globally unique - two orders sharing a token would make
+    # the lookup ambiguous. NULL for account orders, so the unique index stays
+    # safe. Disclosed ONLY in the minting checkout 201 and, after a claim-code
+    # recovery (#82, GuestClaimCode), once in the claim response that rotates
+    # it; never in a URL, a log line, an email or a default serializer read.
     guest_token = models.CharField(
         max_length=64,
         null=True,
@@ -339,11 +354,19 @@ class Order(ExcludedFieldBaseline, models.Model):
         return self.user.email
 
     def stamp_fulfilment_event(self, status, *, now=None):
-        """Stamp the event columns a fulfilment move completes.
+        """Stamp the business-event columns a fulfilment move completes.
 
-        ``shipped`` stamps shipped_at and fulfilled_at, ``delivered`` stamps
-        delivered_at (the return window's anchor). Written once; returns the names
-        stamped so an ``update_fields`` writer can persist them.
+        ``shipped`` is the moment the order leaves the store, so it stamps
+        both ``shipped_at`` (the dispatch event) and ``fulfilled_at`` (the
+        order is now fulfilled); ``delivered`` stamps ``delivered_at``.
+        Each column is written once: a set event time is never mutated, so
+        replaying a transition or re-saving an already-shipped order keeps
+        the original instant. Returns the field names that were stamped, so
+        an ``update_fields`` writer can persist exactly the new values.
+
+        This is the writer the return window relies on: the window is
+        anchored on ``delivered_at``, which stays NULL until the delivery
+        transition really happens.
         """
         field_names = {
             "shipped": ("shipped_at", "fulfilled_at"),
@@ -360,7 +383,16 @@ class Order(ExcludedFieldBaseline, models.Model):
         return stamped
 
     def _preserve_committed_timestamps(self, update_fields):
-        """Keep a stale instance's NULL from erasing a committed event stamp."""
+        """Restore event stamps a stale instance would otherwise erase.
+
+        Writers load an Order, another writer commits the event (stamping
+        its column), then the stale instance saves: its loaded NULL would
+        overwrite the committed stamp and the return window would lose the
+        delivery instant. When this save writes a timestamp column (a full
+        save, or the column is in ``update_fields``), a committed non-NULL
+        value wins over the instance's NULL. Columns this save does not
+        write are left alone entirely.
+        """
         if update_fields is not None and not any(
             field_name in update_fields for field_name in ORDER_EVENT_TIMESTAMP_FIELDS
         ):
@@ -384,8 +416,16 @@ class Order(ExcludedFieldBaseline, models.Model):
     def save(self, *args, **kwargs):
         """Guard the lifecycle, stamp fulfilment events, keep committed values.
 
-        This is the single writer of event stamps, because delivery has many
-        callers (admin, bulk action, fulfil API, shipment lifecycle).
+        The delivery writers are many (admin change form, bulk action, the
+        fulfil API and the shipment lifecycle), so the timestamp writer lives
+        here: any real status change to ``shipped`` or ``delivered`` stamps
+        the event columns before the row is written. ``update_fields`` writers
+        get the stamped columns appended, so the event time cannot be lost.
+        A create, a self-save and a queryset ``update`` write no event; a
+        legacy row whose status changes through a non-status save is not
+        retroactively stamped. ``stamp_fulfilment_event`` keeps every stamp
+        immutable once set, and ``_preserve_committed_timestamps`` stops a
+        stale instance from erasing a stamp another writer committed.
         """
         update_fields = kwargs.get("update_fields")
         adding = self._state.adding
@@ -398,6 +438,8 @@ class Order(ExcludedFieldBaseline, models.Model):
             self._preserve_committed_timestamps(kwargs.get("update_fields"))
             if update_fields is None:
                 self._restore_committed_guest_token()
+                # task: PR178-delta4 -- mutated excluded fields raised above;
+                # unmutated (stale/deferred) ones are stripped here.
                 if not self._state.adding:
                     kwargs["update_fields"] = self._full_save_fields()
         result = super().save(*args, **kwargs)
@@ -432,8 +474,12 @@ class Order(ExcludedFieldBaseline, models.Model):
             save_kwargs["update_fields"] = set(update_fields) | set(stamped)
 
     def _restore_committed_guest_token(self):
-        # A claim rotates the token with a queryset update; a stale full save
-        # must not revive the revoked one.
+        # A full save must not resurrect a superseded guest token: the claim
+        # rotation (#82) writes via queryset update, so a stale instance (the
+        # admin form loaded before the claim) carrying the pre-rotation token
+        # would otherwise revive the revoked credential and kill its
+        # replacement. Explicit update_fields=["guest_token"] writes stay
+        # deliberate.
         committed = (
             type(self)
             ._default_manager.filter(pk=self.pk)
@@ -472,10 +518,25 @@ class Order(ExcludedFieldBaseline, models.Model):
 
     @property
     def refundable_remaining(self):
-        """Money still refundable: total_amount less processed and reserved refunds.
+        """Money still refundable against this order's captured payment.
 
-        ``total_amount`` is the captured amount (there is no Payment model). FAILED
-        and lapsed PENDING rows deduct nothing.
+        The ceiling is ``total_amount``: no Payment model exists in this
+        schema, so an order's captured amount IS its total, and the refund
+        writer only ever runs once ``payment_status`` says the payment was
+        captured. Two deductions, and they are the whole refund vocabulary:
+
+        * ``refunded_total`` - PROCESSED rows, money the provider moved;
+        * ``reserved_total`` - active PENDING reservations, money an
+          in-flight (or crashed, unexpired) gateway call has already
+          promised, which must not be promised a second time.
+
+        A FAILED row deducts nothing (the provider did not move money and
+        its reservation is released), and a PENDING row past
+        ``reserved_until`` deducts nothing either (the reservation lapsed;
+        the row remains forensic). Quantized on both sides, so the balance
+        is a 2-dp money Decimal and never a carry-over of extra decimal
+        places (conventions.md money rule, same as every other amount in
+        this file).
         """
         return (
             quantize_money(self.total_amount)
