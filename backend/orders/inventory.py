@@ -75,7 +75,7 @@ def coupon_hold_cutoff():
 
 
 def _pending_coupon_holds(coupon):
-    """Unpaid, uncancelled orders holding the coupon."""
+    """Unpaid orders holding the coupon; a cancelled COD row stays cod_pending."""
     return (
         Order.objects.filter(coupon_id=coupon.pk)
         .exclude(status="cancelled")
@@ -478,7 +478,8 @@ def commit_order_sale(order, *, actor=None, session_key=None):
 def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     """Record a captured payment that cannot be fulfilled, for automatic refund.
 
-    Releases the holds and sells nothing.
+    Releases the holds and sells nothing. Call inside the caller's atomic block
+    with the order row locked; mutates ``order``. This is its only writer.
     """
     order.payment_status = PAYMENT_CAPTURED
     order.razorpay_payment_id = gateway_payment_id
@@ -505,8 +506,8 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     )
 
     _reconcile_recorded_refunds(order, gateway_payment_id)
-    # Emit before reconciling: on_commit runs in order, so the refund intent
-    # is recorded even if the reconcile deadlocks.
+    # Register this emit before the _reconcile_after_commit hook below: on_commit
+    # runs in order, so the refund intent survives a deadlocked reconcile.
     emit(
         PAYMENT_CAPTURE_HELD,
         LifecycleEvent(
