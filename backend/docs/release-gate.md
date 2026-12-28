@@ -32,8 +32,8 @@ multi-variant lines #198, available-to-sell at reservation #141
 (`backend/tests/test_e2e_concurrency.py` `ReservationRaceTests` /
 `CaptureRaceTests`), held captures bind for refund #162, held-not-fulfillable
 #172. Block: #86 is still OPEN — compensation exists but is flag-gated OFF by
-default (`PAYMENT_HELD_CAPTURE_AUTO_REFUND`, `backend/config/settings.py:607`,
-pinned by `test_flag_default_is_false_and_env_name_is_pinned` in
+default (`PAYMENT_HELD_CAPTURE_AUTO_REFUND`, `backend/config/settings/payments.py`,
+pinned by `test_flag_default_is_false` in
 `backend/orders/tests_held_auto_refund.py`, #193) and `reconcile_payments` is a
 read-only detector. With the default flag, a captured-but-refused payment does
 not reach `refunded` automatically. The manual route is
