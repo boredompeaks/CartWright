@@ -11,6 +11,7 @@ from ..models import Coupon
 
 @admin.register(Coupon)
 class CouponAdmin(RoleAwareModelAdmin):
+    # No read-only split in the map, so every permission rides discounts.write.
     capability_map = {
         "view": "discounts.write",
         "add": "discounts.write",
@@ -34,8 +35,10 @@ class CouponAdmin(RoleAwareModelAdmin):
     search_fields = ("code",)
     readonly_fields = ("used_count",)
 
-    # The old value is read from the database: save_form already changed obj.
     def save_model(self, request, obj, form, change):
+        """Audit the before and after of an edit. The old value is read from
+        the database because save_form has already changed obj.
+        """
         if not change:
             return
         stored = (
@@ -56,6 +59,8 @@ class CouponAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Usage")
     def usage_display(self, obj):
+        # wt38-delta1 (#236): counter plus capped COD redemptions, so a limit
+        # raise is judged against effective use.
         committed = coupon_committed_uses(obj)
         if obj.usage_limit is None:
             return f"{committed} / ∞"

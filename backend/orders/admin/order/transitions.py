@@ -28,8 +28,10 @@ def cancel_blocker(order):
     return None
 
 
-# Callers run these inside the transaction that persists the transition.
 def _append_status_event(order, *, from_status, to_status, actor, trigger):
+    """One immutable audit row per transition. Call inside the transaction that
+    persists the transition, so both commit or roll back together.
+    """
     return OrderStatusEvent.objects.create(
         order=order,
         from_status=from_status,
@@ -40,6 +42,10 @@ def _append_status_event(order, *, from_status, to_status, actor, trigger):
 
 
 def release_stock_holds(order):
+    """Return units to sale now rather than at the TTL sweep.
+
+    Runs in the cancelling transaction; already-released holds are untouched.
+    """
     order.stock_reservations.filter(status=StockReservation.Status.ACTIVE).update(
         status=StockReservation.Status.RELEASED
     )
@@ -57,10 +63,12 @@ def apply_bulk_status(order, new_status, *, actor):
     # auto_now columns are only written when listed.
     update_fields = ["status", "fulfilment_status", "updated_at"]
     cancelling = new_status == "cancelled"
+    # Never overwrite a set event time.
     if cancelling:
         order.cancelled_at = order.cancelled_at or timezone.now()
         update_fields.append("cancelled_at")
     order.save(update_fields=update_fields)
     if cancelling:
         release_stock_holds(order)
+    # Same atomic block as the write; skipped rows never get here.
     notify_transition(order, previous_status, new_status)

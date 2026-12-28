@@ -50,7 +50,7 @@ class RefundAdmin(RoleAwareModelAdmin):
     )
 
     def has_add_permission(self, request):
-        return False
+        return False  # issued by the refund seam, never hand-written
 
     def has_delete_permission(self, request, obj=None):
-        return False
+        return False  # money that moved is never deleted

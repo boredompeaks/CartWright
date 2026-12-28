@@ -17,6 +17,8 @@ class CsvExportMixin:
             writer.writerow(
                 [
                     order.id,
+                    # customer_name resolves a guest's email, so guest orders
+                    # cannot raise.
                     order.customer_name,
                     order.status,
                     order.total_amount,

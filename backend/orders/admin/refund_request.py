@@ -13,13 +13,16 @@ from common.admin import (
 from .. import refunds as refunds_core
 from ..models import Order, Refund, RefundRequest
 from ..tax import REQUEST_KEY_PREFIX
+
+# Amounts are derived beside the customer seam that writes items, so the two
+# cannot read the list differently.
 from ..views.refund import refund_request_amount
 
 logger = logging.getLogger("orders.admin")
 
 
 class RefundRequestDecisionNoteForm(ConfirmationNoteForm):
-    """A refund decision must explain itself, so the note is required here."""
+    """The note is required here only: a refund decision must explain itself."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -32,8 +35,9 @@ class RefundRequestDecisionNoteForm(ConfirmationNoteForm):
 class RefundRequestAdmin(RoleAwareModelAdmin):
     """The staff decision on a customer's refund request.
 
-    Money moves only through the shared refund writer; a refusal or gateway
-    failure leaves the request pending.
+    The ask is never money. Approval turns it into money only through the shared
+    refund writer; a refusal or gateway failure leaves the request pending with no
+    partial state.
     """
 
     capability_map = {
@@ -78,13 +82,14 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Items")
     def item_count(self, refund_request):
+        # An empty list means the whole order, so "0" would misread the ask.
         return len(refund_request.items) if refund_request.items else "All"
 
     def has_add_permission(self, request):
-        return False
+        return False  # asked for by the customer, never hand-written
 
     def has_delete_permission(self, request, obj=None):
-        return False
+        return False  # the decision trail is never erased
 
     def confirmation_reason_form(self, action_name, data=None):
         if action_name not in self.confirmation_reason_actions:
@@ -103,6 +108,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
 
     @admin.action(description="Approve selected refund requests")
     def approve_requests(self, request, queryset):
+        """One note covers the selection and is recorded on every refund."""
         note = self._required_note(request, "approve_requests")
         if not note:
             return
@@ -158,7 +164,13 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
         return locked
 
     def _approve_refund_request(self, request, refund_request, note):
-        """Decide under lock, release, then refund; approve only once settled."""
+        """Decide under lock, release, then refund; approve only once settled.
+
+        No lock is held over the gateway call. The refund writer commits its
+        PENDING reservation before calling out, and runs on_settled in a SAVEPOINT
+        of the settlement, so a gateway failure keeps the FAILED refund row and
+        the pending request, and a hook failure rolls back only the hook.
+        """
         # Lock order then request, as customer filing does, to avoid deadlock.
         with transaction.atomic():
             order = Order.objects.select_for_update().get(pk=refund_request.order_id)
@@ -168,7 +180,8 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             amount = refund_request_amount(order, locked.items)
 
         on_settled = self._approval_recorder(request, locked.pk, order.pk, note)
-        # A per-request key makes a retry replay the refund, not pay twice.
+        # Deterministic per request: a retry after a crash, or a request
+        # re-opened by hand, replays the refund instead of paying twice.
         receipt = refunds_core.issue_refund(
             request,
             order_id=order.pk,
@@ -178,6 +191,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             source="admin",
             on_settled=on_settled,
         )
+        # PR193-delta4: never approve on an unprocessed receipt.
         if receipt.refund.status != Refund.Status.PROCESSED:
             raise refunds_core.RefundGatewayError(
                 "Refund could not be completed; operator review required."
@@ -203,6 +217,9 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
                     request_pk,
                 )
                 return
+            # [6.12.6] the request's half of the audit trail; issue_refund records
+            # the money's half. The settle path and the replay path each contain a
+            # failure here and log it.
             self.log_change(
                 request,
                 RefundRequest.objects.get(pk=request_pk),

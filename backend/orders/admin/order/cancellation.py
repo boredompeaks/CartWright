@@ -24,6 +24,7 @@ _UNCHANGED_REASONS = {
 
 
 def _confirmation_row(order, blocker):
+    # Only a non-pending order may be "paid", and a cancelled one is not.
     if blocker is None:
         outcome = "cancelled"
     elif order.status == "cancelled":
@@ -50,6 +51,7 @@ class CancellationMixin:
             return {}
         orders = [(order, cancel_blocker(order)) for order in objects]
         cancelable = [order for order, blocker in orders if blocker is None]
+        # Money stays Decimal; the currency is a setting, so list what is there.
         total = quantize_money(
             sum((order.total_amount for order in cancelable), Decimal("0")),
             settings.DEFAULT_CURRENCY,
@@ -79,7 +81,9 @@ class CancellationMixin:
         queued_skipped = 0
         if unpaid_pks:
             with transaction.atomic():
-                # Re-checked under the row lock: a paid order is never cancelled.
+                # Re-check under the row lock: a row that flipped to confirmed is
+                # paid now. T-20261210-006: captured money on a pending order goes
+                # through the refund seam. #166: so does a queued capture.
                 for order in self._locked_orders(queryset, unpaid_pks):
                     blocker = cancel_blocker(order)
                     if blocker == CAPTURE_QUEUED:
@@ -93,6 +97,7 @@ class CancellationMixin:
     def _report_cancellation(self, request, queryset, cancelled_pks, queued_skipped):
         count = len(cancelled_pks)
         paid_skipped = queryset.count() - count - queued_skipped
+        # Only rows actually cancelled get a history entry.
         if count:
             self.log_bulk_action(
                 request,

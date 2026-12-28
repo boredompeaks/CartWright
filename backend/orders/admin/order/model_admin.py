@@ -4,6 +4,8 @@ from django.utils import timezone
 
 from common.admin import RoleAwareModelAdmin
 from common.saved_filters import SavedFilterMixin
+
+# Called through the module so tests can patch cancel_shipment_booking.
 from shipping import lifecycle as shipping_lifecycle
 
 from ...events import notify_transition
@@ -32,6 +34,8 @@ _REFUND_ROUTE = "POST /api/v1/admin/orders/<id>/refund/"
 def _status_change_refusal(order, old):
     """Why the admin may not move ``order`` from ``old`` to its new status."""
     new = order.status
+    # T-20261210-006: captured money on a pending order returns through the
+    # refund seam, as at the API door.
     if (
         old == "pending"
         and new == "cancelled"
@@ -41,7 +45,9 @@ def _status_change_refusal(order, old):
             "cannot cancel — a captured payment is held against this order. "
             f"Issue a refund via {_REFUND_ROUTE}."
         )
-    # Any cancel would strand a charge that is queued but not yet applied.
+    # #166: a queued capture is charged but unapplied; cancelling strands it with
+    # no refund path. Every cancel door refuses here because Order.save refuses
+    # too, and its ValueError would be a 500.
     if old != "cancelled" and new == "cancelled" and order.has_queued_capture():
         return (
             "cannot cancel — a captured payment is queued against this order "
@@ -56,6 +62,7 @@ def _status_change_refusal(order, old):
             else ""
         )
         return f"cannot move from '{old}' to '{new}'. Allowed from '{old}': {allowed}. {hint}"
+    # The edge existing is not enough; the row must also qualify.
     reasons = precondition_failures(order, new)
     if reasons:
         return f"cannot move to '{new}' — " + "; ".join(reasons) + "."
@@ -75,6 +82,9 @@ class OrderAdmin(
 ):
     """Orders come from checkout, so the admin never adds or deletes them."""
 
+    # Least privilege: support fulfils and cancels, finance reads. No add or
+    # delete: orders originate from checkout and a hard delete would bypass the
+    # status flow.
     capability_map = {
         "view": "orders.read",
         "add": None,
@@ -87,9 +97,12 @@ class OrderAdmin(
         "mark_delivered": "orders.fulfill",
         "cancel_pending": "orders.cancel",
         "export_csv": "orders.read",
+        # Finance's call: hidden from support and refused if POSTed directly.
         "issue_refund": "refunds.create",
     }
     confirmation_required_actions = frozenset({"cancel_pending"})
+    # Mirrors AdjustStockForm: the cancellation is audited with the operator's
+    # words.
     confirmation_reason_actions = frozenset({"cancel_pending"})
     list_display = (
         "id",
@@ -104,11 +117,14 @@ class OrderAdmin(
         "coupon",
         "payment_ref",
         "created_at",
+        # The still-unwritten event stamps stay off until their writers land.
         "paid_at",
         "cancelled_at",
     )
     list_editable = ("status",)
     list_filter = ("status", "created_at")
+    # Customer search terms; deliberately not in scoped_search_fields, so the
+    # packing queue cannot probe customers.
     search_fields = ("order_number",) + (
         "id",
         "user__username",
@@ -133,6 +149,7 @@ class OrderAdmin(
     readonly_fields = (
         "created_at",
         "updated_at",
+        # Editing an event stamp would falsify the lifecycle record.
         "paid_at",
         "fulfilled_at",
         "shipped_at",
@@ -152,6 +169,8 @@ class OrderAdmin(
     fieldsets = (
         (
             "Customer",
+            # guest_email sits with the account it stands in for on a guest
+            # order.
             {"fields": ("user", "guest_email", "full_name", "phone")},
         ),
         ("Delivery address", {"fields": ("address", "city", "state", "pincode")}),
@@ -191,6 +210,9 @@ class OrderAdmin(
 
     @admin.display(description="Address")
     def short_address(self, obj):
+        """One-line, bounded preview so a long address cannot crowd out money
+        columns.
+        """
         address = " ".join((obj.address or "").split())
         if len(address) <= SHORT_ADDRESS_MAX_LENGTH:
             return address
@@ -208,6 +230,7 @@ class OrderAdmin(
         if refusal:
             self.message_user(request, f"Order #{obj.pk}: {refusal}", messages.ERROR)
             return True
+        # A set event time is never mutated.
         if obj.status == "cancelled" and obj.cancelled_at is None:
             obj.cancelled_at = timezone.now()
         return False
@@ -215,20 +238,25 @@ class OrderAdmin(
     def save_model(self, request, obj, form, change):
         old = None
         if change:
-            # A capture webhook queues under this same row lock, so the check
-            # and the write cannot interleave with it.
+            # #166: a capture webhook queues its event under this same row lock,
+            # so check and write cannot interleave with its commit. The admin
+            # views are atomic, so the lock holds until they commit.
             with transaction.atomic():
                 locked = Order.objects.select_for_update().get(pk=obj.pk)
                 old = locked.status
-                # refresh, not assign: Order.save rejects editing a gateway field.
+                # Refresh, do not assign: Order.save rejects an edit of this
+                # gateway-owned field, and the guards must not read a stale one.
                 obj.refresh_from_db(fields=["payment_status"])
                 if self._status_change_blocked(request, obj, old):
                     return
-        # A same-status edit must not re-derive a partially fulfilled order.
+        # Fulfilment follows a status change only. #66 slice 4: parcels can leave
+        # a row partially fulfilled, and an unrelated save must not promote it.
         if not change or old != obj.status:
             obj.fulfilment_status = fulfilment_for_status(obj.status)
         else:
             obj.fulfilment_status = locked.fulfilment_status
+        # Transition and audit row commit together, even if a caller is not
+        # atomic. A same-status save is a replay and records nothing.
         with transaction.atomic():
             super().save_model(request, obj, form, change)
             if change and old != obj.status:
@@ -242,7 +270,8 @@ class OrderAdmin(
                 if obj.status == "cancelled":
                     release_stock_holds(obj)
                 notify_transition(obj, old, obj.status)
-        # Carriers are told after the commit, so an outage cannot roll it back.
+        # F2: tell carriers after the commit; an outage is logged, never a
+        # rollback. PR215-delta1: only the transition cancels, not a re-save.
         if change and old != obj.status and obj.status == "cancelled":
             for shipment in obj.shipments.all():
                 shipping_lifecycle.cancel_shipment_booking(shipment)

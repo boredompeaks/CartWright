@@ -10,6 +10,10 @@ class BulkStatusMixin:
 
     @staticmethod
     def _locked_orders(queryset, pks):
+        """Lock the snapshot pks. select_related(None) matters: the changelist
+        joins nullable user and coupon, PostgreSQL rejects FOR UPDATE on that
+        side of an outer join and SQLite silently drops it.
+        """
         return (
             queryset.filter(pk__in=pks)
             .select_related(None)
@@ -28,7 +32,8 @@ class BulkStatusMixin:
         unmet = []
         if matched_pks:
             with transaction.atomic():
-                # Status and preconditions are re-checked under the row lock.
+                # The pk snapshot and the write are two steps: re-check status
+                # and preconditions under the row lock.
                 for order in self._locked_orders(queryset, matched_pks):
                     if order.status not in allowed_from:
                         continue

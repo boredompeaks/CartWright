@@ -4,11 +4,10 @@ from ...models import OrderItem
 
 
 class OrderItemInline(admin.TabularInline):
-    """Read-only purchase snapshot: editing it would falsify history."""
-
     model = OrderItem
     extra = 0
     can_delete = False
+    # Frozen purchase snapshots; an admin edit would falsify history.
     fields = (
         "product",
         "product_name",
@@ -33,12 +32,15 @@ class OrderItemInline(admin.TabularInline):
 
 
 class OrderItemPackingInline(OrderItemInline):
-    """Item lines without money, for packers who lack ``orders.read``."""
+    """Item lines for packers, who lack orders.read, so money is withheld.
+
+    has_view_permission is needed because Django skips an inline whose
+    permissions are all false.
+    """
 
     fields = ("product_name", "sku", "variant_name", "quantity")
     verbose_name = "Item to pack"
     verbose_name_plural = "Items to pack"
 
-    # Django skips an inline whose permissions are all false.
     def has_view_permission(self, request, obj=None):
         return True

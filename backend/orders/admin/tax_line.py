@@ -49,7 +49,7 @@ class OrderTaxLineAdmin(RoleAwareModelAdmin):
     )
 
     def has_add_permission(self, request):
-        return False
+        return False  # snapshots are written by checkout only
 
     def has_delete_permission(self, request, obj=None):
-        return False
+        return False  # financial history is never deletable

@@ -7,6 +7,7 @@ from django.http import Http404, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 
+# Module import: issue_refund is also an action name on OrderAdmin.
 from ... import refunds as refunds_core
 from ...models import Refund
 
@@ -14,7 +15,11 @@ _GATEWAY_FAILED = "The payment gateway could not complete this refund"
 
 
 class IssueRefundForm(forms.Form):
-    """Amount and reason; the shared refund core decides what is allowed."""
+    """Blank amount means the remaining balance.
+
+    No business rules here: the shared refund core alone decides and words a
+    refusal.
+    """
 
     action_id = forms.CharField(widget=forms.HiddenInput)
 
@@ -45,6 +50,9 @@ class RefundActionMixin:
 
     @admin.action(description="Issue a refund for the selected order")
     def issue_refund(self, request, queryset):
+        """Opens the amount and reason page. One order only: a bulk refund
+        invites moving money on an order nobody looked at.
+        """
         pks = list(queryset.values_list("pk", flat=True))
         if len(pks) != 1:
             self.message_user(
@@ -61,7 +69,8 @@ class RefundActionMixin:
         )
 
     def issue_refund_view(self, request, object_id):
-        # Staff status alone is not authority to move money.
+        # The page is the confirmation step. refunds.create is the authority
+        # here, not staff status or the change permission.
         if not self._holds_capability(request, "refunds.create"):
             raise PermissionDenied
         order = self.get_object(request, object_id)
@@ -105,6 +114,7 @@ class RefundActionMixin:
             return self._refund_failed(request, f"Order #{order.pk}: {exc.message}.")
         except refunds_core.RefundGatewayError:
             return self._refund_failed(request, _GATEWAY_FAILED)
+        # PR193-delta4: an unprocessed refund is not issued.
         if receipt.refund.status != Refund.Status.PROCESSED:
             return self._refund_failed(request, _GATEWAY_FAILED)
         self.message_user(

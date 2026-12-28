@@ -7,7 +7,10 @@ from ..models import OrderStatusEvent
 
 @admin.register(OrderStatusEvent)
 class OrderStatusEventAdmin(RoleAwareModelAdmin):
-    """View-only: the audit trail is append-only, superusers included."""
+    """View-only: the trail is append-only, superusers included.
+
+    The model save guard is the second layer.
+    """
 
     capability_map = {
         "view": "orders.read",
@@ -35,7 +38,7 @@ class OrderStatusEventAdmin(RoleAwareModelAdmin):
     )
 
     def has_add_permission(self, request):
-        return False
+        return False  # append-only: nobody hand-writes audit rows
 
     def has_delete_permission(self, request, obj=None):
-        return False
+        return False  # audit history is never deletable
