@@ -52,7 +52,7 @@ Django==6.1.4
 djangorestframework==3.18.3
 djangorestframework-simplejwt==5.5.1
 # S10 (rebrand plan §4.2): the OpenAPI generator behind the staff-only
-# /api/v1/schema/ routes (SPECTACULAR_SETTINGS in config/settings.py). The
+# /api/v1/schema/ routes (SPECTACULAR_SETTINGS in config/settings/api.py). The
 # [sidecar] extra bundles the Swagger UI / Redoc assets into a pinned,
 # hash-checked package served from this origin, because SECURE_CSP is
 # self-only -- a CDN dist (the library default) would never load.
@@ -78,7 +78,7 @@ requests==2.34.2
 # libpq wheels (no compiler needed in the image).
 psycopg[binary]==3.3.10
 # SPEC-22-04 [R-22.13]: error tracking, imported ONLY when SENTRY_DSN is set
-# (config/settings.py _init_error_tracking). Without a DSN the package is
+# (config/settings/observability.py). Without a DSN the package is
 # never imported, so the app boots and behaves exactly as it did before it
 # was added - which is also why the test suite never needs it: the SDK init
 # is stubbed. Official SDK, pinned like everything else here.
@@ -142,6 +142,8 @@ coverage==7.18.0
 # local run and a CI run agree byte for byte, and dropping it would let the
 # gate silently start reformatting on whatever ruff is current.
 ruff==0.17.7
+# Property-based tests.
+hypothesis==6.179.0
 # TIER-2 item 3: pre-commit, the runner for .pre-commit-config.yaml (ruff +
 # trailing-whitespace + check-yaml, all on pinned revs). A DEVELOPMENT tool,
 # not a runtime one, but it is pinned here for the same reason ruff is: the

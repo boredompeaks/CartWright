@@ -635,9 +635,8 @@ class EnvDocumentationTests(SimpleTestCase):
                 self.assertIn(key, text)
 
     def test_every_documented_key_is_actually_read_by_settings(self):
-        source = (
-            pathlib.Path(__file__).resolve().parent.parent / "config/settings.py"
-        ).read_text(encoding="utf-8")
+        package = pathlib.Path(__file__).resolve().parent.parent / "config/settings"
+        source = "".join(p.read_text(encoding="utf-8") for p in package.glob("*.py"))
         for key in self.EXPECTED_KEYS:
             with self.subTest(key=key):
                 self.assertIn(

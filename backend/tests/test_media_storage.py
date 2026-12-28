@@ -207,7 +207,8 @@ class SettingsSourceHygieneTests(SimpleTestCase):
     )
 
     def test_settings_source_carries_no_tenant_literal(self):
-        source = (BACKEND_DIR / "config" / "settings.py").read_text(encoding="utf-8")
+        package = BACKEND_DIR / "config" / "settings"
+        source = "".join(p.read_text(encoding="utf-8") for p in package.glob("*.py"))
         for banned in self._BANNED_LITERALS:
             self.assertNotIn(banned, source)
 

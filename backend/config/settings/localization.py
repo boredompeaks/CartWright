@@ -1,0 +1,49 @@
+"""Language and time zone."""
+
+import logging
+import os
+import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from django.conf.locale import LANG_INFO
+
+from .env import SETTINGS_LOGGER
+
+_LANGUAGE_TAG = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$")
+
+
+def _env_time_zone(name, default):
+    """An IANA zone, or the default with a warning."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        ZoneInfo(raw)
+    except (ZoneInfoNotFoundError, ValueError):
+        logging.getLogger(SETTINGS_LOGGER).warning(
+            "Ignoring unknown %s value %r; using %s", name, raw, default
+        )
+        return default
+    return raw
+
+
+def _env_language_code(name, default):
+    """A language Django ships, or the default with a warning."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    parts = raw.lower().split("-")
+    if _LANGUAGE_TAG.fullmatch(raw) and any(
+        "-".join(parts[:i]) in LANG_INFO for i in range(len(parts), 0, -1)
+    ):
+        return raw
+    logging.getLogger(SETTINGS_LOGGER).warning(
+        "Ignoring unsupported %s value %r; using %s", name, raw, default
+    )
+    return default
+
+
+LANGUAGE_CODE = _env_language_code("LANGUAGE_CODE", "en-us")
+TIME_ZONE = _env_time_zone("TIME_ZONE", "UTC")
+USE_I18N = True
+USE_TZ = True

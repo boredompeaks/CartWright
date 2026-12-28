@@ -1185,7 +1185,7 @@ class ProdLockContractTests(SimpleTestCase):
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
         runtime = parse_requirement_pins(read("backend/requirements.in"))
         self.assertEqual(len(prod_in), 22)
-        self.assertEqual(len(runtime), 28)
+        self.assertEqual(len(runtime), 29)
         missing, mismatched = pin_drift(prod_in, runtime)
         self.assertEqual(missing, {})
         self.assertEqual(mismatched, {})
@@ -1197,7 +1197,7 @@ class ProdLockContractTests(SimpleTestCase):
         full_lock = parse_requirement_pins(full_lock_text)
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
         self.assertEqual(len(prod_lock), 59)
-        self.assertEqual(len(full_lock), 89)
+        self.assertEqual(len(full_lock), 91)
         for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
             with self.subTest(direct=len(direct)):
                 missing, mismatched = pin_drift(direct, lock)

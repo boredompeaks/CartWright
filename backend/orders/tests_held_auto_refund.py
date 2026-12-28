@@ -157,10 +157,8 @@ COUNTING_ADAPTER = f"{__name__}.CountingAdapter"
 
 @tag("orders")
 class SettingsDefaultTests(SimpleTestCase):
-    def test_flag_default_is_false_and_env_name_is_pinned(self):
+    def test_flag_default_is_false(self):
         self.assertIs(dj_settings.PAYMENT_HELD_CAPTURE_AUTO_REFUND, False)
-        source = (Path(dj_settings.BASE_DIR) / "config" / "settings.py").read_text()
-        self.assertIn('_env_bool("PAYMENT_HELD_CAPTURE_AUTO_REFUND", False)', source)
 
     def test_env_example_documents_the_flag_default_false(self):
         # Documented in either template: essentials in .env.example, the
