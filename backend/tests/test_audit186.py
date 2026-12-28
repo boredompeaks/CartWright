@@ -25,9 +25,10 @@ from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
     Reservation,
+    issue_refund,
+    settle_refund,
 )
 from orders.refunds import gateway as refund_gateway
-from orders.refunds import issue_refund, settle_refund
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 

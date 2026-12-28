@@ -34,9 +34,10 @@ from orders.refunds import (
     RefundRefused,
     execute_reservation,
     execute_reserved_refund,
+    issue_refund,
+    reserve_refund,
 )
 from orders.refunds import gateway as refund_gateway
-from orders.refunds import issue_refund, reserve_refund
 from orders.refunds import service as refund_service
 
 RECONCILE_MESSAGE = (
