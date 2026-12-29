@@ -25,6 +25,7 @@ No throughput, latency or memory figures are published here.
   returns, refunds, customer accounts.
 - **Admin** (`/admin/`): catalogue, stock, orders, refunds, staff roles, audit
   log. Staff sign in with a second factor.
+- **GST documents**: PDF invoices and credit notes for orders taxed under GST.
 - **Workers**: a Celery worker and scheduler for email, reservation expiry and
   payment recovery, on Redis.
 - **Integrations**: a Razorpay payment adapter (others plug into the same
@@ -60,8 +61,6 @@ install: `docker compose up` does not migrate the database.
 
 ## Limits
 
-- **No GST invoices.** The tax engine can record tax lines on an order; the core
-  does not produce invoice documents.
 - **Tax is off** until you set `TAX_POLICY_ENABLED` and enter your own rates
   ([`backend/docs/tax.md`](backend/docs/tax.md)).
 - **Automatic refunds are off.** When money is captured for an order the store

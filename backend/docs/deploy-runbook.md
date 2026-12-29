@@ -281,7 +281,9 @@ Rolling back code does not roll back the database.
 - drops a column or table that has taken data since the release (reversing
   `AddField` or `CreateModel` deletes it);
 - includes a `RunPython` or `RunSQL` with no reverse;
-- touches `accounts`, which also reverses catalogue migrations;
+- touches `accounts`: reversing its newest migrations deletes staff API keys
+  and pending sign-ups, and going back to `0004` or earlier also reverses
+  catalogue migrations;
 - reaches migrations that were applied before this release.
 
 **Reverse migrations while the new release is still checked out and built.**
@@ -313,6 +315,36 @@ On UAT, use `release-uat.sh`, and add
 
 Afterwards check `/health/`, `docker compose ps`, the backend log and one real
 checkout.
+
+### While code older than 1.0.0 runs
+
+The old code does not know the newer tables that point at users and products.
+These deletes fail with a foreign key error:
+
+- a user who has not verified their email, has ever had a staff API key, or has
+  a saved admin preference (theme, setup guide, tips);
+- a product that has a photo.
+
+Deactivate the user, or take the product off sale, and delete after rolling
+forward.
+
+### After rolling forward from it
+
+1. Run `backfill_variants` ([Variant cutover](#variant-cutover-products-0031-0034)).
+2. Review the accounts deactivated and the staff API keys while the old code ran.
+3. People who signed up on the old code cannot verify their email yet. Run:
+
+   ```sh
+   docker compose exec -T backend python manage.py shell -v0 -c '
+   from importlib import import_module
+   from django.apps import apps
+   import_module("accounts.migrations.0008_backfill_pending_verification").backfill(apps, None)'
+   ```
+
+   It repeats the upgrade's own rule (signed up, never signed in, never edited by
+   staff, still inactive) and is safe to run again. Each person can then use the
+   link already sent to them, or, once it has expired, ask for a new one:
+   `POST /api/v1/account/resend-verification/` with `{"email": "..."}`.
 
 ## Secret rotation
 
