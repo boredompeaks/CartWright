@@ -56,6 +56,7 @@ from . import lookups  # noqa: F401  (registers __substring)
 from .catalogue import catalogue_get
 from .models import (
     Product,
+    ProductImage,
     ProductVariant,
     StockAdjustmentRefused,
     StockMovement,
@@ -420,7 +421,11 @@ def _catalogue_payload(request):
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
-            )
+            ),
+            Prefetch(
+                "images",
+                queryset=ProductImage.objects.order_by("position", "id"),
+            ),
         ),
         settings.PRODUCTS_PAGE_SIZE,
     )
@@ -613,7 +618,11 @@ def product_detail(request, slug):
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
-            )
+            ),
+            Prefetch(
+                "images",
+                queryset=ProductImage.objects.order_by("position", "id"),
+            ),
         ).get(slug=slug)
 
     except Product.DoesNotExist:
@@ -897,11 +906,10 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
     )
     # One fresh read, so the response shows the committed variant rows.
     prefetch_related_objects(products, "variants")
+    # Price only: serializing the whole product would read its gallery too.
+    serializer = ProductSerializer(context={"staff": True})
     return [
-        {
-            "product_id": product.id,
-            "price": ProductSerializer(product, context={"staff": True}).data["price"],
-        }
+        {"product_id": product.id, "price": serializer.get_price(product)}
         for product in products
     ]
 

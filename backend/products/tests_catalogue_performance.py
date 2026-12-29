@@ -95,9 +95,10 @@ class CatalogueQueryShapeTests(ApiTestCase):
             if "products_productvariant" in query["sql"]
         ]
 
-    def test_list_is_a_constant_three_queries_with_one_variant_query(self):
+    def test_list_is_a_constant_four_queries_with_one_variant_query(self):
         captured, _response = self._capture()
-        self.assertEqual(len(captured.captured_queries), 3)
+        # Count, page, and one prefetch each for variants and gallery images.
+        self.assertEqual(len(captured.captured_queries), 4)
         # Only the page's prefetch touches variants; count and page read the
         # Product columns. On the base shape both of those join variants.
         self.assertEqual(len(self._variant_queries(captured)), 1)
@@ -106,7 +107,7 @@ class CatalogueQueryShapeTests(ApiTestCase):
     def test_search_is_a_constant_query_count_without_a_variant_group_by(self):
         captured, _response = self._capture({"search": "catalogue rose"})
         # PostgreSQL first checks whether to fall back to the word match.
-        expected = 4 if connection.vendor == "postgresql" else 3
+        expected = 5 if connection.vendor == "postgresql" else 4
         self.assertEqual(len(captured.captured_queries), expected)
         # SKU search legitimately probes variants; the MIN/join aggregate that
         # blew the page up must not come back.

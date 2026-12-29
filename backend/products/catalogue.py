@@ -25,7 +25,7 @@ from common.db_timeouts import SQLSTATE_QUERY_CANCELED, sqlstate_of
 from common.middleware import log_safe
 from common.permissions import user_has_capability
 
-from .models import Product, ProductVariant
+from .models import Product, ProductImage, ProductVariant
 
 logger = logging.getLogger(__name__)
 
@@ -285,8 +285,8 @@ def _degraded_or_shed(request, entry, staff, gate):
 
 
 def register_cache_invalidation():
-    """One version bump per product/variant write; no pattern deletes."""
-    for model in (Product, ProductVariant):
+    """One version bump per product/variant/gallery write; no pattern deletes."""
+    for model in (Product, ProductVariant, ProductImage):
         for signal_name, signal in (
             ("post_save", post_save),
             ("post_delete", post_delete),

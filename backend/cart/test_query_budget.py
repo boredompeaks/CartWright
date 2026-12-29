@@ -102,7 +102,8 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
     def test_cart_get_stays_within_query_budget(self):
         cart, item_ids = self._seed()
 
-        with self.assertNumQueries(5):
+        # 5 + 1 for the product gallery prefetch (constant per cart).
+        with self.assertNumQueries(6):
             res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)

@@ -11,6 +11,7 @@ from config.openapi import enum_ref_field
 from .models import (
     NON_NEGATIVE_PRICE,
     Product,
+    ProductImage,
     ProductVariant,
     StockMovement,
     lock_catalogue_aggregates,
@@ -78,6 +79,13 @@ class BulkStockResponseSerializer(serializers.Serializer):
     adjusted = BulkStockAdjustedSerializer(many=True)
 
 
+class ProductImageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProductImage
+        fields = ["id", "image", "alt_text", "position", "is_primary"]
+        read_only_fields = fields
+
+
 class _ProductVariantSerializer(serializers.ModelSerializer):
     price = serializers.DecimalField(
         max_digits=10,
@@ -92,6 +100,7 @@ class _ProductVariantSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "name",
+            "image",
             "sku",
             "price",
             "stock",
@@ -123,6 +132,7 @@ class ProductSerializer(serializers.ModelSerializer):
     in_stock = serializers.SerializerMethodField()
     variant_count = serializers.SerializerMethodField()
     variants = serializers.SerializerMethodField()
+    gallery = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -140,6 +150,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "in_stock",
             "variant_count",
             "variants",
+            "gallery",
         ]
 
     def _has_variant_rows(self, obj):
@@ -181,6 +192,10 @@ class ProductSerializer(serializers.ModelSerializer):
     @extend_schema_field(_ProductVariantSerializer(many=True))
     def get_variants(self, obj):
         return _ProductVariantSerializer(self._visible_variants(obj), many=True).data
+
+    @extend_schema_field(ProductImageSerializer(many=True))
+    def get_gallery(self, obj):
+        return ProductImageSerializer(obj.images.all(), many=True).data
 
 
 class _ProductWriteSerializer(serializers.ModelSerializer):
@@ -349,6 +364,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         variants = validated_data.pop("variants", None)
         product = super().create(validated_data)
+        product.mirror_image_into_gallery()
         if variants is None:
             ProductVariant.objects.create(
                 product=product,
@@ -375,7 +391,10 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         has_variants = instance.variants.exists()
         if price is not None and not has_variants:
             validated_data["price"] = price
+        replaced = instance.image.name
         instance = super().update(instance, validated_data)
+        if "image" in validated_data:
+            instance.mirror_image_into_gallery(replaced)
         if variants is not None:
             self._replace_variants(instance, variants)
         elif has_variants and price is not None:

@@ -229,6 +229,7 @@ INSTALLED_APPS = [
     # The policy-driven tax engine and its owner-maintained rate table.
     "tax",
     "ops",
+    "backoffice",
     "common",
     "corsheaders",
 ]
@@ -255,6 +256,9 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    # Staff preferences (timezone/language/theme) for /admin/, resolved from
+    # the user's row and always deactivated before the next request.
+    "backoffice.middleware.StaffPreferenceMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     # Rewrites ad-hoc {"error": ...} returns into the uniform envelope (or raises
@@ -282,6 +286,7 @@ TEMPLATES = [
                 # Puts the request's CSP nonce in template context so admin
                 # script/style tags render the same nonce the middleware sends.
                 "django.template.context_processors.csp",
+                "backoffice.context_processors.backoffice_theme",
             ],
         },
     },
@@ -493,6 +498,15 @@ def _env_language_code(name, default):
 
 LANGUAGE_CODE = _env_language_code("LANGUAGE_CODE", "en-us")
 
+# Languages a staff member may pick for the admin. Not Django's LANGUAGES, which
+# also feeds the published ``lang`` enum of the schema endpoint.
+ADMIN_LANGUAGES = [
+    ("en-us", "English"),
+    ("fr", "French"),
+    ("sw", "Swahili"),
+    ("rw", "Kinyarwanda"),
+]
+
 TIME_ZONE = _env_time_zone("TIME_ZONE", "UTC")
 
 USE_I18N = True
@@ -602,6 +616,7 @@ NOTIFICATION_INTENT_MAX_ATTEMPTS = _env_positive_int(
 )
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+STOREFRONT_URL = (os.getenv("STOREFRONT_URL") or "").strip()
 # Public API origin for signed email links that must land on the backend
 # (restock unsubscribe, #241); defaults to FRONTEND_URL for single-origin
 # deployments, set it to the API host when the storefront is served apart.

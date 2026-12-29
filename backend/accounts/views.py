@@ -49,7 +49,7 @@ from common.models import AuditEvent
 from common.permissions import requires_mfa
 from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
-from products.models import Product, ProductVariant
+from products.models import Product, ProductImage, ProductVariant
 
 from . import mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
@@ -159,7 +159,11 @@ def _wishlist_queryset():
         Prefetch(
             "product__variants",
             queryset=ProductVariant.objects.order_by("position", "id"),
-        )
+        ),
+        Prefetch(
+            "product__images",
+            queryset=ProductImage.objects.order_by("position", "id"),
+        ),
     )
 
 

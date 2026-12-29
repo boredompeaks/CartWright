@@ -1,25 +1,34 @@
 import copy
-import csv
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.http import HttpResponse, HttpResponseRedirect
+from django.db.models import Prefetch
+from django.forms.models import BaseInlineFormSet
+from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
 from django.utils.html import format_html, mark_safe
 
+from backoffice.export import EXPORT_CHUNK_SIZE, csv_stream_response
+from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
+from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
+from tax.regimes import GSTRegime, get_regime, is_registered
 
 from .catalogue import invalidate_catalogue
 from .models import (
     NON_NEGATIVE_PRICE,
     Product,
+    ProductImage,
     ProductVariant,
     StockAdjustmentRefused,
     StockMovement,
+    _adjusted_stock,
+    _adjustment_target,
     lock_catalogue_aggregates,
     lock_products_for_delete,
 )
@@ -28,6 +37,50 @@ from .serializers import BULK_ITEMS_LIMIT, ProductSerializer
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
 INLINE_STOCK_NOTE = "changelist inline stock edit"
+
+# Tax fields that only a GST-type regime uses; hidden from the admin form
+# under VAT regimes without touching the stored columns.
+GST_ONLY_FIELDS = ("tax_code", "hsn_code")
+HSN_LABEL = "HSN code (GST)"
+
+
+def gst_regime_active():
+    """Whether the configured tax regime is a GST-type (HSN-bearing) one."""
+    code = getattr(settings, "TAX_REGIME", "")
+    if not is_registered(code):
+        return False
+    return isinstance(get_regime(code), GSTRegime)
+
+
+class _GstFieldsMixin:
+    def get_fieldsets(self, request, obj=None):
+        fieldsets = super().get_fieldsets(request, obj)
+        if gst_regime_active():
+            return fieldsets
+        kept = []
+        for title, options in fieldsets:
+            fields = tuple(
+                field for field in options["fields"] if field not in GST_ONLY_FIELDS
+            )
+            if fields:
+                kept.append((title, {**options, "fields": fields}))
+        return tuple(kept)
+
+
+class ProductActiveFilter(admin.SimpleListFilter):
+    """Merchant-titled active filter using Django's existing query parameter."""
+
+    title = "Active?"
+    parameter_name = "is_active__exact"
+
+    def lookups(self, request, model_admin):
+        return (("1", "Yes"), ("0", "No"))
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value in ("1", "0"):
+            return queryset.filter(is_active=value == "1")
+        return queryset
 
 
 class _NonNegativePriceMixin:
@@ -39,9 +92,18 @@ class _NonNegativePriceMixin:
 
 
 class AdjustStockForm(forms.Form):
+    mode = forms.ChoiceField(
+        label="Adjustment type",
+        choices=(("add", "Add or remove"), ("set", "Set total to")),
+        initial="add",
+        required=False,
+    )
     delta = forms.IntegerField(
-        label="Change in stock",
-        help_text="Positive to add units, negative to remove (e.g. 20 or -3).",
+        label="Quantity",
+        help_text=(
+            "Change in stock: positive to add units, negative to remove "
+            "(e.g. 20 or -3). For 'Set total to', enter the new stock level."
+        ),
     )
     reason = forms.ChoiceField(choices=StockMovement.Reason.choices)
     note = forms.CharField(
@@ -49,6 +111,92 @@ class AdjustStockForm(forms.Form):
         required=False,
         widget=forms.Textarea(attrs={"rows": 2}),
     )
+
+    def clean(self):
+        cleaned = super().clean()
+        mode = cleaned.get("mode") or "add"
+        cleaned["mode"] = mode
+        quantity = cleaned.get("delta")
+        if mode == "set" and quantity is not None and quantity < 0:
+            self.add_error("delta", "Stock total cannot be negative.")
+        return cleaned
+
+
+class ProductImageForm(forms.ModelForm):
+    def _get_validation_exclusions(self):
+        # "One primary" spans the formset: a per-row check would compare against
+        # the row being replaced. ``ProductImageInlineFormSet.clean`` owns it.
+        return super()._get_validation_exclusions() | {"product"}
+
+
+class ProductImageInlineFormSet(BaseInlineFormSet):
+    MAX_IMAGES = 10
+
+    def clean(self):
+        super().clean()
+        submitted = self.total_form_count()
+        if self.management_form.is_valid():
+            submitted = self.management_form.cleaned_data.get("TOTAL_FORMS", submitted)
+        if submitted - len(self.deleted_forms) > self.MAX_IMAGES:
+            raise ValidationError(
+                f"A product can have at most {self.MAX_IMAGES} images."
+            )
+        self._resolve_primary()
+
+    def _resolve_primary(self):
+        """A newly ticked primary replaces the old one in the same save."""
+        deleted = self.deleted_forms
+        ticked = [
+            form
+            for form in self.forms
+            if form not in deleted and form.cleaned_data.get("is_primary")
+        ]
+        newly = [form for form in ticked if "is_primary" in form.changed_data]
+        if len(newly) > 1:
+            raise ValidationError("Choose only one primary image.")
+        if newly:
+            for form in ticked:
+                if form is not newly[0]:
+                    form.instance.is_primary = False
+
+
+class ProductImageInline(admin.TabularInline):
+    model = ProductImage
+    form = ProductImageForm
+    formset = ProductImageInlineFormSet
+    verbose_name = "Images"
+    verbose_name_plural = "Images"
+    extra = 0
+    max_num = 10
+    fields = ("preview", "image", "alt_text", "position", "is_primary")
+    readonly_fields = ("preview",)
+    ordering = ("position", "id")
+
+    def _holds(self, request, capability):
+        user = request.user
+        return user.is_superuser or user_has_capability(user, capability)
+
+    def has_view_permission(self, request, obj=None):
+        return self._holds(request, "products.read")
+
+    def has_add_permission(self, request, obj=None):
+        return self._holds(request, "products.write")
+
+    def has_change_permission(self, request, obj=None):
+        return self._holds(request, "products.write")
+
+    def has_delete_permission(self, request, obj=None):
+        return self._holds(request, "products.publish")
+
+    @admin.display(description="Preview")
+    def preview(self, obj):
+        if obj.image:
+            return format_html(
+                '<img src="{}" style="height:40px;width:auto;'
+                'border-radius:3px;" alt="" />',
+                obj.image.url,
+            )
+        return "—"
 
 
 class StockMovementInline(admin.TabularInline):
@@ -65,7 +213,9 @@ class StockMovementInline(admin.TabularInline):
 
 
 @admin.register(Product)
-class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin):
+class ProductAdmin(
+    _NonNegativePriceMixin, _GstFieldsMixin, SavedFilterMixin, RoleAwareModelAdmin
+):
     # SavedFilterMixin rides first so the saved-filter merge precedes both
     # changelist_view branches. Delete rides ``products.publish``.
     capability_map = {
@@ -125,13 +275,38 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
     # variant rows (REST PATCH routes a sole-variant price, the variant
     # admin edits the rest).
     list_editable = ()
-    list_filter = ("category", "is_active", "created_at")
+    list_filter = ("category", ProductActiveFilter, "created_at")
     search_fields = ("name", "slug", "description")
     ordering = ("-created_at",)
     readonly_fields = ("slug", "created_at", "image_preview")
     list_per_page = 25
     actions = ("adjust_stock", "export_csv", "delist_products", "relist_products")
-    inlines = (StockMovementInline,)
+    inlines = (ProductImageInline, StockMovementInline)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .prefetch_related(
+                "variants",
+                Prefetch(
+                    "images",
+                    queryset=ProductImage.objects.order_by("position", "id"),
+                ),
+            )
+        )
+
+    def get_formsets_with_inlines(self, request, obj=None):
+        for formset, inline in super().get_formsets_with_inlines(request, obj):
+            # A POST that predates the gallery inline carries no management
+            # keys: treat it as "no gallery changes" instead of failing the form.
+            if (
+                isinstance(inline, ProductImageInline)
+                and request.method == "POST"
+                and "images-TOTAL_FORMS" not in request.POST
+            ):
+                continue
+            yield formset, inline
 
     @property
     def inline_stock_capability(self):
@@ -155,7 +330,7 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
 
     @admin.display(description="Price")
     def display_price(self, obj):
-        return ProductSerializer(obj).data["price"] or "—"
+        return ProductSerializer(obj).get_price(obj) or "—"
 
     @admin.display(description="Stock")
     def display_stock(self, obj):
@@ -180,8 +355,44 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
             },
         ),
         ("Tax", {"fields": ("tax_code", "hsn_code")}),
-        ("Image", {"fields": ("image", "image_preview")}),
     )
+
+    def save_related(self, request, form, formsets, change):
+        if "images-TOTAL_FORMS" in request.POST:
+            # An image with no gallery row would read as "removed" below.
+            form.instance.adopt_image_into_gallery()
+        super().save_related(request, form, formsets, change)
+        if request.method != "POST" or "images-TOTAL_FORMS" not in request.POST:
+            return
+        if not any(formset.model is ProductImage for formset in formsets):
+            return
+        product = form.instance
+        gallery = list(
+            ProductImage.objects.filter(product_id=product.pk).order_by(
+                "position", "id"
+            )
+        )
+        chosen = next((row for row in gallery if row.is_primary), None)
+        if chosen is None and gallery:
+            chosen = gallery[0]
+        new_image = chosen.image.name if chosen is not None else None
+        if (product.image.name or None) == new_image:
+            return
+        product.image = new_image
+        product.save(update_fields=["image"])
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        labels = dict(kwargs.pop("labels", None) or {})
+        help_texts = dict(kwargs.pop("help_texts", None) or {})
+        labels["slug"] = "Web address"
+        help_texts["slug"] = (
+            "Preview generated from the product name; saved automatically."
+        )
+        if gst_regime_active():
+            labels["hsn_code"] = HSN_LABEL
+        return super().get_form(
+            request, obj, change=change, labels=labels, help_texts=help_texts, **kwargs
+        )
 
     def changelist_view(self, request, extra_context=None):
         if self._holds_capability(request, self.inline_stock_capability):
@@ -249,6 +460,7 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
         if "apply" in request.POST:
             form = AdjustStockForm(request.POST)
             if form.is_valid():
+                mode = form.cleaned_data["mode"]
                 delta = form.cleaned_data["delta"]
                 reason = form.cleaned_data["reason"]
                 note = form.cleaned_data["note"]
@@ -270,6 +482,62 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
                             variants_by_product.setdefault(
                                 variant.product_id, []
                             ).append(variant)
+                        if mode == "set":
+                            items = []
+                            skipped = 0
+                            for index, row in enumerate(adjusted):
+                                variants = variants_by_product.get(row.pk, [])
+                                try:
+                                    target = _adjustment_target(
+                                        row.name, variants, None
+                                    )
+                                    label = (
+                                        row.name
+                                        if target is None
+                                        else f"{row.name} ({target.name})"
+                                    )
+                                    current = (
+                                        row.stock if target is None else target.stock
+                                    )
+                                    _adjusted_stock(
+                                        Product if target is None else ProductVariant,
+                                        label,
+                                        current,
+                                        delta - current,
+                                    )
+                                except ValueError as error:
+                                    raise StockAdjustmentRefused(
+                                        index, str(error)
+                                    ) from None
+                                row_delta = delta - current
+                                if row_delta == 0:
+                                    skipped += 1
+                                    continue
+                                items.append((row, None, row_delta, reason, note))
+                            if not items:
+                                self.message_user(
+                                    request,
+                                    "No stock was changed: all selected products "
+                                    f"are already at {delta}.",
+                                    messages.INFO,
+                                )
+                                return None
+                            Product.bulk_adjust_stock(
+                                request.user, items, variants_by_product
+                            )
+                            changed = [item[0] for item in items]
+                            self.log_bulk_action_set(
+                                request,
+                                changed,
+                                f"Bulk action: stock set to {delta}.",
+                            )
+                            message = (
+                                f"Stock set to {delta} for {len(changed)} product(s)."
+                            )
+                            if skipped:
+                                message += f" {skipped} already at {delta}."
+                            self.message_user(request, message, messages.SUCCESS)
+                            return None
                         Product.bulk_adjust_stock(
                             request.user,
                             [(row, None, delta, reason, note) for row in adjusted],
@@ -313,15 +581,15 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
-        response = HttpResponse(content_type="text/csv")
-        response["Content-Disposition"] = 'attachment; filename="products.csv"'
-        writer = csv.writer(response)
-        writer.writerow(
-            ["id", "name", "slug", "category", "price", "size", "stock", "created_at"]
-        )
-        for product in queryset:
-            writer.writerow(
-                [
+        # Snapshot the store timezone once per export, never per row.
+        export_tz = fresh_site_timezone()
+
+        def rows():
+            products = queryset.prefetch_related("variants").iterator(
+                chunk_size=EXPORT_CHUNK_SIZE
+            )
+            for product in products:
+                yield [
                     product.id,
                     product.name,
                     product.slug,
@@ -329,10 +597,23 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
                     self.display_price(product),
                     product.size,
                     product.sellable_stock(),
-                    product.created_at,
+                    format_export_datetime(product.created_at, export_tz),
                 ]
-            )
-        return response
+
+        return csv_stream_response(
+            filename="products.csv",
+            header=[
+                "id",
+                "name",
+                "slug",
+                "category",
+                "price",
+                "size",
+                "stock",
+                "created_at",
+            ],
+            rows=rows(),
+        )
 
     # One wording for both the LogEntry and the flash message.
     DELIST_LOG_MESSAGE = "Bulk action: taken off sale (delisted)."
@@ -392,7 +673,7 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
 
 
 @admin.register(ProductVariant)
-class ProductVariantAdmin(_NonNegativePriceMixin, RoleAwareModelAdmin):
+class ProductVariantAdmin(_NonNegativePriceMixin, _GstFieldsMixin, RoleAwareModelAdmin):
     """Role-gated like ProductAdmin; ``stock`` excluded so variant stock
     only moves through the ledger-keyed adjust_stock paths. The parent
     product is read-only on change (re-parenting would move sellable
@@ -408,6 +689,12 @@ class ProductVariantAdmin(_NonNegativePriceMixin, RoleAwareModelAdmin):
     }
 
     exclude = ("stock",)
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        labels = dict(kwargs.pop("labels", None) or {})
+        if gst_regime_active():
+            labels["hsn_code"] = HSN_LABEL
+        return super().get_form(request, obj, change=change, labels=labels, **kwargs)
 
     def get_readonly_fields(self, request, obj=None):
         fields = super().get_readonly_fields(request, obj)

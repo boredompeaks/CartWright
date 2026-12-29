@@ -1,4 +1,3 @@
-import csv
 import logging
 import uuid
 from decimal import Decimal
@@ -8,12 +7,14 @@ from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
-from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.http import Http404, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 
+from backoffice.export import EXPORT_CHUNK_SIZE, csv_stream_response
+from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
     ConfirmationNoteForm,
@@ -1031,15 +1032,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
-        response = HttpResponse(content_type="text/csv")
-        response["Content-Disposition"] = 'attachment; filename="orders.csv"'
-        writer = csv.writer(response)
-        writer.writerow(
-            ["id", "customer", "status", "total", "discount", "coupon", "created_at"]
-        )
-        for order in queryset:
-            writer.writerow(
-                [
+        # Snapshot the store timezone once per export, never per row.
+        export_tz = fresh_site_timezone()
+
+        def rows():
+            orders = queryset.select_related("user", "coupon").iterator(
+                chunk_size=EXPORT_CHUNK_SIZE
+            )
+            for order in orders:
+                yield [
                     order.id,
                     # `customer_name` resolves the guest's email, so exporting a
                     # mixed queue cannot raise on guest orders.
@@ -1048,10 +1049,22 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     order.total_amount,
                     order.discount_amount,
                     order.coupon or "",
-                    order.created_at,
+                    format_export_datetime(order.created_at, export_tz),
                 ]
-            )
-        return response
+
+        return csv_stream_response(
+            filename="orders.csv",
+            header=[
+                "id",
+                "customer",
+                "status",
+                "total",
+                "discount",
+                "coupon",
+                "created_at",
+            ],
+            rows=rows(),
+        )
 
 
 @admin.register(OrderStatusEvent)
