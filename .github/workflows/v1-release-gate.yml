@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # The commit under test. Change this line to rerun on another one; it must be
+  # on a branch of this repository.
+  GATE_NEW: 260ff468a49c7f78ac64bd3571b2d83d2c555d75
+  # The release upgraded from.
+  GATE_OLD: 2e018708f478e3fe1feb99f72e881f3802082c9d
+
 concurrency:
   group: v1-release-gate
   cancel-in-progress: true
@@ -22,9 +29,6 @@ jobs:
       fail-fast: false
       matrix:
         job: [install, manual, upgrade, recovery]
-    env:
-      GATE_OLD: 2e018708f478e3fe1feb99f72e881f3802082c9d
-      GATE_NEW: 4a3873e347af4dc2ca974efbe9c4dfc61c09b837
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -512,53 +512,87 @@ def photos(data):
 
 def victims(data):
     """Accounts to delete from the old release during the rollback."""
-    from accounts.api_keys import create_key
+    from accounts.api_keys import create_key, revoke_key
     from backoffice.models import StaffPreference
 
     verify(register("victim_plain"))
     register("victim_pending")
     make_staff("victim_key", "admin")
     create_key(User.objects.get(username="victim_key"), "victim")
+    make_staff("victim_revoked", "admin")
+    holder = User.objects.get(username="victim_revoked")
+    revoke_key(create_key(holder, "victim")[0], holder)
     pref = User.objects.create_user("victim_pref", password=PASSWORD, is_staff=True)
     StaffPreference.objects.create(user=pref)
     return {}
 
 
+def delete(model, **lookup):
+    def action():
+        with transaction.atomic():
+            model.objects.get(**lookup).delete()
+
+    return action
+
+
+USER_VICTIMS = (
+    "victim_pending",
+    "victim_key",
+    "victim_revoked",
+    "victim_pref",
+)
+
+
 def old_writes(data):
     """Run on the old release: what an operator does while rolled back."""
     results = {}
+    link = {}
+    slug = data["products"]["doomed"]["slug"]
 
     def signup():
-        register("rollback_signup")
+        link.update(verification_link(register("rollback_signup")))
+        verify(register("rollback_off"))
+        off = User.objects.get(username="rollback_off")
+        off.is_active = False
+        off.save()
 
-    def product():
-        make_product("rollback-product", "111.00", 5, color="white")
-
-    def delete(model, **lookup):
-        def action():
-            with transaction.atomic():
-                model.objects.get(**lookup).delete()
-
-        return action
+    def alternative():
+        for user in User.objects.filter(username__in=USER_VICTIMS):
+            user.is_active = False
+            user.save()
+        product = Product.objects.get(slug=slug)
+        product.is_active = False
+        product.save()
 
     attempt(results, "sign-up", signup)
-    attempt(results, "add a product", product)
-    for name in ("victim_plain", "victim_pending", "victim_key", "victim_pref"):
+    attempt(
+        results,
+        "add a product",
+        lambda: make_product("rollback-product", "111.00", 5, color="white"),
+    )
+    attempt(results, "delete victim_plain", delete(User, username="victim_plain"))
+    for name in USER_VICTIMS:
+        attempt(results, f"delete {name}", delete(User, username=name))
+    attempt(results, "delete a product that has a photo", delete(Product, slug=slug))
+    attempt(results, "deactivate or take off sale", alternative)
+    return {"results": results, "link": link, "slug": slug, "password": PASSWORD}
+
+
+def pending(data):
+    from accounts.models import PendingEmailVerification
+
+    names = PendingEmailVerification.objects.values_list("user__username", flat=True)
+    return {"pending": sorted(names)}
+
+
+def forward_deletes(data):
+    results = {}
+    for name in USER_VICTIMS:
         attempt(results, f"delete {name}", delete(User, username=name))
     attempt(
         results,
         "delete a product that has a photo",
-        delete(Product, slug=data["products"]["doomed"]["slug"]),
-    )
-    return results
-
-
-def verify_signup(data):
-    results = {}
-    attempt(
-        results,
-        "sign-up made during the rollback can verify",
-        lambda: verify(User.objects.get(username="rollback_signup")),
+        delete(Product, slug=data["slug"]),
     )
     return results
 
@@ -573,7 +607,8 @@ STEPS = {
         photos,
         victims,
         old_writes,
-        verify_signup,
+        pending,
+        forward_deletes,
     )
 }
 output = STEPS[os.environ["GATE_STEP"]](json.loads(os.environ.get("GATE_IN") or "{}"))

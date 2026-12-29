@@ -88,11 +88,6 @@ def check(name, needed=False):
         print(f"RESULT PASS {name}", flush=True)
 
 
-def note(text):
-    results.append(("NOTE", text, ""))
-    print(f"NOTE {text}", flush=True)
-
-
 def selftest(name, comparison):
     """``comparison`` carries a deliberately wrong expectation and must fail."""
     with check(f"self-check: {name}"):
@@ -189,8 +184,17 @@ def interactive(command, answers, timeout=1500):
 
 def clone(commit):
     sh(f'git clone --quiet "{SOURCE}" "{STORE}"')
+    # The commit under test may be on any branch of the runner's checkout.
+    sh(f'git fetch --quiet "{SOURCE}" "+refs/remotes/origin/*:refs/remotes/all/*"')
     sh(f"git checkout --quiet --detach {commit}")
     sh("git log -1 --oneline")
+
+
+def documented(path, text):
+    """``text``, only if the document under test still says it."""
+    words = " ".join((STORE / path).read_text().split())
+    assert " ".join(text.split()) in words, f"{path} no longer says: {text}"
+    return text
 
 
 def doc_blocks(path, start, end):
@@ -306,21 +310,21 @@ def admin_post(browser, path, form):
     return page, url
 
 
-def admin_add_and_stock(browser, name, fill_variant=False):
-    """QUICKSTART step 2: add a product in the admin, then "Adjust stock"."""
+def admin_add_and_stock(browser, name, variant=True):
+    """QUICKSTART step 2: add a product with a variant, then adjust its stock."""
     path = "/admin/products/product/add/"
     page = browser.request("GET", path)[1].decode()
     form = Forms(page).with_field("name")
     form.update(name=name, description="d", category="c", _save="Save")
-    if "price" in form:
-        form["price"] = "100"
-    if fill_variant:
-        form["variants-0-name"], form["variants-0-price"] = "Default", "100"
+    if variant:
+        form["variants-0-name"], form["variants-0-price"] = "50 ml", "100"
     _, url = admin_post(browser, path, form)
     assert url.endswith("/admin/products/product/"), url
     listed = Browser().json("GET", "/api/v1/store/products/")["results"]
     product = next(p for p in listed if p["name"] == name)
     changelist = "/admin/products/product/"
+    listing = browser.request("GET", changelist)[1].decode()
+    assert documented("QUICKSTART.md", "Adjust stock of selected products…") in listing
     action = {
         "action": "adjust_stock",
         "_selected_action": str(product["id"]),
@@ -329,10 +333,10 @@ def admin_add_and_stock(browser, name, fill_variant=False):
     }
     page, _ = admin_post(browser, changelist, action)
     form = Forms(page).with_field("delta")
-    form.update(delta="5", reason="restock", apply=form.get("apply", "Apply"))
+    form.update(mode="add", delta="10", reason="restock")
     admin_post(browser, changelist, form)
     product = Browser().json("GET", f"/api/v1/store/products/{product['slug']}/")
-    assert product["stock"] == 5 and product["in_stock"], product
+    assert product["stock"] == 10 and product["in_stock"], product
     return product["id"]
 
 
@@ -693,13 +697,15 @@ def install():
         )
         secret = re.search(r"secret: (\S+)", out).group(1)
     owner = after_install(secret)
-    product = None
-    with check("QUICKSTART step 2 as written (variants left alone)"):
+    with check("QUICKSTART step 2 as written", needed=True):
         product = admin_add_and_stock(owner, "First")
-    if product is None:
-        with check("admin add and Adjust stock, with a variant filled in", needed=True):
-            note("workaround, not in QUICKSTART: a variant name and price entered")
-            product = admin_add_and_stock(owner, "Second", fill_variant=True)
+    with check("QUICKSTART: a product cannot be saved without a variant"):
+        try:
+            admin_add_and_stock(owner, "Bare", variant=False)
+        except AssertionError as error:
+            assert "at least one variant" in str(error), error
+        else:
+            raise AssertionError("it was saved")
     with check("INTEGRATION.md guest order, as written, up to checkout"):
         block = doc_blocks("INTEGRATION.md", "### A guest order", "## How to plug in")[
             0
@@ -796,14 +802,20 @@ def upgrade():
 
     with check("upgrade: backup with the new script, then release.sh", needed=True):
         sh(f"git checkout --quiet --detach {NEW}")
+        documented("INSTALL.md", "git fetch --tags && git checkout <version>")
         sh("./scripts/backup.sh", env=backups)
-        sh("bash scripts/release.sh")
+        sh(documented("INSTALL.md", "bash scripts/release.sh"))
         health()
     with check("upgraded, before backfill_variants: snapshot"):
         early = snapshot(state)
         compare("after release.sh", before, early)
-    with check("runbook backfill_variants", needed=True):
-        sh("docker compose run --rm -T backend python manage.py backfill_variants")
+    with check("INSTALL.md upgrade step: backfill_variants", needed=True):
+        sh(
+            documented(
+                "INSTALL.md",
+                "docker compose exec backend python manage.py backfill_variants",
+            )
+        )
     with check("upgraded snapshot", needed=True):
         upgraded = snapshot(state)
     compare("upgrade", before, upgraded)
@@ -834,11 +846,19 @@ def upgrade():
     with check("prepare data for the rollback", needed=True):
         inside("photos", state)
         inside("victims")
-    with check("runbook 'migrate accounts --plan' before rollback"):
-        sh(
-            "docker compose run --rm -T backend python manage.py migrate accounts "
-            "0006_totpdevice_failed_attempts --plan"
+    with check("runbook: which accounts reversals reach the catalogue"):
+        documented(
+            "backend/docs/deploy-runbook.md",
+            "going back to `0004` or earlier also reverses catalogue migrations",
         )
+        plan = (
+            "docker compose run --rm -T backend python manage.py "
+            "migrate accounts {} --plan"
+        )
+        newest = sh(plan.format("0006_totpdevice_failed_attempts")).stdout
+        older = sh(plan.format("0004_totpdevice_secret_encrypted")).stdout
+        assert "accounts.0007" in newest and "products." not in newest, newest
+        assert "products." in older, older
     with check("snapshot before rollback", needed=True):
         ahead = snapshot(state)
 
@@ -854,10 +874,23 @@ def upgrade():
         guest_order([plain, multi])
         single = products["single"]
         guest_order([(single["id"], single["variants"][0], 1)])
-    with check("rolled back: operator actions ran"):
-        for name, outcome in inside("old_writes", state).items():
+    with check("rolled back: operator actions", needed=True):
+        old = inside("old_writes", state)
+        for name in ("sign-up", "add a product", "delete victim_plain"):
             with check(f"rolled back: {name}"):
-                assert outcome == "ok", outcome
+                same("ok", old["results"][name])
+        for name in DOCUMENTED_REFUSALS:
+            with check(f"rolled back: {name} fails, as documented"):
+                refused(old["results"][name])
+        selftest(
+            "a delete that succeeds is not taken for a documented refusal",
+            lambda: refused(old["results"]["delete victim_plain"]),
+        )
+    with check("rolled back: documented alternative (deactivate, take off sale)"):
+        same("ok", old["results"]["deactivate or take off sale"])
+        slug = state["products"]["doomed"]["slug"]
+        status = Browser().request("GET", f"/api/v1/store/products/{slug}/")[0]
+        same(404, status)
     with check("rolled back: backend log has no server errors on the store"):
         sh(
             "! docker compose logs backend | grep -E 'Internal Server Error|Traceback' "
@@ -887,10 +920,67 @@ def upgrade():
         same(["111.00", 5], [view["price"], view["stock"]])
         body = Browser().json("GET", "/api/v1/store/products/rollback-product/")
         guest_order([(body["id"], body["variants"][0]["id"], 1)])
-    with check("rolled forward: sign-up check ran"):
-        for name, outcome in inside("verify_signup").items():
-            with check(f"rolled forward: {name}"):
-                assert outcome == "ok", outcome
+    after_rollback(old)
+
+
+DOCUMENTED_REFUSALS = (
+    "delete victim_pending",
+    "delete victim_key",
+    "delete victim_revoked",
+    "delete victim_pref",
+    "delete a product that has a photo",
+)
+
+
+def refused(outcome):
+    assert outcome.startswith("IntegrityError"), f"expected a refusal, got {outcome}"
+
+
+def mail_count(address):
+    run = sh("docker compose logs --no-color backend worker", quiet=True)
+    return run.stdout.count(f"To: {address}")
+
+
+def after_rollback(old):
+    """deploy-runbook "After rolling forward from it", then the deletes."""
+    runbook = "backend/docs/deploy-runbook.md"
+    link, address = old["link"], "rollback_signup@example.com"
+    with check("after rolling forward: the sign-up cannot verify yet"):
+        status = Browser().request("POST", "/api/v1/account/verify-email/", body=link)[
+            0
+        ]
+        same(400, status)
+    with check("after rolling forward: the documented command", needed=True):
+        documented(runbook, "Review the accounts deactivated and the staff API keys")
+        (command,) = doc_blocks(
+            runbook, "### After rolling forward from it", "## Secret rotation"
+        )
+        before = inside("pending")["pending"]
+        sh(command)
+        sh(command)
+        after = inside("pending")["pending"]
+        same(sorted([*before, "rollback_signup"]), after)
+    with check("after rolling forward: a new verification email can be asked for"):
+        documented(runbook, "POST /api/v1/account/resend-verification/")
+        sent = mail_count(address)
+        Browser().json(
+            "POST",
+            "/api/v1/account/resend-verification/",
+            body={"email": address},
+        )
+        deadline = time.time() + 60
+        while mail_count(address) == sent:
+            assert time.time() < deadline, "no email was sent"
+            time.sleep(2)
+    with check("after rolling forward: the link already sent works"):
+        Browser().json("POST", "/api/v1/account/verify-email/", body=link)
+        same(200, login("rollback_signup", old["password"])[0])
+    with check("after rolling forward: a deactivated account stays out"):
+        same(401, login("rollback_off", old["password"])[0])
+    with check("after rolling forward: the deletes now work"):
+        for name, outcome in inside("forward_deletes", old).items():
+            with check(f"after rolling forward: {name}"):
+                same("ok", outcome)
 
 
 # --- job C: backup and restore --------------------------------------------------
@@ -900,14 +990,16 @@ def drill(directory, ok=(0,)):
     return sh("./scripts/restore-drill.sh", env={"BACKUP_DIR": str(directory)}, ok=ok)
 
 
-def runbook_restore_command(stamp):
-    block = next(
-        b
-        for b in doc_blocks(
-            "backend/docs/runbook-incident-recovery.md", "### 3a.", "### 3b."
-        )
-        if "pg_restore" in b
+def runbook_block(containing):
+    blocks = doc_blocks(
+        "backend/docs/runbook-incident-recovery.md", "### 3a.", "### 3b."
     )
+    (block,) = [b for b in blocks if containing in b]
+    return block
+
+
+def runbook_restore_command(stamp):
+    block = runbook_block("pg_restore")
     block = block.replace("/abs/backups", str(BACKUPS))
     return block.replace("cartwright-<stamp>.dump", f"cartwright-{stamp}.dump")
 
@@ -972,18 +1064,19 @@ def recovery():
             "docker compose exec -T db psql -U cartwright -d postgres -v ON_ERROR_STOP=1 "
             "-c 'DROP DATABASE cartwright_store WITH (FORCE)'"
         )
-    with check("incident runbook 3a step 2 (back up the current state)"):
-        sh("./scripts/backup.sh", env={**backups, "BACKUP_RETENTION": "1000"})
+    with check("step 3 cannot run before the empty database exists"):
+        run = sh(runbook_restore_command(stamp), ok=None)
+        assert run.returncode != 0 and "does not exist" in run.stdout, run.returncode
+    create = runbook_block("createdb -U")
+    with check("runbook 3a: create the empty database", needed=True):
+        sh(create)
+    with check("runbook 3a: creating it twice reports already exists"):
+        run = sh(create, ok=None)
+        assert run.returncode != 0 and "already exists" in run.stdout, run.stdout[-300:]
     restored = {}
-    with check("incident runbook 3a step 3, as written, with the database lost"):
+    with check("incident runbook 3a step 3", needed=True):
         out = sh(runbook_restore_command(stamp)).stdout
         restored["db"] = re.search(r"restored_\d{14}", out).group(0)
-    if not restored:
-        with check("step 3 after first recreating an empty database", needed=True):
-            note("workaround, not in the runbook: createdb cartwright_store first")
-            sh("docker compose exec -T db createdb -U cartwright cartwright_store")
-            out = sh(runbook_restore_command(stamp)).stdout
-            restored["db"] = re.search(r"restored_\d{14}", out).group(0)
     with check("incident runbook 3a steps 4 and 5", needed=True):
         with open(STORE / ".env", "a", encoding="utf-8") as handle:
             handle.write(f"\nPOSTGRES_DB={restored['db']}\n")
