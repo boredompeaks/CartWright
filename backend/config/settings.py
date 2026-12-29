@@ -254,6 +254,7 @@ MIDDLEWARE = [
     # their CORS headers; before the CSRF/auth stack so shedding is cheap.
     "common.admission.AdmissionControlMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "accounts.api_key_auth.RefuseStrayApiKeyMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     # Staff preferences (timezone/language/theme) for /admin/, resolved from
@@ -1048,6 +1049,7 @@ MFA_TRUST_COOKIE_SAMESITE = os.getenv("MFA_TRUST_COOKIE_SAMESITE", "Strict")
 # plain Django view. An empty value disables the bound.
 ADMIN_LOGIN_THROTTLE_RATE = os.getenv("THROTTLE_ADMIN_LOGIN_RATE", "10/min")
 
+
 # Per-account login backoff (#61): delay doubles per failed login past the
 # threshold, capped, and resets on success. Cache-only like every throttle.
 ACCOUNT_LOGIN_BACKOFF_THRESHOLD = _env_positive_int(
@@ -1462,7 +1464,11 @@ REST_FRAMEWORK = {
     ],
     # Endpoints opt in with a ``throttle_scope``; views without one are
     # unthrottled.
-    "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
+    # ApiKeyThrottle does nothing unless an API key authenticated the request.
+    "DEFAULT_THROTTLE_CLASSES": (
+        "rest_framework.throttling.ScopedRateThrottle",
+        "accounts.api_key_throttle.ApiKeyThrottle",
+    ),
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
         "invoice": os.getenv("THROTTLE_INVOICE_RATE", "30/min"),

@@ -1135,6 +1135,7 @@ paths:
       - admin
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -1229,6 +1230,14 @@ paths:
         The service owns the contract (atomic + select_for_update, below-zero
         guard, ledger row); this only maps HTTP onto it, and the movement row is
         the audit record.
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       tags:
       - admin
       requestBody:
@@ -1245,6 +1254,7 @@ paths:
         required: true
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '201':
           content:
@@ -1265,6 +1275,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -1296,6 +1312,7 @@ paths:
       - admin
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -1332,6 +1349,7 @@ paths:
       - admin
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -1366,6 +1384,13 @@ paths:
         the refund seam instead. Idempotent: a re-cancel is a no-op 200 with no
         second audit row, and ``cancelled_at`` is written once.
       parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       - in: path
         name: order_id
         schema:
@@ -1375,6 +1400,7 @@ paths:
       - admin
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -1411,10 +1437,18 @@ paths:
       operationId: admin_orders_fulfill_create
       description: |-
         POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
-        lock, so concurrent calls cannot skip a step; deliberately not idempotent.
+        lock, so concurrent calls cannot skip a step. Not idempotent unless the
+        caller is an API key, which must send ``Idempotency-Key``.
         Callers holding only ``orders.fulfill`` are scoped to the fulfilment
         queue, and an out-of-queue order gets the same 404 as an unknown id.
       parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       - in: path
         name: order_id
         schema:
@@ -1424,12 +1458,19 @@ paths:
       - admin
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminOrderTransition'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '401':
           content:
@@ -1515,6 +1556,7 @@ paths:
         required: true
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -1572,6 +1614,14 @@ paths:
 
         Targets are locked and validated as a set and written in bulk; an invalid
         item refuses the whole batch.
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       tags:
       - admin
       requestBody:
@@ -1588,6 +1638,7 @@ paths:
         required: true
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -1613,6 +1664,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/products/bulk-stock/:
     post:
       operationId: admin_products_bulk_stock_create
@@ -1623,6 +1680,14 @@ paths:
         ascending and every variant row ascending; targets and new levels are
         validated in memory and written in bulk, so a refusal writes nothing and a
         failure rolls the whole batch back.
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       tags:
       - admin
       requestBody:
@@ -1639,6 +1704,7 @@ paths:
         required: true
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '201':
           content:
@@ -1659,6 +1725,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -2865,6 +2937,7 @@ paths:
       - store
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -2882,6 +2955,14 @@ paths:
       operationId: store_products_create
       description: JSON only. To add a photo, create the product and then PATCH it
         with multipart form data.
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       tags:
       - store
       requestBody:
@@ -2892,6 +2973,7 @@ paths:
         required: true
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '201':
           content:
@@ -2917,6 +2999,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/products/{slug}/:
     get:
       operationId: store_products_retrieve_2
@@ -2930,6 +3018,7 @@ paths:
       - store
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -2946,6 +3035,13 @@ paths:
     put:
       operationId: store_products_update
       parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       - in: path
         name: slug
         schema:
@@ -2967,6 +3063,7 @@ paths:
         required: true
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -2993,6 +3090,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -3001,6 +3104,13 @@ paths:
     patch:
       operationId: store_products_partial_update
       parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       - in: path
         name: slug
         schema:
@@ -3021,6 +3131,7 @@ paths:
               $ref: '#/components/schemas/Patched_ProductWrite'
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '200':
           content:
@@ -3052,9 +3163,22 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     delete:
       operationId: store_products_destroy
       parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       - in: path
         name: slug
         schema:
@@ -3064,6 +3188,7 @@ paths:
       - store
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '204':
           description: No response body
@@ -3194,6 +3319,14 @@ paths:
         The service owns the contract (atomic + select_for_update, below-zero
         guard, ledger row); this only maps HTTP onto it, and the movement row is
         the audit record.
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+        description: 'Required with an API key: one value per intended action. A retry
+          with the same body returns the first result; a different request under the
+          same value is refused (409).'
       tags:
       - store
       requestBody:
@@ -3210,6 +3343,7 @@ paths:
         required: true
       security:
       - jwtAuth: []
+      - apiKeyAuth: []
       responses:
         '201':
           content:
@@ -3230,6 +3364,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -5636,6 +5776,11 @@ components:
       - order_item
       - quantity_returned
   securitySchemes:
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: A staff API key, sent as `Api-Key <key>`.
     cookieAuth:
       type: apiKey
       in: cookie

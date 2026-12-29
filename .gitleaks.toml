@@ -3,6 +3,12 @@
 [extend]
 useDefault = true
 
+[[rules]]
+id = "cartwright-staff-api-key"
+description = "Cartwright staff API key"
+regex = '''cwk_[A-Za-z0-9_-]{43}'''
+keywords = ["cwk_"]
+
 [allowlist]
   description = "Documented dummy/test credentials (never real secrets)"
   regexes = [
