@@ -87,7 +87,6 @@ def _classify(record, *, currency, expected_minor, expected_note, bound):
     # be attributed here, and only a different amount rules it out, even when its
     # gateway id is already bound to another row.
     if note is None:
-        # Excludable only when its amount proves it is not ours.
         if amount_readable and not amount_matches:
             return False, None
         return False, (
