@@ -1,0 +1,16 @@
+{
+  "duration": 64,
+  "own": 0.75, "your": 1.25, "store": 1.75, "still": 2.45, "rent": 3.15,
+  "dotPass": 5.6,
+  "plugins": 6.35, "prayers": 7.25, "sheet": 8.2,
+  "logoSmash": 9.75, "logoLock": 11.35, "hubPass": 13.45,
+  "typeStart": 14.7, "enter": 16.6, "termStart": 16.85, "url": 20.0, "urlPass": 21.8,
+  "whip": 23.7, "stockFocus": 27.3,
+  "raceWord": 29.0, "raceGo": 28.8, "grab": 30.7,
+  "burst": 30.95, "lockShut": 31.35, "bonk": 31.6, "morph": 32.0, "catch": 33.0,
+  "whip2": 35.0,
+  "plateOut": 39.6, "tap1": 42.4, "tap2": 43.5, "tap3": 44.6, "write": 45.0, "snap": 48.0,
+  "trap": 48.35, "land": 49.75,
+  "hit1": 52.0, "hit2": 53.35, "hit3": 54.7, "hit4": 56.7,
+  "outroLock": 59.4, "caption": 60.1
+}

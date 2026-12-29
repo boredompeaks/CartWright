@@ -1,0 +1,28 @@
+{
+  "name": "cartwright-film",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Cartwright launch film: one continuous camera move, built with Remotion and Three.js",
+  "scripts": {
+    "studio": "remotion studio",
+    "audio": "python3 tools/sound.py",
+    "render": "remotion render CartwrightFilm out/cartwright-film.mp4",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.2.8",
+    "@fontsource/jetbrains-mono": "^5.2.8",
+    "@remotion/cli": "4.0.552",
+    "opentype.js": "1.3.4",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "remotion": "4.0.552",
+    "three": "0.180.0"
+  },
+  "devDependencies": {
+    "@types/opentype.js": "1.3.8",
+    "@types/react": "19.2.7",
+    "@types/three": "0.180.0",
+    "typescript": "5.9.3"
+  }
+}
