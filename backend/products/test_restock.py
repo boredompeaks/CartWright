@@ -1562,6 +1562,7 @@ class RestockConcurrencyTests(TransactionTestCase):
             category="Floral",
             stock=0,
         )
+        product.variants.create(name="Default", price=Decimal("10.00"), stock=0)
         from django.contrib.auth.models import User
 
         for name in ("racer1", "racer2"):
@@ -1591,7 +1592,7 @@ class RestockConcurrencyTests(TransactionTestCase):
             thread.join(timeout=60)
         self.assertEqual(errors, [])
         product.refresh_from_db()
-        self.assertEqual(product.stock, 6)
+        self.assertEqual(product.variants.get().stock, 6)
         self.assertEqual(product.restock_cycle, 1)
         self.assertEqual(NotificationOutbox.objects.count(), 2)
         self.assertEqual(NotificationIntent.objects.count(), 2)
@@ -1799,6 +1800,7 @@ class RestockConcurrencyTests(TransactionTestCase):
             category="Floral",
             stock=0,
         )
+        product.variants.create(name="Default", price=Decimal("10.00"), stock=0)
         preference = RestockNotification.objects.create(
             user=User.objects.create_user(
                 username="stalewatcher", email="stalewatcher@example.com", password="x"
