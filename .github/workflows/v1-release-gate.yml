@@ -1,0 +1,41 @@
+# Release test for v1: the documented install, upgrade, rollback and restore on
+# clean runners. No secrets, no publish, no deploy. Logic: scripts/v1_gate/.
+name: v1-release-gate
+
+on:
+  push:
+    branches: [agent/test/v1-release-gate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v1-release-gate
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [install, manual, upgrade, recovery]
+    env:
+      GATE_OLD: 2e018708f478e3fe1feb99f72e881f3802082c9d
+      GATE_NEW: 4a3873e347af4dc2ca974efbe9c4dfc61c09b837
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: ${{ matrix.job }}
+        run: python3 scripts/v1_gate/gate.py ${{ matrix.job }}
+
+      - name: Container logs
+        if: failure()
+        run: |
+          cd "$RUNNER_TEMP/store"
+          docker compose logs --no-color --tail 150
