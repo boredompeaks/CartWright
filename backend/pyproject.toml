@@ -156,7 +156,7 @@ files = [
     "orders/maintenance.py",
     "orders/models.py",
     "orders/provider.py",
-    "orders/refunds.py",
+    "orders/refunds",
     "orders/replay.py",
     "orders/returns.py",
     "orders/serializers.py",

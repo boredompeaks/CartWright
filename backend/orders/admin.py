@@ -1444,7 +1444,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             # [6.12.6] The request's own half of the privileged-action
             # trail; issue_refund records the money's half against the
             # Refund row. The hook never raises to its caller: the settle
-            # path contains it in a SAVEPOINT (refunds._run_on_settled) and
+            # path contains it in a SAVEPOINT (settlement.run_on_settled) and
             # the replay path in its own transaction below, both logging a
             # failure. A log_change failure is therefore contained without
             # swallowing it inside an already-aborted transaction.
