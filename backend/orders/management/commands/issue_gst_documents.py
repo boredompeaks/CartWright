@@ -4,7 +4,7 @@ from orders.documents import issue_due_documents
 
 
 class Command(BaseCommand):
-    help = "Create the GST invoices that are now due."
+    help = "Create the GST invoices and credit notes that are now due."
 
     def handle(self, *args, **options):
         created = issue_due_documents()

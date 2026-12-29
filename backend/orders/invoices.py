@@ -23,7 +23,6 @@ from .tax import assert_order_tax_reconciles
 # India's financial year and invoice dates are IST, whatever TIME_ZONE says.
 INVOICE_TIME_ZONE = ZoneInfo("Asia/Kolkata")
 GST_KINDS = frozenset({"cgst", "sgst", "utgst", "igst", "cess"})
-INVOICEABLE_STATUSES = frozenset({"confirmed", "shipped", "delivered"})
 # Paid, or cash still expected: what staff may invoice ahead of dispatch.
 INVOICEABLE_PAYMENTS = CAPTURED_MONEY_PAYMENT_STATUSES | {
     "cod_pending",
@@ -65,6 +64,13 @@ def issue_invoice(order, *, early=False):
     _check_printable(data)
     invoice = create_numbered(Invoice, "INV", {"order": order}, day, data=data)
     order.document_refusals.filter(kind=DocumentRefusal.Kind.INVOICE).delete()
+    return invoice
+
+
+def issued_invoice(order):
+    invoice = Invoice.objects.filter(order=order).first()
+    if invoice is None:
+        raise InvoiceUnavailable("no invoice has been issued yet")
     return invoice
 
 

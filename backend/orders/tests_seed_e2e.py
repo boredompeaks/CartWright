@@ -16,7 +16,7 @@ from django.utils import timezone
 from accounts.models import TOTPDevice
 from common import totp
 from orders.management.commands import seed_e2e
-from orders.models import Coupon, Invoice, Order, OrderItem
+from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
 from products.models import Product
 from shipping.lifecycle import sync_order_status
 from shipping.models import (
@@ -496,6 +496,15 @@ class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
                 financial_year="26-27",
                 sequence=number,
                 number=f"INV/26-27/{number:06d}",
+                issued_on=timezone.localdate(),
+                data={},
+            )
+            CreditNote.objects.create(
+                invoice=order.invoice,
+                source_key=f"refund:rfnd_{number}",
+                financial_year="26-27",
+                sequence=number,
+                number=f"CN/26-27/{number:06d}",
                 issued_on=timezone.localdate(),
                 data={},
             )

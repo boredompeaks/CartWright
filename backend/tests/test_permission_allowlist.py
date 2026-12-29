@@ -199,6 +199,12 @@ ALLOWLIST.update(
 )
 ALLOWLIST.update(
     _public(
+        "/api/v1/store/orders/<int:order_id>/credit-note/",
+        _GUEST_ORDER_REASON,
+    )
+)
+ALLOWLIST.update(
+    _public(
         "/api/v1/store/orders/guest/recovery/",
         "Public: the caller lost the token; a code is mailed only to the "
         "order's own guest inbox and the answer is uniform.",

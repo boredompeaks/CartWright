@@ -87,6 +87,16 @@ the sweep cannot document are listed in the admin under "GST document problems",
 with the reason, and are retried until fixed. Migrations cannot be reversed once
 a number has been issued. Fonts: Noto, SIL OFL (`orders/fonts/`).
 
+A credit note (`CN/YY-YY/NNNNNN`, `orders/credit_notes.py`) is created by the
+same sweep and dated by the event: a processed refund, or for cash on delivery
+(which has no refund record) a refused, cancelled or received-back parcel.
+A note's total is the stored refund amount; cash returns are valued from the
+invoice lines, and the return that completes the order includes shipping. Each
+line is taxed at its invoiced rate. The note prints the refund's stored tax when
+the lines can carry it at those rates, and the nearest figure they can when not;
+the note that credits the last of an invoice takes exactly what is left.
+`GET .../orders/<id>/credit-note/` and the order page give all of them as one PDF.
+
 ## GMV and KPIs
 
 - **GMV (gross payable)**: sum of `Order.total_amount` over orders in the

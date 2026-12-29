@@ -12,7 +12,7 @@ from django.http import Http404, HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
-from django.utils.html import format_html
+from django.utils.html import format_html, format_html_join
 
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
@@ -43,14 +43,14 @@ from .events import notify_transition
 
 # The committed-uses count the coupon changelist displays (#236).
 from .inventory import coupon_committed_uses
-from .invoice_pdf import invoice_response
-from .invoices import InvoiceUnavailable, issue_invoice
+from .invoices import InvoiceUnavailable
 
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
 # the order dimensions only).
 from .models import (
     Coupon,
+    CreditNote,
     DocumentRefusal,
     Invoice,
     Order,
@@ -92,6 +92,7 @@ from .state import (
 # ``items``, so the staff decision cannot read the list by a drifting second
 # rule.
 from .tax import REQUEST_KEY_PREFIX
+from .views.invoice import credit_note_download, invoice_download
 from .views.refund import refund_request_amount
 
 logger = logging.getLogger(__name__)
@@ -432,11 +433,16 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 name="orders_order_issue_refund",
             )
         ]
-        custom.append(
+        custom.extend(
             path(
-                "<path:object_id>/invoice/",
-                self.admin_site.admin_view(self.invoice_view),
-                name="orders_order_invoice",
+                f"<path:object_id>/{slug}/",
+                self.admin_site.admin_view(self.gst_document_view),
+                {"download": download},
+                name="orders_order_" + slug.replace("-", "_"),
+            )
+            for slug, download in (
+                ("invoice", invoice_download),
+                ("credit-note", credit_note_download),
             )
         )
         return custom + urls
@@ -445,20 +451,29 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     def gst_invoice(self, obj):
         if obj.pk is None:
             return "—"
-        url = reverse("admin:orders_order_invoice", args=[obj.pk])
-        if Invoice.objects.filter(order=obj).exists():
-            return format_html(
-                '<a class="button" href="{}">Download GST invoice</a>', url
+        notes = CreditNote.objects.filter(invoice__order=obj)
+        documents = [
+            ("invoice", "GST invoice", Invoice.objects.filter(order=obj).exists())
+        ]
+        if notes.exists():
+            documents.append(("credit_note", "credit notes", True))
+        elif obj.refunds.filter(status=Refund.Status.PROCESSED).exists():
+            documents.append(("credit_note", "credit notes", False))
+        buttons = []
+        for name, label, issued in documents:
+            url = reverse(f"admin:orders_order_{name}", args=[obj.pk])
+            # The button submits the change form, which carries the CSRF token.
+            template = (
+                '<a class="button" href="{}">Download {}</a>'
+                if issued
+                else '<button type="submit" class="button" formmethod="post"'
+                ' formaction="{}" formnovalidate>Issue {}</button>'
             )
-        # Submits the surrounding change form, which carries the CSRF token.
-        return format_html(
-            '<button type="submit" class="button" formmethod="post"'
-            ' formaction="{}" formnovalidate>Issue GST invoice</button>',
-            url,
-        )
+            buttons.append((format_html(template, url, label),))
+        return format_html_join(" ", "{}", buttons)
 
-    def invoice_view(self, request, object_id):
-        """POST issues the invoice if need be; GET only downloads one."""
+    def gst_document_view(self, request, object_id, download):
+        """POST issues what is due; GET only downloads what already exists."""
         issuing = request.method == "POST"
         if not (
             self.has_change_permission(request)
@@ -469,15 +484,9 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if order is None:
             raise Http404
         try:
-            if issuing:
-                invoice = issue_invoice(order, early=True)
-            else:
-                invoice = Invoice.objects.filter(order=order).first()
-                if invoice is None:
-                    raise InvoiceUnavailable("none has been issued yet")
-            return invoice_response(invoice)
+            return download(order, issue=issuing, early=True)
         except InvoiceUnavailable as exc:
-            self.message_user(request, f"No invoice: {exc.message}.", messages.ERROR)
+            self.message_user(request, f"No document: {exc.message}.", messages.ERROR)
             return HttpResponseRedirect(
                 reverse("admin:orders_order_change", args=[order.pk])
             )
