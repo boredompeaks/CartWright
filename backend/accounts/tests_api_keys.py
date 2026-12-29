@@ -23,12 +23,16 @@ from PIL import Image
 from rest_framework.test import APIClient
 from rest_framework.throttling import SimpleRateThrottle
 
+from accounts import api_keys
 from accounts.api_key_auth import ApiKeyAuthentication, ApiKeyFailureThrottle
 from accounts.api_key_throttle import ApiKeyThrottle
 from accounts.api_keys import KeyRefused, create_key, revoke_key
-from accounts.models import ApiKey, TOTPDevice
+from accounts.models import ApiKey, PendingEmailVerification, TOTPDevice
 from accounts.services import erase_account
-from accounts.tokens import password_reset_token_generator
+from accounts.tokens import (
+    email_verification_token_generator,
+    password_reset_token_generator,
+)
 from common import totp
 from common.idempotency import IDEMPOTENCY_RETENTION
 from common.models import AuditEvent, IdempotencyRecord
@@ -250,7 +254,7 @@ class KeyLimitTests(ApiTestCase):
 class KeyLifecycleTests(ApiTestCase):
     def setUp(self):
         self.user = staff_user()
-        self.key, _ = create_key(self.user, "plugin")
+        self.key, self.secret = create_key(self.user, "plugin")
 
     def revoked(self):
         self.key.refresh_from_db()
@@ -281,7 +285,7 @@ class KeyLifecycleTests(ApiTestCase):
     def test_a_password_change_is_blocked_when_the_revoke_fails(self):
         before = self.user.password
         self.user.set_password("An0ther-Passphrase!")
-        with patch("accounts.api_keys._record", side_effect=RuntimeError):
+        with patch.object(api_keys, "_record", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
                 self.user.save()
         self.assertEqual(User.objects.get(pk=self.user.pk).password, before)
@@ -304,6 +308,26 @@ class KeyLifecycleTests(ApiTestCase):
                     key.refresh_from_db()
                     self.assertIsNotNone(key.revoked_at)
                     self.assertEqual(key_client(secret).get(ORDERS).status_code, 401)
+
+    def test_email_verification_neither_reactivates_nor_revives(self):
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+        PendingEmailVerification.objects.create(user=self.user)
+        response = self.client.post(
+            "/api/v1/account/verify-email/",
+            {
+                "uid": urlsafe_base64_encode(str(self.user.pk).encode()),
+                "token": email_verification_token_generator.make_token(self.user),
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+        self.user.is_active = True
+        self.user.save(update_fields=["is_active"])
+        self.assertTrue(self.revoked())
+        self.assertEqual(key_client(self.secret).get(ORDERS).status_code, 401)
 
     def test_an_unusable_password_revokes_once_not_on_every_save(self):
         self.user.set_unusable_password()
@@ -349,7 +373,7 @@ class KeyLifecycleTests(ApiTestCase):
         self.assertEqual(events.count(), 1)
 
     def test_error_reports_from_issuing_hide_the_key(self):
-        with patch("accounts.api_keys._record", side_effect=RuntimeError):
+        with patch.object(api_keys, "_record", side_effect=RuntimeError):
             try:
                 create_key(self.user, "boom")
             except RuntimeError as error:

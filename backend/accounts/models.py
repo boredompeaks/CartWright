@@ -156,6 +156,23 @@ class ApiKey(models.Model):
         return f"{self.name} ({self.prefix})"
 
 
+class PendingEmailVerification(models.Model):
+    """An account still awaiting its first email verification.
+
+    A database trigger removes the row on any write that activates the account.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="pending_email_verification",
+    )
+
+    def __str__(self):
+        return f"Pending verification for {self.user}"
+
+
 class Address(models.Model):
     """A saved delivery address owned by exactly one customer.
 

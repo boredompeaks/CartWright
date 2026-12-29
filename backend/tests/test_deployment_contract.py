@@ -1184,8 +1184,8 @@ class ProdLockContractTests(SimpleTestCase):
         )
         self.assertIn("-r requirements.lock", code)
 
-    # Counts derived by hand from the current tree: 27 in .in, 20 in
-    # prod.in, 89 in .lock, 57 in prod.lock, 810 prod.lock --hash= lines.
+    # Counts derived by hand from the current tree: 29 in .in, 22 in
+    # prod.in, 91 in .lock, 59 in prod.lock, 832 prod.lock --hash= lines.
     # (S10: +1 direct pin in each .in -- drf-spectacular[sidecar] -- and its
     # transitive closure, +9 in the full lock / +10 in prod incl. PyYAML;
     # base PR234's packaging direct pin is counted on both sides.)
@@ -1193,8 +1193,8 @@ class ProdLockContractTests(SimpleTestCase):
     def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
         runtime = parse_requirement_pins(read("backend/requirements.in"))
-        self.assertEqual(len(prod_in), 20)
-        self.assertEqual(len(runtime), 27)
+        self.assertEqual(len(prod_in), 22)
+        self.assertEqual(len(runtime), 29)
         missing, mismatched = pin_drift(prod_in, runtime)
         self.assertEqual(missing, {})
         self.assertEqual(mismatched, {})
@@ -1205,8 +1205,8 @@ class ProdLockContractTests(SimpleTestCase):
         prod_lock = parse_requirement_pins(prod_lock_text)
         full_lock = parse_requirement_pins(full_lock_text)
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
-        self.assertEqual(len(prod_lock), 57)
-        self.assertEqual(len(full_lock), 89)
+        self.assertEqual(len(prod_lock), 59)
+        self.assertEqual(len(full_lock), 91)
         for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
             with self.subTest(direct=len(direct)):
                 missing, mismatched = pin_drift(direct, lock)
@@ -1228,8 +1228,8 @@ class ProdLockContractTests(SimpleTestCase):
             with self.subTest(package=name):
                 self.assertTrue(spec.startswith("=="), f"{name}: {spec!r}")
         counts = lock_hash_counts(text)
-        self.assertEqual(len(counts), 57)
-        self.assertEqual(sum(counts.values()), 810)
+        self.assertEqual(len(counts), 59)
+        self.assertEqual(sum(counts.values()), 832)
         self.assertTrue(all(count >= 1 for count in counts.values()), counts)
 
     def test_both_dockerfiles_match_their_pinned_base_and_pin_source(self):

@@ -7,7 +7,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("accounts", "0006_totpdevice_failed_attempts"),
+        ("accounts", "0008_backfill_pending_verification"),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

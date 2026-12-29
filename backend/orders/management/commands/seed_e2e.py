@@ -58,7 +58,7 @@ from django.utils import timezone
 from accounts.models import TOTPDevice
 from common import totp
 from orders.checkout.writer import ORDER_NUMBER_ATTEMPTS, generate_order_number
-from orders.models import Coupon, Order, OrderItem
+from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
 from orders.state import fulfilment_for_status, payment_for_status
 from products.models import Product
 from shipping.models import (
@@ -675,10 +675,14 @@ def clean():
         Shipment.objects.filter(
             tracking_number__in=[row["tracking_number"] for row in shipment_rows]
         ).delete()
-        Order.objects.filter(
+        orders = Order.objects.filter(
             user__username=SUPERADMIN_USERNAME,
             idempotency_key__in=[row["idempotency_key"] for row in order_rows],
-        ).delete()
+        )
+        # PROTECT: documents issued during the walk go with their seeded order.
+        CreditNote.objects.filter(invoice__order__in=orders).delete()
+        Invoice.objects.filter(order__in=orders).delete()
+        orders.delete()
         Product.objects.filter(slug__in=[row["slug"] for row in TEST_PRODUCTS]).delete()
         Coupon.objects.filter(code__in=[row["code"] for row in TEST_COUPONS]).delete()
         ShippingRate.objects.filter(
