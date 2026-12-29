@@ -82,8 +82,10 @@ the `issue_gst_documents` sweep (every minute under Celery beat; run it from
 cron otherwise). Staff can print it from the order page before marking it
 shipped; the customer gets `GET .../orders/<id>/invoice/` once shipped. It stays
 available after refunds, which are recorded as credit notes. Orders shipped
-before "Invoice orders shipped from" (Invoice settings) are left alone. Fonts:
-Noto, SIL OFL (`orders/fonts/`).
+before "Invoice orders shipped from" (Invoice settings) are left alone. Orders
+the sweep cannot document are listed in the admin under "GST document problems",
+with the reason, and are retried until fixed. Migrations cannot be reversed once
+a number has been issued. Fonts: Noto, SIL OFL (`orders/fonts/`).
 
 ## GMV and KPIs
 

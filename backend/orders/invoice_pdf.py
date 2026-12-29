@@ -31,6 +31,9 @@ for _name in ("Title", "BodyText"):
     _STYLES[_name].fontName = _FONT.fontName
     _STYLES[_name].shaping = 1
 _JOINERS = ("\u200c", "\u200d")
+# Layout cost grows with the square of a paragraph's lines, so both are bounded.
+_MAX_LINES = 12
+_MAX_CHARS = 1000
 _COLUMNS = ("Description", "HSN/SAC", "Qty", "Taxable value", "Tax", "Amount")
 _WIDTHS = [w * mm for w in (54, 24, 12, 28, 36, 26)]
 _GRID = TableStyle(
@@ -53,9 +56,18 @@ def printable(text):
 def _text(*parts, style="BodyText"):
     # Escaped: customer text must never be read as reportlab markup.
     body = "<br/>".join(
-        "<br/>".join(escape(line) for line in str(part).splitlines()) for part in parts
+        "<br/>".join(escape(line) for line in _lines(str(part))) for part in parts
     )
     return Paragraph(body, _STYLES[style])
+
+
+def _lines(text):
+    if len(text) > _MAX_CHARS:
+        text = f"{text[:_MAX_CHARS]} [...]"
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) > _MAX_LINES:
+        lines[_MAX_LINES - 1 :] = [" ".join(lines[_MAX_LINES - 1 :])]
+    return lines
 
 
 def render_invoice(invoice):

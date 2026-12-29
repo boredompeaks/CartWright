@@ -16,7 +16,7 @@ from tax.policy import TaxNotReconciled
 from tax.regimes import state_name
 
 from .invoice_pdf import printable
-from .models import Invoice
+from .models import DocumentRefusal, Invoice
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 from .tax import assert_order_tax_reconciles
 
@@ -35,11 +35,13 @@ _LAST_SEQUENCE = 999_999
 
 
 class InvoiceUnavailable(Exception):
-    """No invoice can be issued for this order; ``message`` is fit to show."""
+    """No document can be issued. ``message`` is for staff, ``public_message``
+    for the customer."""
 
-    def __init__(self, message):
+    def __init__(self, message, public_message=None):
         super().__init__(message)
         self.message = message
+        self.public_message = public_message or message
 
 
 def issue_invoice(order, *, early=False):
@@ -61,7 +63,9 @@ def issue_invoice(order, *, early=False):
         raise InvoiceUnavailable("this order shipped before invoicing started")
     data = _snapshot(order)
     _check_printable(data)
-    return create_numbered(Invoice, "INV", {"order": order}, day, data=data)
+    invoice = create_numbered(Invoice, "INV", {"order": order}, day, data=data)
+    order.document_refusals.filter(kind=DocumentRefusal.Kind.INVOICE).delete()
+    return invoice
 
 
 def _ready_to_pack(order):
@@ -127,7 +131,8 @@ def _seller():
     seller = InvoiceSettings.load().seller()
     if not (seller["name"] and seller["address"] and seller["gstin"]):
         raise InvoiceUnavailable(
-            "set the seller name, address and GSTIN in Invoice settings"
+            "set the seller name, address and GSTIN in Invoice settings",
+            "invoices are not available yet",
         )
     return seller
 

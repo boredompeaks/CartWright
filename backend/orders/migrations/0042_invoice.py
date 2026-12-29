@@ -2,6 +2,14 @@
 
 import django.db.models.deletion
 from django.db import migrations, models
+from django.db.migrations.exceptions import IrreversibleError
+
+
+def keep_issued_numbers(apps, schema_editor):
+    """Dropping the table would let numbers already given out be used again."""
+    invoices = apps.get_model("orders", "Invoice").objects
+    if invoices.using(schema_editor.connection.alias).exists():
+        raise IrreversibleError("GST invoices have been issued; not reversing")
 
 
 class Migration(migrations.Migration):
@@ -46,4 +54,48 @@ class Migration(migrations.Migration):
                 ],
             },
         ),
+        migrations.CreateModel(
+            name="DocumentRefusal",
+            fields=[
+                (
+                    "id",
+                    models.BigAutoField(
+                        auto_created=True,
+                        primary_key=True,
+                        serialize=False,
+                        verbose_name="ID",
+                    ),
+                ),
+                (
+                    "kind",
+                    models.CharField(
+                        choices=[
+                            ("invoice", "Invoice"),
+                            ("credit_note", "Credit note"),
+                        ],
+                        max_length=12,
+                    ),
+                ),
+                ("reason", models.CharField(max_length=200)),
+                ("attempted_at", models.DateTimeField()),
+                (
+                    "order",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="document_refusals",
+                        to="orders.order",
+                    ),
+                ),
+            ],
+            options={
+                "verbose_name": "GST document problem",
+                "constraints": [
+                    models.UniqueConstraint(
+                        fields=("order", "kind"), name="documentrefusal_order_kind"
+                    )
+                ],
+            },
+        ),
+        # Last, so that it runs first when reversing.
+        migrations.RunPython(migrations.RunPython.noop, keep_issued_numbers),
     ]

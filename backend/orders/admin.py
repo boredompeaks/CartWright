@@ -51,6 +51,8 @@ from .invoices import InvoiceUnavailable, issue_invoice
 # the order dimensions only).
 from .models import (
     Coupon,
+    DocumentRefusal,
+    Invoice,
     Order,
     OrderItem,
     OrderStatusEvent,
@@ -443,19 +445,37 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     def gst_invoice(self, obj):
         if obj.pk is None:
             return "—"
+        url = reverse("admin:orders_order_invoice", args=[obj.pk])
+        if Invoice.objects.filter(order=obj).exists():
+            return format_html(
+                '<a class="button" href="{}">Download GST invoice</a>', url
+            )
+        # Submits the surrounding change form, which carries the CSRF token.
         return format_html(
-            '<a class="button" href="{}">Download GST invoice</a>',
-            reverse("admin:orders_order_invoice", args=[obj.pk]),
+            '<button type="submit" class="button" formmethod="post"'
+            ' formaction="{}" formnovalidate>Issue GST invoice</button>',
+            url,
         )
 
     def invoice_view(self, request, object_id):
-        if not self.has_view_permission(request):
+        """POST issues the invoice if need be; GET only downloads one."""
+        issuing = request.method == "POST"
+        if not (
+            self.has_change_permission(request)
+            or (not issuing and self.has_view_permission(request))
+        ):
             raise PermissionDenied
         order = self.get_object(request, object_id)
         if order is None:
             raise Http404
         try:
-            return invoice_response(issue_invoice(order, early=True))
+            if issuing:
+                invoice = issue_invoice(order, early=True)
+            else:
+                invoice = Invoice.objects.filter(order=order).first()
+                if invoice is None:
+                    raise InvoiceUnavailable("none has been issued yet")
+            return invoice_response(invoice)
         except InvoiceUnavailable as exc:
             self.message_user(request, f"No invoice: {exc.message}.", messages.ERROR)
             return HttpResponseRedirect(
@@ -1114,6 +1134,25 @@ class OrderTaxLineAdmin(RoleAwareModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False  # financial history is never deletable
+
+
+@admin.register(DocumentRefusal)
+class DocumentRefusalAdmin(RoleAwareModelAdmin):
+    """Orders the GST sweep could not document; rows clear once it can."""
+
+    capability_map = {"view": "orders.read"}
+    list_display = ("order", "kind", "reason", "attempted_at")
+    list_filter = ("kind",)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .exclude(kind=DocumentRefusal.Kind.INVOICE, order__invoice__isnull=False)
+        )
+
+    def has_add_permission(self, request):
+        return False
 
 
 @admin.register(Coupon)
