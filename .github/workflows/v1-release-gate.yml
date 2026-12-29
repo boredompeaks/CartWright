@@ -12,7 +12,7 @@ permissions:
 env:
   # The commit under test. Change this line to rerun on another one; it must be
   # on a branch of this repository.
-  GATE_NEW: 260ff468a49c7f78ac64bd3571b2d83d2c555d75
+  GATE_NEW: a1d55bbcb26475fb5405f4dbad9226ef298e0909
   # The release upgraded from.
   GATE_OLD: 2e018708f478e3fe1feb99f72e881f3802082c9d
 
