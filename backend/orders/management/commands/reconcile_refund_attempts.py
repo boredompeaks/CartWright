@@ -55,6 +55,96 @@ SOURCE = "RECONCILE"
 ABSENCE_GRACE = timedelta(seconds=settings.RAZORPAY_TIMEOUT + 60)
 
 
+def _ids_bound_elsewhere(row):
+    """Gateway refund ids that already belong to another row."""
+    return set(
+        Refund.objects.exclude(pk=row.pk)
+        .exclude(gateway_refund_id__isnull=True)
+        .exclude(gateway_refund_id="")
+        .values_list("gateway_refund_id", flat=True)
+    )
+
+
+def _classify(record, *, currency, expected_minor, expected_note, bound):
+    """How one listed refund bears on an attempt.
+
+    Returns ``(is_candidate, why_undecidable)``; ``(False, None)`` means the
+    record is provably not this attempt's.
+    """
+    notes = record.raw.get("notes") if isinstance(record.raw, dict) else None
+    note = notes.get(REFUND_ATTEMPT_NOTE) if isinstance(notes, dict) else None
+    amount_readable = (
+        not isinstance(record.amount_minor, bool)
+        and isinstance(record.amount_minor, int)
+        and isinstance(record.currency, str)
+    )
+    amount_matches = (
+        amount_readable
+        and record.amount_minor == expected_minor
+        and record.currency.upper() == str(currency).upper()
+    )
+    # Another attempt's refund is proven by its own note. With no note it cannot
+    # be attributed here, and only a different amount rules it out, even when its
+    # gateway id is already bound to another row.
+    if note is None:
+        if amount_readable and not amount_matches:
+            return False, None
+        return False, (
+            "has no attempt note, so it cannot be excluded as this attempt's refund"
+        )
+    if note != expected_note:
+        return False, None
+    if record.id in bound:
+        return False, "its gateway id is already bound to another row"
+    if amount_matches:
+        return True, None
+    return (
+        False,
+        "carries this attempt's note but its amount or currency cannot be bound",
+    )
+
+
+def _sort_records(records, *, payment_id, **expected):
+    """Split a payment's listing into candidates and ``(record, why)`` pairs."""
+    candidates = []
+    undecidable = []
+    for record in records:
+        if not record.id:
+            continue
+        if record.payment_id and record.payment_id != payment_id:
+            continue
+        is_candidate, why = _classify(record, **expected)
+        if is_candidate:
+            candidates.append(record)
+        elif why is not None:
+            undecidable.append((record, why))
+    return candidates, undecidable
+
+
+def _within_grace(attempted_at, now):
+    """True while the gateway request could still be in flight."""
+    return attempted_at is not None and attempted_at > now - ABSENCE_GRACE
+
+
+def _proof_still_applies(fresh, listed, now):
+    """True when the listing taken for ``listed`` still describes ``fresh``.
+
+    A retry since that snapshot is a different attempt, whose money the
+    listing says nothing about.
+    """
+    return (
+        # The listing was taken against `listed`'s marker. An attempt made since then
+        # (marker moved, lapsed, swept back) may have moved money the snapshot never
+        # saw, so proving absence would clear its block. The grace is re-checked on
+        # the FRESH marker for the same reason.
+        fresh.status == Refund.Status.FAILED
+        and fresh.failure_code == Refund.FailureCode.RECONCILE_REQUIRED
+        and fresh.reconciled_absent_at is None
+        and fresh.gateway_attempted_at == listed.gateway_attempted_at
+        and not _within_grace(fresh.gateway_attempted_at, now)
+    )
+
+
 class Command(BaseCommand):
     help = (
         "Reconcile refund attempts whose gateway outcome is unknown against "
@@ -129,86 +219,28 @@ class Command(BaseCommand):
         )
 
     def _resolve(self, row, adapter, *, now, dry_run):
+        """Decide one row: "adopted", "verified_absent" or "ambiguous"."""
         order = row.order
-        payment_id = order.razorpay_payment_id
         label = f"refund {row.pk} (order {order.pk}, {row.amount} {order.currency})"
-        if not payment_id:
+        if not order.razorpay_payment_id:
             self.stdout.write(f"{label}: no gateway payment; operator review")
             return "ambiguous"
-
-        try:
-            records = list_refunds_for_payment(adapter, payment_id)
-        except ProviderUnavailable as exc:
-            raise CommandError(
-                f"gateway refund listing failed for {label}: {exc}"
-            ) from exc
-
-        bound = set(
-            Refund.objects.exclude(pk=row.pk)
-            .exclude(gateway_refund_id__isnull=True)
-            .exclude(gateway_refund_id="")
-            .values_list("gateway_refund_id", flat=True)
-        )
+        records = self._listing(adapter, order.razorpay_payment_id, label)
+        bound = _ids_bound_elsewhere(row)
         try:
             expected_minor = to_minor_units(quantize_money(row.amount), order.currency)
         except Exception as exc:
             self.stdout.write(f"{label}: amount has no minor unit ({exc})")
             return "ambiguous"
 
-        expected_note = gateway_refund_key(row)
-        candidates = []
-        undecidable = []
-        for record in records:
-            if not record.id:
-                continue
-            if record.payment_id and record.payment_id != payment_id:
-                continue
-            notes = record.raw.get("notes") if isinstance(record.raw, dict) else None
-            note = notes.get(REFUND_ATTEMPT_NOTE) if isinstance(notes, dict) else None
-            amount_readable = (
-                not isinstance(record.amount_minor, bool)
-                and isinstance(record.amount_minor, int)
-                and isinstance(record.currency, str)
-            )
-            amount_matches = (
-                amount_readable
-                and record.amount_minor == expected_minor
-                and record.currency.upper() == str(order.currency).upper()
-            )
-            if note is not None and note != expected_note:
-                # Another attempt's refund, proven by its own note.
-                continue
-            if note is None:
-                # No note: it cannot be attributed to this attempt, and it is
-                # excludable only when its amount proves it is not ours. An
-                # unnoted refund of a different amount is not ambiguous even
-                # when its gateway id is already bound to another row.
-                if amount_readable and not amount_matches:
-                    continue
-                undecidable.append(
-                    (
-                        record,
-                        "has no attempt note, so it cannot be excluded as this "
-                        "attempt's refund",
-                    )
-                )
-                continue
-            if record.id in bound:
-                undecidable.append(
-                    (record, "its gateway id is already bound to another row")
-                )
-                continue
-            if amount_matches:
-                candidates.append(record)
-            else:
-                undecidable.append(
-                    (
-                        record,
-                        "carries this attempt's note but its amount or "
-                        "currency cannot be bound",
-                    )
-                )
-
+        candidates, undecidable = _sort_records(
+            records,
+            payment_id=order.razorpay_payment_id,
+            currency=order.currency,
+            expected_minor=expected_minor,
+            expected_note=gateway_refund_key(row),
+            bound=bound,
+        )
         if len(candidates) > 1 or (candidates and undecidable):
             ids = ", ".join(str(record.id) for record in candidates)
             self.stdout.write(
@@ -217,68 +249,82 @@ class Command(BaseCommand):
                 "operator review"
             )
             return "ambiguous"
-        if not candidates and undecidable:
+        if undecidable:
             record, why = undecidable[0]
             self.stdout.write(
                 f"{label}: gateway refund {record.id} {why}; operator review"
             )
             return "ambiguous"
-        if len(candidates) == 1:
-            record = candidates[0]
-            if record.status != "processed":
-                self.stdout.write(
-                    f"{label}: gateway refund {record.id} is "
-                    f"{record.status!r}, not processed; operator review"
-                )
-                return "ambiguous"
-            if dry_run:
-                self.stdout.write(f"{label}: would adopt gateway refund {record.id}")
-                return "adopted"
-            try:
-                receipt = recover_and_settle(
-                    expired=row,
-                    order=order,
-                    echo_pk=None,
-                    gateway_refund_id=record.id,
-                    request=SimpleNamespace(user=None),
-                    source=SOURCE,
-                    on_settled=None,
-                )
-            except ExpiredRowChanged:
-                self.stdout.write(f"{label}: row changed concurrently; skipped")
-                return "ambiguous"
-            if receipt.refund.status != Refund.Status.PROCESSED:
-                # The provider has the money but the settle recheck refused to
-                # call it PROCESSED (settle_overdrawn): leave the operator
-                # signal the row already carries, never claim adoption.
-                self.stdout.write(
-                    f"{label}: gateway refund {record.id} found but the row "
-                    f"settled {receipt.refund.status} "
-                    f"({receipt.refund.failure_code}); operator review"
-                )
-                return "ambiguous"
-            self._audit(
-                "payment.refund_reconcile_adopted",
-                order,
-                {
-                    "refund_id": row.pk,
-                    "gateway_refund_id": record.id,
-                    "amount": str(row.amount),
-                },
-            )
-            self.stdout.write(
-                f"{label}: adopted gateway refund {record.id} and settled PROCESSED"
-            )
-            return "adopted"
+        if candidates:
+            return self._adopt(row, candidates[0], label, dry_run=dry_run)
+        return self._record_absence(row, label, now=now, dry_run=dry_run)
 
-        # Verified absence: the listing is complete and nothing in it can be
-        # this attempt's refund. The proof is recorded, but the row is left
-        # FAILED reconcile_required: the same-key retry is the runnable path
-        # (it re-verifies and executes), while a re-armed PENDING row would
-        # have no executor and would just lapse back into reconciliation.
-        if row.gateway_attempted_at is not None and (
-            row.gateway_attempted_at > now - ABSENCE_GRACE
-        ):
+    def _listing(self, adapter, payment_id, label):
+        try:
+            return list_refunds_for_payment(adapter, payment_id)
+        except ProviderUnavailable as exc:
+            raise CommandError(
+                f"gateway refund listing failed for {label}: {exc}"
+            ) from exc
+
+    def _adopt(self, row, record, label, *, dry_run):
+        """Settle the row under the one gateway refund that is provably its own."""
+        order = row.order
+        if record.status != "processed":
+            self.stdout.write(
+                f"{label}: gateway refund {record.id} is "
+                f"{record.status!r}, not processed; operator review"
+            )
+            return "ambiguous"
+        if dry_run:
+            self.stdout.write(f"{label}: would adopt gateway refund {record.id}")
+            return "adopted"
+        try:
+            receipt = recover_and_settle(
+                expired=row,
+                order=order,
+                echo_pk=None,
+                gateway_refund_id=record.id,
+                request=SimpleNamespace(user=None),
+                source=SOURCE,
+                on_settled=None,
+            )
+        except ExpiredRowChanged:
+            self.stdout.write(f"{label}: row changed concurrently; skipped")
+            return "ambiguous"
+        if receipt.refund.status != Refund.Status.PROCESSED:
+            # The settle recheck refused it (settle_overdrawn): the row keeps
+            # the operator signal, so never claim adoption.
+            self.stdout.write(
+                f"{label}: gateway refund {record.id} found but the row "
+                f"settled {receipt.refund.status} "
+                f"({receipt.refund.failure_code}); operator review"
+            )
+            return "ambiguous"
+        self._audit(
+            "payment.refund_reconcile_adopted",
+            order,
+            {
+                "refund_id": row.pk,
+                "gateway_refund_id": record.id,
+                "amount": str(row.amount),
+            },
+        )
+        self.stdout.write(
+            f"{label}: adopted gateway refund {record.id} and settled PROCESSED"
+        )
+        return "adopted"
+
+    def _record_absence(self, row, label, *, now, dry_run):
+        """Record that no listed refund can be this attempt's.
+
+        The row stays FAILED reconcile_required: the same-key retry is what
+        re-verifies and executes it.
+        """
+        # Verified absence: the listing is complete and nothing in it can be this
+        # attempt's refund. Only the proof is recorded. A re-armed PENDING row would
+        # have no executor and would lapse back into reconciliation.
+        if _within_grace(row.gateway_attempted_at, now):
             self.stdout.write(
                 f"{label}: attempt is younger than the absence grace window; "
                 "wait, then re-run"
@@ -291,38 +337,21 @@ class Command(BaseCommand):
             )
             return "verified_absent"
         with transaction.atomic():
-            locked_order = Order.objects.select_for_update().get(pk=order.pk)
+            locked_order = Order.objects.select_for_update().get(pk=row.order.pk)
             fresh = Refund.objects.select_for_update().get(pk=row.pk)
             proof_now = timezone.now()
-            if (
-                fresh.status != Refund.Status.FAILED
-                or fresh.failure_code != Refund.FailureCode.RECONCILE_REQUIRED
-                or fresh.reconciled_absent_at is not None
-                # The listing was taken against `row`'s marker. A retry that
-                # attempted again after that snapshot (marker moved, lapsed,
-                # swept back) is a different attempt whose money the snapshot
-                # says nothing about: proving it absent would clear the block
-                # for a possibly-moved attempt. The grace is re-checked on
-                # the FRESH marker for the same reason.
-                or fresh.gateway_attempted_at != row.gateway_attempted_at
-                or (
-                    fresh.gateway_attempted_at is not None
-                    and fresh.gateway_attempted_at > proof_now - ABSENCE_GRACE
+            updated = 0
+            if _proof_still_applies(fresh, row, proof_now):
+                updated = transition_refund(
+                    fresh,
+                    Refund.Status.FAILED,
+                    expected_from=Refund.Status.FAILED,
+                    attestation="reconcile_verified_absent",
+                    reconciled_absent_at=proof_now,
+                    # echo_candidate reads updated_at as its window close; a
+                    # proof write must not widen it.
+                    updated_at=fresh.updated_at,
                 )
-            ):
-                self.stdout.write(f"{label}: row changed concurrently; skipped")
-                return "ambiguous"
-            updated = transition_refund(
-                fresh,
-                Refund.Status.FAILED,
-                expected_from=Refund.Status.FAILED,
-                attestation="reconcile_verified_absent",
-                reconciled_absent_at=proof_now,
-                # Keep the sweep stamp: _echo_candidate reads updated_at as
-                # the window-close, and a proof write must not widen it to
-                # admit another attempt's later webhook echo.
-                updated_at=fresh.updated_at,
-            )
             if updated != 1:
                 self.stdout.write(f"{label}: row changed concurrently; skipped")
                 return "ambiguous"

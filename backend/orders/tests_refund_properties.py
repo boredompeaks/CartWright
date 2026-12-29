@@ -14,7 +14,9 @@ from unittest import mock
 from django.test import SimpleTestCase, tag
 
 from common.money import is_exact_minor_units
+from orders.management.commands.reconcile_refund_attempts import _classify
 from orders.models import REFUND_ALLOWED_TRANSITIONS, Refund
+from orders.provider import REFUND_ATTEMPT_NOTE
 from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
@@ -98,6 +100,41 @@ class RefundAmountProperties(SimpleTestCase):
                 self.assertEqual(amount.as_tuple().exponent, -2)
                 self.assertTrue(is_exact_minor_units(amount, currency))
                 self.assertEqual(parse_amount(amount, currency), amount)
+
+
+@tag("orders")
+class ReconcileClassificationProperties(SimpleTestCase):
+    def test_only_a_fully_matching_record_is_ever_adopted(self):
+        cases = itertools.product(
+            (None, "mine", "other"),
+            (500, 501, True, None),
+            ("INR", "inr", "USD", None),
+            (False, True),
+        )
+        for note, minor, currency, is_bound in cases:
+            record = SimpleNamespace(
+                id="rfnd_1",
+                raw={} if note is None else {"notes": {REFUND_ATTEMPT_NOTE: note}},
+                amount_minor=minor,
+                currency=currency,
+            )
+            with self.subTest(
+                note=note, minor=minor, currency=currency, bound=is_bound
+            ):
+                candidate, why = _classify(
+                    record,
+                    currency="INR",
+                    expected_minor=500,
+                    expected_note="mine",
+                    bound={"rfnd_1"} if is_bound else set(),
+                )
+                matches = minor == 500 and currency in ("INR", "inr")
+                self.assertEqual(candidate, note == "mine" and matches and not is_bound)
+                readable = minor in (500, 501) and minor is not True and currency
+                excluded = note == "other" or (
+                    note is None and bool(readable) and not matches
+                )
+                self.assertEqual(why is None, candidate or excluded)
 
 
 @tag("orders")
