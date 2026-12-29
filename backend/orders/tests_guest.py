@@ -16,10 +16,10 @@ from django.utils import timezone
 from common import notifications
 from common.roles import ROLE_FINANCE, ROLE_INVENTORY, ROLE_SUPPORT
 from common.testing import ApiTestCase
+from orders.access import GUEST_TOKEN_HEADER
 from orders.models import Order, OrderItem, OrderStatusEvent, PaymentEvent, Refund
 from orders.serializers import OrderSerializer
 from orders.state import TRIGGER_ORDER_CREATE
-from orders.views.checkout import GUEST_TOKEN_HEADER
 from products.models import StockMovement, StockReservation
 
 GUEST_EMAIL = "guest@example.com"
@@ -913,7 +913,7 @@ class GuestCheckoutLostResponseTests(GuestCheckoutTestBase):
         # claim code (guest/recovery -> guest/claim), which rotates the token.
         from django.db import OperationalError
 
-        from orders.views import checkout as checkout_views
+        from orders.checkout import replay as checkout_replay
 
         class FakeQueryTimeout(OperationalError):
             sqlstate = "57014"
@@ -922,7 +922,7 @@ class GuestCheckoutLostResponseTests(GuestCheckoutTestBase):
             raise FakeQueryTimeout("canceling statement due to statement timeout")
 
         key = "guest-lost-201"
-        with mock.patch.object(checkout_views, "OrderSerializer", side_effect=boom):
+        with mock.patch.object(checkout_replay, "OrderSerializer", side_effect=boom):
             lost = self.guest_post(idempotency_key=key, guest_email=GUEST_EMAIL)
         self.assertEqual(lost.status_code, 503, lost.content[:300])
         order = Order.objects.get()

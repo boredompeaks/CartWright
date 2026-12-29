@@ -10,9 +10,9 @@ from rest_framework.settings import api_settings
 from rest_framework.throttling import ScopedRateThrottle
 
 from common.testing import ApiTestCase
+from orders.checkout import pricing as checkout_pricing
 from orders.models import Order
 from orders.tests_tax import TAX_ON, TaxTestCase, _rule
-from orders.views import checkout
 from shipping.models import ShippingMethod, ShippingRate
 
 ESTIMATE_URL = "/api/v1/store/shipping/estimate/"
@@ -70,7 +70,7 @@ class CodQuoteTests(_QuoteMixin, ApiTestCase):
         def carrier(*, cod, **_parcel):
             return Decimal("80.00") if cod else Decimal("10.00")
 
-        with mock.patch.object(checkout, "adapter_shipping_amount", carrier):
+        with mock.patch.object(checkout_pricing, "adapter_shipping_amount", carrier):
             self.assertEqual(self.quote(), {"total": "1080.00"})
 
     def test_only_the_cod_quote_is_throttled(self):

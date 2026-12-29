@@ -21,7 +21,6 @@ from django.db.models import QuerySet
 from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
-from orders import refunds
 from orders.models import Order, Refund
 from orders.refunds import (
     RefundRefused,
@@ -29,6 +28,7 @@ from orders.refunds import (
     issue_refund,
     reserve_refund,
 )
+from orders.refunds import settlement as refund_settlement
 from orders.tests_held_auto_refund import COUNTING_ADAPTER, CountingAdapter
 
 REQUEST = SimpleNamespace(user=None)
@@ -76,7 +76,7 @@ class RefundMarkerRecoveryTests(TransactionTestCase):
             raise OperationalError(TIMEOUT)
 
         with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
-            with patch.object(refunds, "_settle_refund", timeout_once):
+            with patch.object(refund_settlement, "settle_refund", timeout_once):
                 with self.assertRaises(OperationalError):
                     execute_reserved_refund(REQUEST, refund_id=refund.pk)
         refund.refresh_from_db()

@@ -38,7 +38,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from orders.models import Refund
-from orders.refunds import _transition_refund
+from orders.refunds import transition_refund
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ class Command(BaseCommand):
                         if row.gateway_attempted_at is not None
                         else Refund.FailureCode.RESERVATION_EXPIRED
                     )
-                    updated = _transition_refund(
+                    updated = transition_refund(
                         row,
                         Refund.Status.FAILED,
                         expected_from=Refund.Status.PENDING,

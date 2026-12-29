@@ -30,7 +30,7 @@ available per policy (`rounding_mode=half_even`).
 
 ## Integration map
 
-- **Checkout** (`orders/views/checkout.py`): the policy is resolved **pre-lock**
+- **Checkout** (`orders/checkout/`): the policy is resolved **pre-lock**
   (a plain read in `_place_order`); the pure `quote_tax` runs **inside** the
   checkout transaction after the shipping amount is final and before any order
   row exists. A refusal rolls the whole block back.

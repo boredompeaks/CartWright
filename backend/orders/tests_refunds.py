@@ -43,7 +43,6 @@ from django.utils import timezone
 from common.money import UnsupportedCurrencyError
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET, ApiTestCase
-from orders import refunds as refunds_module
 from orders.models import Order, OrderItem, Refund
 from orders.provider import (
     ProviderRefundNotFound,
@@ -54,10 +53,12 @@ from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
     RefundRefused,
-    _parse_amount,
     issue_refund,
+    parse_amount,
     refund_payment,
 )
+from orders.refunds import audit as refund_audit
+from orders.refunds import gateway as refund_gateway
 from orders.returns import _exact_return_amount
 
 
@@ -261,7 +262,7 @@ class RefundGatewaySeamTests(SimpleTestCase):
         # An adapter bug/outage shape the core taxonomy does not name is
         # still ambiguous (money state unknown), never definitive and
         # never raw: the reservation must stay untouched downstream.
-        with mock.patch.object(refunds_module, "get_provider_adapter") as resolve:
+        with mock.patch.object(refund_gateway, "get_provider_adapter") as resolve:
             resolve.return_value.create_refund.side_effect = RuntimeError("boom")
 
             with self.assertRaises(RefundGatewayError) as caught:
@@ -499,8 +500,8 @@ class CurrencyExponentParseTests(SimpleTestCase):
     """#114 slice 2 literal oracles for the threaded refund parse."""
 
     def test_the_pinned_two_decimal_rounding_is_unchanged(self):
-        self.assertEqual(_parse_amount("0.015", "INR"), Decimal("0.02"))
-        self.assertEqual(_parse_amount("10.00", "USD"), Decimal("10.00"))
+        self.assertEqual(parse_amount("0.015", "INR"), Decimal("0.02"))
+        self.assertEqual(parse_amount("10.00", "USD"), Decimal("10.00"))
 
     def test_amounts_exact_in_minor_units_and_storage_are_accepted(self):
         for value, currency, expected in (
@@ -510,7 +511,7 @@ class CurrencyExponentParseTests(SimpleTestCase):
             ("1.20", "CLF", Decimal("1.20")),
         ):
             with self.subTest(value=value, currency=currency):
-                self.assertEqual(_parse_amount(value, currency), expected)
+                self.assertEqual(parse_amount(value, currency), expected)
 
     def test_amounts_not_exact_end_to_end_are_refused(self):
         for value, currency, message in (
@@ -521,13 +522,13 @@ class CurrencyExponentParseTests(SimpleTestCase):
         ):
             with self.subTest(value=value, currency=currency):
                 with self.assertRaises(RefundRefused) as caught:
-                    _parse_amount(value, currency)
+                    parse_amount(value, currency)
                 self.assertEqual(caught.exception.code, "invalid")
                 self.assertIn(message, caught.exception.message)
 
     def test_a_currency_with_no_minor_unit_is_refused(self):
         with self.assertRaises(RefundRefused) as caught:
-            _parse_amount("1.00", "XAU")
+            parse_amount("1.00", "XAU")
         self.assertEqual(caught.exception.code, "invalid")
         self.assertIn("has no minor unit", caught.exception.message)
 
@@ -1106,7 +1107,7 @@ class RefundTwoPhaseTests(RefundTestBase):
         order = self.captured_order()
 
         with mock.patch.object(
-            refunds_module,
+            refund_gateway,
             "refund_payment",
             side_effect=RefundGatewayError("gateway down"),
         ):
@@ -1238,7 +1239,7 @@ class TwoPhaseGatewayIsolationTests(TransactionTestCase):
         request.user = self.finance
 
         with mock.patch.object(
-            refunds_module, "refund_payment", side_effect=fake_refund_payment
+            refund_gateway, "refund_payment", side_effect=fake_refund_payment
         ):
             receipt = issue_refund(
                 request,
@@ -1314,7 +1315,7 @@ class RefundExpiredReopenTests(RefundTestBase):
 
     def attempt(self, adapter, order):
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             return issue_refund(
                 self.request_by(self.finance),
@@ -1461,7 +1462,7 @@ class RefundExpiredReopenTests(RefundTestBase):
 
         with (
             mock.patch.object(
-                refunds_module,
+                refund_audit,
                 "log_api_action",
                 side_effect=RuntimeError("audit down"),
             ),
@@ -1965,7 +1966,7 @@ class SettlementSavepointTests(RefundTestBase):
         def bad_audit(*_args, **_kwargs):
             self.failing_sql()
 
-        with mock.patch.object(refunds_module, "log_api_action", bad_audit):
+        with mock.patch.object(refund_audit, "log_api_action", bad_audit):
             receipt = issue_refund(
                 self.writer_request(),
                 order_id=order.id,
@@ -1995,7 +1996,7 @@ class SettlementSavepointTests(RefundTestBase):
         def bad_audit(*_args, **_kwargs):
             self.failing_sql()
 
-        with mock.patch.object(refunds_module, "log_api_action", bad_audit):
+        with mock.patch.object(refund_audit, "log_api_action", bad_audit):
             with self.assertRaises(RefundGatewayError):
                 issue_refund(
                     self.writer_request(),

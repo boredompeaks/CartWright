@@ -46,6 +46,7 @@ from orders.provider import (
     RefundRecord,
 )
 from orders.refunds import execute_reserved_refund, issue_refund, reserve_refund
+from orders.refunds import settlement as refund_settlement
 from orders.state import precondition_failures
 from orders.tests_webhooks import WEBHOOK_SECRET, WEBHOOK_URL, WebhookTestCase
 from orders.webhooks import _reconcile_bound_refunds
@@ -1426,7 +1427,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             with self._capture_enqueue():
                 auto_refund_held_capture(_event(order.pk))
             refund = Refund.objects.get(order=order)
-            real_settle = refunds._settle_refund
+            real_settle = refunds.settle_refund
             settles = []
 
             def timeout_once(*args, **kwargs):
@@ -1437,7 +1438,7 @@ class HeldAutoRefundTests(WebhookTestCase):
                     )
                 return real_settle(*args, **kwargs)
 
-            with patch.object(refunds, "_settle_refund", timeout_once):
+            with patch.object(refund_settlement, "settle_refund", timeout_once):
                 result = held_tasks.issue_held_capture_refund.apply(
                     args=(order.pk, "pay_TEST9")
                 )
@@ -1455,8 +1456,6 @@ class HeldAutoRefundTests(WebhookTestCase):
     def test_a_settle_that_cannot_commit_is_failure_with_a_recovery_marker(self):
         from django.db import OperationalError
 
-        from orders import refunds
-
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
             PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
@@ -1466,8 +1465,8 @@ class HeldAutoRefundTests(WebhookTestCase):
                 auto_refund_held_capture(_event(order.pk))
             refund = Refund.objects.get(order=order)
             with patch.object(
-                refunds,
-                "_settle_refund",
+                refund_settlement,
+                "settle_refund",
                 side_effect=OperationalError(
                     "canceling statement due to statement timeout"
                 ),
@@ -1498,8 +1497,6 @@ class HeldAutoRefundTests(WebhookTestCase):
         # settle timeout and the retry must not shrink the amount the provider paid.
         from django.db import OperationalError
 
-        from orders import refunds
-
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
             PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
@@ -1512,7 +1509,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             def timeout_once(*args, **kwargs):
                 raise OperationalError("canceling statement due to statement timeout")
 
-            with patch.object(refunds, "_settle_refund", timeout_once):
+            with patch.object(refund_settlement, "settle_refund", timeout_once):
                 with self.assertRaises(OperationalError):
                     execute_reserved_refund(
                         SimpleNamespace(user=None), refund_id=refund.pk
@@ -2226,7 +2223,7 @@ class ClampPairingTests(WebhookTestCase):
     def test_reservation_with_a_gateway_id_is_never_amount_paired(self):
         # A reservation that knows its provider refund id is released only by THAT
         # echo; crediting another same-amount echo drops it and leaves nothing to retry.
-        from orders.refunds import _unrepresented_reserved_total
+        from orders.refunds import unrepresented_reserved_total
 
         order = self._captured_order()
         Refund.objects.create(
@@ -2247,7 +2244,7 @@ class ClampPairingTests(WebhookTestCase):
             gateway_refund_id="rfnd_OTHER",
         )
 
-        self.assertEqual(_unrepresented_reserved_total(order), Decimal("300.00"))
+        self.assertEqual(unrepresented_reserved_total(order), Decimal("300.00"))
 
     def _ambiguous_echo_scene(self):
         order = self._captured_order()
