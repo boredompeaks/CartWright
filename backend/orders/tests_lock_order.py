@@ -39,9 +39,10 @@ from rest_framework.test import APIClient
 from cart.models import Cart, CartItem
 from cart.services import consume_sold_lines
 from orders import inventory as inventory_module
+from orders.checkout import placement as checkout_placement
+from orders.checkout import replay as checkout_replay
 from orders.locking import lock_user
 from orders.models import Coupon, Order, OrderItem
-from orders.views import checkout as checkout_module
 from orders.views import payment as payment_module
 from products.models import Product, ProductVariant
 from shipping.models import ShippingMethod
@@ -450,7 +451,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         )
         self.assertEqual(added.status_code, 201, added.data)
 
-        real_lock = checkout_module.lock_user
+        real_lock = checkout_placement.lock_user
 
         def clear_then_lock(user):
             # Stands in for a capture that committed while this checkout was
@@ -458,7 +459,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
             CartItem.objects.filter(cart__user=user).delete()
             return real_lock(user)
 
-        with mock.patch.object(checkout_module, "lock_user", clear_then_lock):
+        with mock.patch.object(checkout_placement, "lock_user", clear_then_lock):
             response = client.post(
                 "/api/v1/store/orders/checkout/",
                 self._payload(),
@@ -492,13 +493,13 @@ class LockOrderDeadlockTests(TransactionTestCase):
             "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
-        real_lock = checkout_module.lock_user
+        real_lock = checkout_placement.lock_user
 
         def clear_then_lock(user):
             CartItem.objects.filter(cart__user=user).delete()
             return real_lock(user)
 
-        with mock.patch.object(checkout_module, "lock_user", clear_then_lock):
+        with mock.patch.object(checkout_placement, "lock_user", clear_then_lock):
             replay = client.post(
                 "/api/v1/store/orders/checkout/",
                 self._payload(),
@@ -634,13 +635,13 @@ class LockOrderDeadlockTests(TransactionTestCase):
         order_id = first.json()["id"]
         session_key = client.session.session_key
 
-        real_lock = checkout_module.lock_user
+        real_lock = checkout_placement.lock_user
 
         def clear_then_lock(user):
             CartItem.objects.filter(cart__session_id=session_key).delete()
             return real_lock(user)
 
-        with mock.patch.object(checkout_module, "lock_user", clear_then_lock):
+        with mock.patch.object(checkout_placement, "lock_user", clear_then_lock):
             replay = client.post(
                 "/api/v1/store/orders/checkout/",
                 payload,
@@ -658,14 +659,14 @@ class LockOrderDeadlockTests(TransactionTestCase):
             "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
-        real_probe = checkout_module._find_duplicate_pending_order
+        real_probe = checkout_placement.find_duplicate_pending_order
 
         def settle_then_probe(*args, **kwargs):
             CartItem.objects.filter(cart__user=self.buyer).delete()
             return real_probe(*args, **kwargs)
 
         with mock.patch.object(
-            checkout_module, "_find_duplicate_pending_order", settle_then_probe
+            checkout_placement, "find_duplicate_pending_order", settle_then_probe
         ):
             response = client.post(
                 "/api/v1/store/orders/checkout/",
@@ -699,21 +700,23 @@ class LockOrderDeadlockTests(TransactionTestCase):
             statements.append(sql)
             return execute(sql, params, many, context)
 
-        real_replay = checkout_module._replay_stale_cart
+        real_replay = checkout_placement.replay_stale_cart
 
         def capturing_replay(*args, **kwargs):
             with connection.execute_wrapper(capture):
                 return real_replay(*args, **kwargs)
 
-        real_lock = checkout_module.lock_user
+        real_lock = checkout_placement.lock_user
 
         def clear_then_lock(user):
             CartItem.objects.filter(cart__user=user).delete()
             return real_lock(user)
 
         with (
-            mock.patch.object(checkout_module, "_replay_stale_cart", capturing_replay),
-            mock.patch.object(checkout_module, "lock_user", clear_then_lock),
+            mock.patch.object(
+                checkout_placement, "replay_stale_cart", capturing_replay
+            ),
+            mock.patch.object(checkout_placement, "lock_user", clear_then_lock),
         ):
             replay = client.post(
                 "/api/v1/store/orders/checkout/",
@@ -761,14 +764,14 @@ class LockOrderDeadlockTests(TransactionTestCase):
         # Hold the SessionStore once - each client.session access builds a
         # fresh store, so clearing through two accesses would be a no-op.
         session = client.session
-        session[checkout_module.GUEST_ORDER_SESSION_KEY] = []
-        session[checkout_module.GUEST_ORDER_EMAILS_SESSION_KEY] = {}
+        session[checkout_replay.GUEST_ORDER_SESSION_KEY] = []
+        session[checkout_replay.GUEST_ORDER_EMAILS_SESSION_KEY] = {}
         session.save()
         self.assertEqual(
-            list(session.get(checkout_module.GUEST_ORDER_SESSION_KEY, [])), []
+            list(session.get(checkout_replay.GUEST_ORDER_SESSION_KEY, [])), []
         )
         self.assertEqual(
-            dict(session.get(checkout_module.GUEST_ORDER_EMAILS_SESSION_KEY, {})), {}
+            dict(session.get(checkout_replay.GUEST_ORDER_EMAILS_SESSION_KEY, {})), {}
         )
         stale_cart = Cart.objects.get(pk=cart.pk)
         stale_cart.order_id = None
@@ -779,7 +782,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         )
         request.session = session
 
-        replay = checkout_module._replay_stale_cart(
+        replay = checkout_placement.replay_stale_cart(
             request,
             None,
             {"user__isnull": True, "guest_email": email},
@@ -809,15 +812,17 @@ class LockOrderDeadlockTests(TransactionTestCase):
             CartItem.objects.filter(cart_id=cart_id).delete()
             return real_lock(user)
 
-        real_replay = checkout_module._replay_stale_cart
+        real_replay = checkout_placement.replay_stale_cart
 
         def merge_then_replay(*args, **kwargs):
             self._delete_cart_in_thread(cart_id)
             return real_replay(*args, **kwargs)
 
         return (
-            mock.patch.object(checkout_module, "lock_user", clear_then_lock),
-            mock.patch.object(checkout_module, "_replay_stale_cart", merge_then_replay),
+            mock.patch.object(checkout_placement, "lock_user", clear_then_lock),
+            mock.patch.object(
+                checkout_placement, "replay_stale_cart", merge_then_replay
+            ),
         )
 
     def test_sign_in_merge_deleting_the_cart_between_detection_and_replay(self):
@@ -838,7 +843,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         order_id = first.json()["id"]
         cart_id = Cart.objects.get(order_id=order_id).pk
         lock_patch, replay_patch = self._stale_replay_with_deleted_cart(
-            cart_id, checkout_module.lock_user
+            cart_id, checkout_placement.lock_user
         )
 
         with lock_patch, replay_patch:
@@ -859,7 +864,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         self.assertEqual(added.status_code, 201, added.data)
         cart_id = Cart.objects.get(session_id=client.session.session_key).pk
         lock_patch, replay_patch = self._stale_replay_with_deleted_cart(
-            cart_id, checkout_module.lock_user
+            cart_id, checkout_placement.lock_user
         )
 
         with lock_patch, replay_patch:
@@ -958,14 +963,14 @@ class LockOrderDeadlockTests(TransactionTestCase):
         )
         self.assertEqual(added.status_code, 201, added.data)
         cart = Cart.objects.get(user=self.buyer)
-        real_lock = checkout_module.lock_user
+        real_lock = checkout_placement.lock_user
 
         def merge_then_lock(user):
             # A sign-in merge deletes the session cart while checkout waits.
             Cart.objects.filter(pk=cart.pk).delete()
             return real_lock(user)
 
-        with mock.patch.object(checkout_module, "lock_user", merge_then_lock):
+        with mock.patch.object(checkout_placement, "lock_user", merge_then_lock):
             try:
                 response = client.post(
                     "/api/v1/store/orders/checkout/",

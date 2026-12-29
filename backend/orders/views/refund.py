@@ -16,6 +16,8 @@ from common.money import quantize_money
 from common.permissions import HasRefundsCreate
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
+# The idempotency header contract is defined once, in checkout.
+from ..checkout.inputs import IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_MAX_LENGTH
 from ..models import Order, Refund, RefundRequest
 
 # Same issuance core as the admin action: only transport lives here, so the two
@@ -30,9 +32,6 @@ from ..serializers import RefundRequestSerializer
 
 # The refundable money set is the machine's own answer, never a literal.
 from ..state import CAPTURED_MONEY_PAYMENT_STATUSES
-
-# The idempotency header contract is defined once, in checkout.
-from .checkout import IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_MAX_LENGTH
 
 REFUSAL_STATUS = {
     "invalid": status.HTTP_400_BAD_REQUEST,

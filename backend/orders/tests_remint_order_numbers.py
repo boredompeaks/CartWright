@@ -11,9 +11,9 @@ from django.core.management import CommandError, call_command
 from django.db import IntegrityError, transaction
 from django.test import TestCase
 
+from orders.checkout import writer as checkout_writer
 from orders.management.commands import remint_legacy_order_numbers as remint
 from orders.models import Order
-from orders.views import checkout as checkout_views
 
 # Hand-written literals: an expectation recomputed from the code under test agrees with a
 # wrong value from both sides.
@@ -59,7 +59,7 @@ class RemintDryRunTests(RemintTestCase):
 
         with mock.patch.object(
             remint,
-            "_generate_order_number",
+            "generate_order_number",
             side_effect=AssertionError("a dry run must not mint"),
         ):
             out = run_command()
@@ -98,7 +98,7 @@ class RemintApplyTests(RemintTestCase):
 
         with mock.patch.object(
             remint,
-            "_generate_order_number",
+            "generate_order_number",
             side_effect=[FRESH, FRESH_B],
         ) as generate:
             out = run_command("--apply", "--yes")
@@ -118,7 +118,7 @@ class RemintApplyTests(RemintTestCase):
         path = f"{directory}/remint.csv"
 
         with mock.patch.object(
-            remint, "_generate_order_number", side_effect=[FRESH, FRESH_B]
+            remint, "generate_order_number", side_effect=[FRESH, FRESH_B]
         ):
             run_command("--apply", "--yes", "--mapping", path)
 
@@ -134,12 +134,12 @@ class RemintApplyTests(RemintTestCase):
 
     def test_second_run_is_idempotent(self):
         legacy = self.make_order(LEGACY_SEQUENTIAL)
-        with mock.patch.object(remint, "_generate_order_number", side_effect=[FRESH]):
+        with mock.patch.object(remint, "generate_order_number", side_effect=[FRESH]):
             run_command("--apply", "--yes")
 
         with mock.patch.object(
             remint,
-            "_generate_order_number",
+            "generate_order_number",
             side_effect=AssertionError("a conforming table must not be reminted"),
         ):
             out = run_command("--apply", "--yes")
@@ -153,7 +153,7 @@ class RemintApplyTests(RemintTestCase):
 
         with mock.patch.object(
             remint,
-            "_generate_order_number",
+            "generate_order_number",
             side_effect=[CONFORMING, FRESH],
         ) as generate:
             run_command("--apply", "--yes")
@@ -170,8 +170,8 @@ class RemintApplyTests(RemintTestCase):
 
         with mock.patch.object(
             remint,
-            "_generate_order_number",
-            side_effect=[FRESH] + [CONFORMING] * checkout_views.ORDER_NUMBER_ATTEMPTS,
+            "generate_order_number",
+            side_effect=[FRESH] + [CONFORMING] * checkout_writer.ORDER_NUMBER_ATTEMPTS,
         ):
             with self.assertRaisesMessage(CommandError, "nothing was written"):
                 run_command("--apply", "--yes")
@@ -189,7 +189,7 @@ class RemintApplyTests(RemintTestCase):
             return FRESH
 
         with mock.patch.object(
-            remint, "_generate_order_number", side_effect=concurrent_remint
+            remint, "generate_order_number", side_effect=concurrent_remint
         ):
             out = run_command("--apply", "--yes")
 
@@ -211,10 +211,10 @@ class RemintApplyTests(RemintTestCase):
 
     def test_the_checkout_generator_and_attempt_bound_are_imported(self):
         self.assertIs(
-            remint._generate_order_number, checkout_views._generate_order_number
+            remint.generate_order_number, checkout_writer.generate_order_number
         )
         self.assertEqual(
-            remint.ORDER_NUMBER_ATTEMPTS, checkout_views.ORDER_NUMBER_ATTEMPTS
+            remint.ORDER_NUMBER_ATTEMPTS, checkout_writer.ORDER_NUMBER_ATTEMPTS
         )
 
 
