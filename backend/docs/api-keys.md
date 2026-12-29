@@ -52,6 +52,14 @@ action. Refunds require it for every caller.
 Answers are those of the original call; read the resource again for its current
 state.
 
+Two calls behave differently:
+
+- Creating a product takes no `Idempotency-Key`. After a lost response, list the
+  products before resending, or you may create it twice.
+- Once a refund is processed, its `Idempotency-Key` returns that refund even if
+  the new request names another amount. No money moves; use a new value for a new
+  refund.
+
 ### Errors and limits
 
 - `401 Invalid API key.` covers unknown, expired, revoked and ineligible keys.
