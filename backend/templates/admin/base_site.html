@@ -1,8 +1,26 @@
 {% extends "admin/base.html" %}
+{% load static nav_tags %}
 
 {% comment %}Placed in `nav-global`, which renders on every admin page;
 anonymous callers get no box, so the login page is unchanged.{% endcomment %}
 {% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
+
+{% block extrahead %}
+  {{ block.super }}
+  {% if user.is_staff and user.is_active %}
+    <meta name="backoffice-theme" content="{{ backoffice_theme }}">
+    <link rel="stylesheet" href="{% static 'backoffice/backoffice.css' %}" {% csp_nonce_attr %}>
+    <link rel="stylesheet" href="{% static 'backoffice/setup.css' %}" {% csp_nonce_attr %}>
+    <script src="{% static 'backoffice/theme.js' %}" {% csp_nonce_attr %}></script>
+    <script src="{% static 'backoffice/tooltips.js' %}" {% csp_nonce_attr %}></script>
+    <script src="{% static 'backoffice/app-shell.js' %}" {% csp_nonce_attr %}></script>
+    {% if cl or backoffice_live_refresh %}
+      <meta name="backoffice-revision-url" content="{% url 'backoffice:live_revision' %}">
+      <meta name="backoffice-poll-seconds" content="25">
+      <script src="{% static 'backoffice/live-refresh.js' %}" {% csp_nonce_attr %}></script>
+    {% endif %}
+  {% endif %}
+{% endblock %}
 
 {% block branding %}
 <div id="site-name"><a href="{% url 'admin:index' %}">{{ site_header|default:_('Django administration') }}</a></div>
@@ -11,9 +29,29 @@ anonymous callers get no box, so the login page is unchanged.{% endcomment %}
 {% endif %}
 {% endblock %}
 
+{% block messages %}
+  {{ block.super }}
+  {% if backoffice_setup_active and not backoffice_show_setup_modal %}
+  <div class="bo-setup-bar" role="region" aria-label="Store setup">
+    <span>Setup guide</span>
+    <a href="{% url 'backoffice:wizard' %}">Back to setup</a>
+    <form method="post" action="{% url 'backoffice:setup_dismiss' %}">
+      {% csrf_token %}
+      <button type="submit">Dismiss</button>
+    </form>
+  </div>
+  {% endif %}
+{% endblock %}
+
 {% block nav-global %}
   {{ block.super }}
   {% if user.is_staff and user.is_active %}
+    {% user_can user 'staff.manage' as can_manage_staff %}
+    {% if can_manage_staff %}<a href="/admin/audit-log/">Audit log</a>{% endif %}
+    <a href="/admin/onboarding/">Guide</a>
+    {% if backoffice_wizard_incomplete %}<a href="{% url 'backoffice:wizard' %}">Finish setup guide</a>{% endif %}
+    <a href="{% url 'backoffice:preferences' %}">Preferences</a>
+    <a href="{% url 'backoffice:api_keys' %}">API keys</a>
     <form id="global-search" action="{% url 'admin-global-search' %}" method="get" role="search">
       <label for="global-search-q" class="visually-hidden">Search orders, products and customers</label>
       <input type="search" id="global-search-q" name="q" maxlength="200" autocomplete="off"

@@ -173,16 +173,24 @@ def capability_permission(capability: str) -> type[CapabilityPermission]:
 def user_may_assign_role(user: User | AnonymousUser | None, role: str) -> bool:
     """Whether ``user`` may add or remove ``role`` on a staff account.
 
-    The escalation guard: roles in ``ROLE_GRANT_CAPABILITY`` need their own
-    capability, so an Admin can never promote above its tier. The superuser
-    bypass is preserved.
+    The escalation guard, in two steps: roles in ``ROLE_GRANT_CAPABILITY`` need
+    their own capability, so an Admin can never promote above its tier; and a
+    caller may only move a role whose every capability it already holds
+    (``CAPABILITY_ROLES``), so the superadmin tier cannot hand out operational
+    authority it lacks. The superuser bypass is preserved.
     """
-    required = ROLE_GRANT_CAPABILITY.get(role)
-    if required is None:
-        return True
-    if user is None:
+    if not (user and user.is_authenticated):
         return False
-    return user.is_superuser or user_has_capability(user, required)
+    if user.is_superuser:
+        return True
+    required = ROLE_GRANT_CAPABILITY.get(role)
+    if required is not None and not user_has_capability(user, required):
+        return False
+    return all(
+        user_has_capability(user, capability)
+        for capability, roles in CAPABILITY_ROLES.items()
+        if role in roles
+    )
 
 
 def capability_or_read_only(capability: str) -> type[IsAdminUserOrReadOnly]:
@@ -235,6 +243,15 @@ def is_privileged(user: User | AnonymousUser | None) -> bool:
     if not (user and user.is_authenticated):
         return False
     return user.is_superuser or user_has_capability(user, "staff.manage")
+
+
+def may_view_audit(user: User | AnonymousUser | None) -> bool:
+    """Who may read the audit ledger, wherever it is embedded."""
+    if not (user and user.is_authenticated):
+        return False
+    return user.is_superuser or (
+        user.is_staff and user_has_capability(user, "staff.manage")
+    )
 
 
 def requires_mfa(user: User | AnonymousUser | None) -> bool:

@@ -24,16 +24,16 @@ class FullPurchaseHappyPathTests(ApiTestCase):
             {
                 "name": "Happy Path Eau de Parfum",
                 "description": "End-to-end fragrance.",
-                "price": "500.00",
-                "size": 50,
-                "stock": 10,
                 "category": "Floral",
+                "variants": [{"name": "50 ml", "price": "500.00", "stock": 10}],
             },
             format="json",
         )
         self.assertEqual(res.status_code, 201, res.data)
         product_id = res.data["id"]
         slug = res.data["slug"]
+        self.assertEqual(res.data["price"], "500.00")
+        self.assertEqual(res.data["stock"], 10)
 
         res = self.client.get(f"/api/v1/store/products/{slug}/")
         self.assertEqual(res.status_code, 200, res.data)

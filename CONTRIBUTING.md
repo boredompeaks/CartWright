@@ -167,7 +167,11 @@ The work is source-available under the Business Source License 1.1 - see
 is not OSI open source until each version's Change Date, when it converts to
 Apache 2.0.
 
-Contributions are accepted under the same terms; no separate contributor
-agreement stands between you and a pull request. If you contribute on behalf
-of an agency or a hosted service, read the Additional Use Grant in `LICENSE`
-first.
+By opening a pull request you confirm that you wrote the contribution or have
+the right to submit it, and you give Uzair Malkani a permanent, worldwide,
+royalty-free right to use, change, sublicense, relicense and sell it as part of
+Cartwright, under this or any other licence. You keep your own copyright.
+Nothing needs to be signed. If you submit through an automated agent, you make
+this confirmation as the person or organisation responsible for it. This does
+not apply to third-party files that carry their own licence, such as fonts;
+those stay under that licence.

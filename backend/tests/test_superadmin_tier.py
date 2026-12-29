@@ -275,7 +275,7 @@ class SuperadminEscalationGuardTests(ApiTestCase):
         self.assertNotIn(ROLE_SUPERADMIN, offered)
         self.assertEqual(offered, set(STAFF_ROLES) - {ROLE_SUPERADMIN})
 
-    def test_the_roles_field_offers_every_role_to_the_top_tier(self):
+    def test_the_roles_field_offers_the_top_tier_only_the_role_it_holds(self):
         self.client.force_login(self.superadmin_user)
 
         res = self.client.get(self.change_url())
@@ -287,7 +287,7 @@ class SuperadminEscalationGuardTests(ApiTestCase):
                 .form.fields["staff_roles"]
                 .queryset.values_list("name", flat=True)
             ),
-            set(STAFF_ROLES),
+            {ROLE_SUPERADMIN},
         )
 
     def test_an_admin_cannot_grant_the_superadmin_role(self):
@@ -395,7 +395,11 @@ class SuperadminEscalationGuardTests(ApiTestCase):
                     user_may_assign_role(user, ROLE_SUPERADMIN),
                     role == ROLE_SUPERADMIN,
                 )
-                self.assertTrue(user_may_assign_role(user, ROLE_ADMIN))
+                # The capability ceiling: only the admin role holds every
+                # capability the admin role carries.
+                self.assertEqual(
+                    user_may_assign_role(user, ROLE_ADMIN), role == ROLE_ADMIN
+                )
 
     def test_the_guard_never_opens_a_role_to_an_unauthenticated_caller(self):
         self.assertFalse(user_may_assign_role(None, ROLE_SUPERADMIN))

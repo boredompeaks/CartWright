@@ -5,6 +5,7 @@ import { useAuth } from "@/lib/auth";
 import { cartCount } from "@/lib/cart-api";
 import { useCart } from "@/lib/use-cart";
 import { formatINR } from "@/lib/money";
+import { linePrice } from "@/lib/variant";
 import { templateConfig } from "@/lib/template.config";
 import CartLineItem from "./CartLineItem";
 import CouponForm from "./CouponForm";
@@ -67,7 +68,7 @@ export default function CartView() {
   const unitCount = cart ? cartCount(cart) : 0;
   const subtotal = cart
     ? cart.items.reduce(
-        (sum, item) => sum + Number(item.product.price) * item.quantity,
+        (sum, item) => sum + Number(linePrice(item)) * item.quantity,
         0,
       )
     : 0;

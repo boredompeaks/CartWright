@@ -57,6 +57,9 @@ financial record.
 | `Order.razorpay_order_id` / `.razorpay_payment_id` | Gateway reconciliation, refunds, dispute evidence. Gateway identifiers only — **no card data, CVV, or card numbers are ever stored** (the gateway holds them; the spec's "avoid storing unnecessary payment information" is met by design). | Same as the order row. | Retained with the order; this service does not change it. |
 | `Order.email`? | **Not collected** — correspondence rides the account email. Guest checkout (SPEC-3-02) MUST add its contact email here and to this register. |
 
+`Invoice.data` copies the name, address, phone and any customer GSTIN as
+printed, and `CreditNote.data` copies it again; both are retained like the order and erasure does not change it.
+
 ### cart (`Cart`, `CartItem`)
 
 | Field | Purpose | Retention | Erasure |

@@ -61,10 +61,17 @@ class OrderItemSnapshotTests(ApiTestCase):
         staff = self._staff_client()
         res = staff.patch(
             f"/api/v1/store/products/{self.product.slug}/",
-            {"name": "Oud Royale (Discontinued)", "price": "400.00"},
+            {
+                "name": "Oud Royale (Discontinued)",
+                "variants": [{"name": "Default", "price": "400.00"}],
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "400.00")
+        self.assertEqual(res.data["name"], "Oud Royale (Discontinued)")
+        self.product.refresh_from_db()
+        self.assertEqual(str(self.product.variants.get().price), "400.00")
 
         item.refresh_from_db()
         self.assertEqual(item.variant_name, "Oud Royale")

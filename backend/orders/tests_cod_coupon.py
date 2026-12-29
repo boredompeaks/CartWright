@@ -521,6 +521,7 @@ class CodCouponRaceTests(TransactionTestCase):
             stock=1000,
             category="Floral",
         )
+        product.variants.create(name="Default", price=Decimal("500.00"), stock=1000)
         coupon = Coupon.objects.create(
             code="CODRACE1",
             discount_type="percentage",

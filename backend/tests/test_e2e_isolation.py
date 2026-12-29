@@ -91,15 +91,15 @@ class ProductLifecycleTests(ApiTestCase):
             {
                 "name": "Limited Edition",
                 "description": "Small batch.",
-                "price": "99.00",
-                "size": 30,
-                "stock": 5,
                 "category": "Limited",
+                "variants": [{"name": "30 ml", "price": "99.00", "stock": 5}],
             },
             format="json",
         )
         self.assertEqual(res.status_code, 201, res.data)
         slug = res.data["slug"]
+        self.assertEqual(res.data["price"], "99.00")
+        self.assertEqual(res.data["stock"], 5)
         product = Product.objects.get(slug=slug)
 
         self.make_user("collector")
@@ -111,10 +111,13 @@ class ProductLifecycleTests(ApiTestCase):
         self.assertEqual(res.data["items"][0]["price"], "99.00")
 
         res = staff_client.patch(
-            f"/api/v1/store/products/{slug}/", {"price": "149.00"}, format="json"
+            f"/api/v1/store/products/{slug}/",
+            {"variants": [{"name": "30 ml", "price": "149.00"}]},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["price"], "149.00")
+        self.assertEqual(res.data["stock"], 5)
 
         res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.data["results"][0]["items"][0]["price"], "99.00")

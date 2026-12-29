@@ -18,7 +18,6 @@ from django.utils import timezone
 
 from common.roles import ROLE_FINANCE
 from common.testing import ApiTestCase
-from orders import refunds as refunds_module
 from orders import state as order_state
 from orders.models import (
     Order,
@@ -33,14 +32,16 @@ from orders.refunds import (
     REFUND_ALLOWED_TRANSITIONS,
     RefundGatewayError,
     RefundRefused,
-    _Reservation,
-    _settle_refund,
-    _transition_refund,
-    _verify_expired_reopen,
+    Reservation,
     apply_refund_to_payment,
     issue_refund,
     reserve_refund,
+    settle_refund,
+    transition_refund,
+    verify_expired_reopen,
 )
+from orders.refunds import gateway as refund_gateway
+from orders.refunds import settlement as refund_settlement
 from orders.returns import (
     ReturnTransitionRefused,
     redrive_approved_return_refund,
@@ -120,7 +121,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
         order = self.captured_order()
         row = self.refund_row(order)
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.PROCESSED,
                 expected_from=Refund.Status.PENDING,
@@ -137,7 +138,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
 
         row2 = self.refund_row(order)
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row2,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,
@@ -154,7 +155,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
         order = self.captured_order()
         row = self.refund_row(order)
         with self.assertRaises(ValueError) as caught:
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,
@@ -168,7 +169,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
         self.assertEqual(row.status, "pending")
         self.assertIsNone(row.failure_code)
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,
@@ -188,7 +189,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
             failure_code=Refund.FailureCode.PROVIDER_REFUSED,
         )
         with self.assertRaises(ValueError) as caught:
-            _transition_refund(
+            transition_refund(
                 row, Refund.Status.PENDING, expected_from=Refund.Status.FAILED
             )
         self.assertEqual(
@@ -199,7 +200,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
         row.refresh_from_db()
         self.assertEqual(row.status, "failed")
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.PENDING,
                 expected_from=Refund.Status.FAILED,
@@ -216,7 +217,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
             failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
         )
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row2,
                 Refund.Status.PENDING,
                 expected_from=Refund.Status.FAILED,
@@ -229,7 +230,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
         order = self.captured_order()
         row = self.refund_row(order, status=Refund.Status.PROCESSED)
         with self.assertRaises(ValueError) as caught:
-            _transition_refund(
+            transition_refund(
                 row, Refund.Status.PENDING, expected_from=Refund.Status.PROCESSED
             )
         self.assertEqual(
@@ -238,7 +239,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
             "Allowed from 'processed': [].",
         )
         with self.assertRaises(ValueError):
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PROCESSED,
@@ -246,13 +247,13 @@ class RefundFSMMatrixTests(RefundFSMBase):
                 failure_code=Refund.FailureCode.PROVIDER_REFUSED,
             )
         with self.assertRaises(ValueError):
-            _transition_refund(
+            transition_refund(
                 row, Refund.Status.PROCESSED, expected_from=Refund.Status.PROCESSED
             )
         row.refresh_from_db()
         self.assertEqual(row.status, "processed")
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.PENDING,
                 expected_from=Refund.Status.PROCESSED,
@@ -268,11 +269,11 @@ class RefundFSMMatrixTests(RefundFSMBase):
         order = self.captured_order()
         row = self.refund_row(order, status=Refund.Status.FAILED)
         with self.assertRaises(ValueError):
-            _transition_refund(
+            transition_refund(
                 row, Refund.Status.PROCESSED, expected_from=Refund.Status.FAILED
             )
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.PROCESSED,
                 expected_from=Refund.Status.FAILED,
@@ -291,7 +292,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
             order=order, amount=Decimal("10.00"), reason="x", kind=Refund.Kind.PARTIAL
         )
         with self.assertRaises(ValueError) as caught:
-            _transition_refund(failed, Refund.Status.FAILED, expected_from=None)
+            transition_refund(failed, Refund.Status.FAILED, expected_from=None)
         self.assertEqual(
             str(caught.exception),
             "Refund cannot be created at 'failed'; allowed: "
@@ -302,7 +303,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
             order=order, amount=Decimal("10.00"), reason="x", kind=Refund.Kind.PARTIAL
         )
         self.assertEqual(
-            _transition_refund(made, Refund.Status.PROCESSED, expected_from=None), 1
+            transition_refund(made, Refund.Status.PROCESSED, expected_from=None), 1
         )
         self.assertEqual(made.status, "processed")
 
@@ -310,7 +311,7 @@ class RefundFSMMatrixTests(RefundFSMBase):
         order = self.captured_order()
         row = self.refund_row(order)  # PENDING, expected_from claims FAILED
         self.assertEqual(
-            _transition_refund(
+            transition_refund(
                 row,
                 Refund.Status.PENDING,
                 expected_from=Refund.Status.FAILED,
@@ -1000,7 +1001,7 @@ class ExpiredReopenAmountTests(RefundFSMBase):
         row = self._expired_row(order)
         adapter = self._adapter(order)
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             with self.assertRaises(RefundRefused) as caught:
                 issue_refund(
@@ -1027,7 +1028,7 @@ class ExpiredReopenAmountTests(RefundFSMBase):
         row = self._expired_row(order)
         adapter = self._adapter(order)
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             receipt = issue_refund(
                 self.request_by(),
@@ -1045,8 +1046,8 @@ class ExpiredReopenAmountTests(RefundFSMBase):
 @tag("orders")
 class SettleRecheckAndForceTests(RefundFSMBase):
     def _settle(self, refund, order, gateway_id):
-        return _settle_refund(
-            reservation=_Reservation(
+        return settle_refund(
+            reservation=Reservation(
                 refund=refund,
                 order=order,
                 remaining=order.refundable_remaining,
@@ -1187,8 +1188,8 @@ class SettleRecheckAndForceTests(RefundFSMBase):
             gateway_refund_id="rfnd_ECHOX1",
         )
         pending = self.refund_row(order, amount="200.00", claim_token="owner-token-d3")
-        receipt = _settle_refund(
-            reservation=_Reservation(
+        receipt = settle_refund(
+            reservation=Reservation(
                 refund=pending,
                 order=order,
                 remaining=order.refundable_remaining,
@@ -1524,8 +1525,8 @@ class Round2PinTests(RefundFSMBase):
         )
         pending = self.refund_row(order, amount="200.00", idempotency_key="coal-seam")
         with self.assertLogs("orders.refunds", level="CRITICAL") as logs:
-            receipt = _settle_refund(
-                reservation=_Reservation(
+            receipt = settle_refund(
+                reservation=Reservation(
                     refund=pending,
                     order=order,
                     remaining=order.refundable_remaining,
@@ -1547,7 +1548,7 @@ class Round2PinTests(RefundFSMBase):
         self.assertEqual(Refund.refunded_total(order), Decimal("200.00"))
 
     def test_verify_flags_for_missing_order_and_absent_provider_refund(self):
-        missing, verified = _verify_expired_reopen(
+        missing, verified = verify_expired_reopen(
             request=self.request_by(),
             order_id=999999,
             idempotency_key="nope",
@@ -1572,9 +1573,9 @@ class Round2PinTests(RefundFSMBase):
             idempotency_key="fsm-verify-flags",
         )
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=NotFoundAdapter()
+            refund_gateway, "get_provider_adapter", return_value=NotFoundAdapter()
         ):
-            receipt, verified = _verify_expired_reopen(
+            receipt, verified = verify_expired_reopen(
                 request=self.request_by(),
                 order_id=order.pk,
                 idempotency_key="fsm-verify-flags",
@@ -1583,6 +1584,32 @@ class Round2PinTests(RefundFSMBase):
             )
         self.assertIsNone(receipt)
         self.assertTrue(verified)
+
+    def test_verify_refuses_reopen_when_adapter_returns_no_record(self):
+        order = self.captured_order()
+        row = self.refund_row(
+            order,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            gateway_refund_id="rfnd_NONE1",
+            idempotency_key="fsm-verify-none",
+        )
+        with mock.patch.object(
+            refund_gateway,
+            "get_provider_adapter",
+            return_value=_FetchStubAdapter(None),
+        ):
+            with self.assertRaises(RefundGatewayError):
+                verify_expired_reopen(
+                    request=self.request_by(),
+                    order_id=order.pk,
+                    idempotency_key="fsm-verify-none",
+                    source="test",
+                    on_settled=None,
+                )
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertEqual(row.failure_code, Refund.FailureCode.RESERVATION_EXPIRED)
 
     def test_clean_reopen_runs_the_settle_hook(self):
         order = self.captured_order()
@@ -1609,7 +1636,7 @@ class Round2PinTests(RefundFSMBase):
         )
         seen = []
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             receipt = issue_refund(
                 self.request_by(),
@@ -1714,7 +1741,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
             )
         )
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             with self.assertLogs("orders.refunds", level="INFO") as logs:
                 receipt = issue_refund(
@@ -1756,7 +1783,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 raise AssertionError("echo id must not be fetched on amount mismatch")
 
         with mock.patch.object(
-            refunds_module,
+            refund_gateway,
             "get_provider_adapter",
             return_value=NotFoundForNoneAdapter(),
         ):
@@ -1778,7 +1805,6 @@ class LostResponseRecoveryTests(RefundFSMBase):
         self.assertEqual(echo.status, "processed")
 
     def test_settle_failure_rolls_back_the_echo_delete(self):
-        from orders import refunds as refunds_module
 
         order, reservation, echo = self._lost_full_attempt()
         adapter = _FetchStubAdapter(
@@ -1793,11 +1819,11 @@ class LostResponseRecoveryTests(RefundFSMBase):
         )
         with (
             mock.patch.object(
-                refunds_module, "get_provider_adapter", return_value=adapter
+                refund_gateway, "get_provider_adapter", return_value=adapter
             ),
             mock.patch.object(
-                refunds_module,
-                "_settle_refund",
+                refund_settlement,
+                "settle_refund",
                 side_effect=RuntimeError("settle exploded"),
             ),
         ):
@@ -1834,7 +1860,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 raw={},
             )
         )
-        real_settle = refunds_module._settle_refund
+        real_settle = refunds_module.settle_refund
         attempts = []
 
         def flaky_settle(**kwargs):
@@ -1845,10 +1871,10 @@ class LostResponseRecoveryTests(RefundFSMBase):
 
         with (
             mock.patch.object(
-                refunds_module, "get_provider_adapter", return_value=adapter
+                refund_gateway, "get_provider_adapter", return_value=adapter
             ),
             mock.patch.object(
-                refunds_module, "_settle_refund", side_effect=flaky_settle
+                refund_settlement, "settle_refund", side_effect=flaky_settle
             ),
         ):
             receipt = issue_refund(
@@ -1912,7 +1938,7 @@ class Round3PinTests(RefundFSMBase):
                 raise AssertionError("keyed echo id must never be fetched here")
 
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=NotFoundAdapter()
+            refund_gateway, "get_provider_adapter", return_value=NotFoundAdapter()
         ):
             with self.assertRaises(RefundRefused) as caught:
                 issue_refund(
@@ -2049,9 +2075,9 @@ class Round3PinTests(RefundFSMBase):
                 raise AssertionError("no expired candidate must not fetch")
 
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=ExplodingAdapter()
+            refund_gateway, "get_provider_adapter", return_value=ExplodingAdapter()
         ):
-            receipt, verified = _verify_expired_reopen(
+            receipt, verified = verify_expired_reopen(
                 request=self.request_by(),
                 order_id=order.pk,
                 idempotency_key="fsm-pending-only",
@@ -2066,8 +2092,6 @@ class Round3PinTests(RefundFSMBase):
 
         from django.core.management import call_command
         from django.db import OperationalError
-
-        from orders import refunds as refunds_module
 
         order = self.captured_order(total="900.00")
         reservation = reserve_refund(
@@ -2110,10 +2134,10 @@ class Round3PinTests(RefundFSMBase):
 
         with (
             mock.patch.object(
-                refunds_module, "get_provider_adapter", return_value=adapter
+                refund_gateway, "get_provider_adapter", return_value=adapter
             ),
             mock.patch.object(
-                refunds_module, "_settle_refund", side_effect=always_deadlocked
+                refund_settlement, "settle_refund", side_effect=always_deadlocked
             ),
         ):
             with self.assertLogs("orders.inventory", level="INFO") as logs:
@@ -2253,7 +2277,7 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
             order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
         )
         with mock.patch.object(
-            refunds_module,
+            refund_gateway,
             "refund_payment",
             side_effect=RefundGatewayError("provider timed out"),
         ):
@@ -2315,7 +2339,7 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
             )
         )
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             locked = transition_return(
                 self.request_by(),
@@ -2470,8 +2494,8 @@ class Round4PinTests(RefundFSMBase):
         )
         pending = self.refund_row(order, amount="300.00")
         with self.assertNoLogs("orders.refunds", level="CRITICAL"):
-            receipt = _settle_refund(
-                reservation=_Reservation(
+            receipt = settle_refund(
+                reservation=Reservation(
                     refund=pending,
                     order=order,
                     remaining=order.refundable_remaining,
@@ -2497,7 +2521,7 @@ class Round4PinTests(RefundFSMBase):
             failure_code=Refund.FailureCode.PROVIDER_REFUSED,
         )
         pending.refresh_from_db()
-        real_transition = refunds_module._transition_refund
+        real_transition = refunds_module.transition_refund
 
         def zero_on_force(refund, target, *, expected_from, attestation=None, **kw):
             if attestation == "force_settle":
@@ -2512,12 +2536,12 @@ class Round4PinTests(RefundFSMBase):
 
         with (
             mock.patch.object(
-                refunds_module, "_transition_refund", side_effect=zero_on_force
+                refund_settlement, "transition_refund", side_effect=zero_on_force
             ),
             self.assertLogs("orders.refunds", level="CRITICAL") as logs,
         ):
-            receipt = _settle_refund(
-                reservation=_Reservation(
+            receipt = settle_refund(
+                reservation=Reservation(
                     refund=pending,
                     order=order,
                     remaining=order.refundable_remaining,

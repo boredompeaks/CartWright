@@ -12,10 +12,14 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
+from accounts.models import ApiKey
 from common.money import quantize_money
 from common.permissions import HasRefundsCreate
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
+# The idempotency header contract is defined once, in checkout.
+from ..checkout.inputs import IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_MAX_LENGTH
 from ..models import Order, Refund, RefundRequest
 
 # Same issuance core as the admin action: only transport lives here, so the two
@@ -25,14 +29,12 @@ from ..refunds import (
     RefundGatewayRefused,
     RefundRefused,
     issue_refund,
+    matching_amount,
 )
 from ..serializers import RefundRequestSerializer
 
 # The refundable money set is the machine's own answer, never a literal.
 from ..state import CAPTURED_MONEY_PAYMENT_STATUSES
-
-# The idempotency header contract is defined once, in checkout.
-from .checkout import IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_MAX_LENGTH
 
 REFUSAL_STATUS = {
     "invalid": status.HTTP_400_BAD_REQUEST,
@@ -132,6 +134,7 @@ _REFUND_RECEIPT = inline_serializer(
     },
 )
 @api_view(["POST"])
+@accepts_api_key
 @permission_classes([HasRefundsCreate])
 def admin_order_refund(request, order_id):
     """[R-1.14] POST /api/v1/admin/orders/:id/refund — refund a captured payment.
@@ -186,6 +189,11 @@ def admin_order_refund(request, order_id):
             idempotency_key=idempotency_key,
             source="API",
         )
+        # A settled key replays whatever amount is resent; an integration is
+        # told instead. Browser callers keep the replay.
+        amount = body.get("amount")
+        if receipt.replayed and isinstance(request.auth, ApiKey) and amount is not None:
+            matching_amount(receipt.order, receipt.refund, amount)
     except RefundRefused as exc:
         return Response({"error": exc.message}, status=REFUSAL_STATUS[exc.code])
     except RefundGatewayRefused:

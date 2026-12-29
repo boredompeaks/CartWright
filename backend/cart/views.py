@@ -19,7 +19,7 @@ from rest_framework.throttling import ScopedRateThrottle
 
 from config.openapi import ERROR_ENVELOPE_REF
 from orders._deadlock import map_deadlock_exhaustion, with_deadlock_retries
-from orders.views.checkout import validate_redeemable_coupon
+from orders.checkout.coupons import validate_redeemable_coupon
 from products.models import Product, ProductVariant
 
 from .models import CartItem
@@ -75,14 +75,16 @@ def _resolve_cart_variant(product, variant_id):
 
 
 def _line_variant_unavailable(product, variant):
-    """The uniform 404 for a variant checkout would refuse on this line.
+    """The uniform 404 for a line checkout would refuse for want of a variant.
 
     A re-add or quantity-only PATCH keeps the line's variant, so one retired
     after the add must be refused here exactly as checkout refuses it
     (``_cart_line_variant_unavailable``) instead of reporting success.
     """
     if variant is None:
-        return None
+        if product.variants.filter(is_active=True).exists():
+            return None
+        return _product_not_found()
     if variant.product_id != product.id or not variant.is_active:
         return _product_not_found()
     return None
@@ -102,7 +104,7 @@ def _cart_available(product, variant):
     return product.sellable_stock()
 
 
-def _object_body(data):
+def object_body(data):
     """The write body as a dict, or ``{}`` when it is not a JSON object.
 
     A list/scalar/null body parses fine but has no ``.get``, so reading keys off
@@ -350,7 +352,7 @@ def cart_detail(request):
     cart = resolve_cart(request)
 
     if request.method == "POST":
-        body = _object_body(request.data)
+        body = object_body(request.data)
         product_id = body.get("product_id")
         quantity = body.get("quantity", 1)
 
@@ -395,6 +397,9 @@ def cart_detail(request):
         variant_id = body.get("variant_id")
         explicit_variant = variant_id not in (None, "")
         variant, refusal = _resolve_cart_variant(product, variant_id)
+        if refusal is not None:
+            return refusal
+        refusal = _line_variant_unavailable(product, variant)
         if refusal is not None:
             return refusal
 
@@ -515,7 +520,7 @@ def cart_item_detail(request, item_id):
         )
 
     if request.method == "PATCH":
-        body = _object_body(request.data)
+        body = object_body(request.data)
         quantity = body.get("quantity")
 
         if quantity is None:
@@ -603,7 +608,7 @@ def cart_coupon(request):
 
         return Response(data)
 
-    code = _object_body(request.data).get("code")
+    code = object_body(request.data).get("code")
 
     if not code:
         return Response(

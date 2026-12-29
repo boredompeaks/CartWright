@@ -2102,6 +2102,7 @@ class AccountAdminListQueryTests(ApiTestCase):
         self.client.force_login(self.root)
 
     def _count(self, url):
+        self.client.get(url)  # fill the store-timezone cache; count warm only
         with CaptureQueriesContext(connection) as queries:
             res = self.client.get(url)
         self.assertEqual(res.status_code, 200)
@@ -2159,6 +2160,11 @@ class AccountAdminListQueryTests(ApiTestCase):
         self.assertContains(res, "₹390.75")
 
     def test_user_list_queries_do_not_grow_with_rows(self):
+        from backoffice.timezones import site_timezone_name
+
+        # Warm the store-timezone cache so the first measured admin request
+        # does not pay the one-time SiteSettings cache-miss query.
+        site_timezone_name()
         self._customers(0, 2)
         two = self._count("/admin/auth/user/")
         self._customers(2, 12)

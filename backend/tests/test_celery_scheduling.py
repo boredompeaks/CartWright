@@ -39,17 +39,18 @@ EXPECTED_SWEEPS = (
     "expire_reservations",
     "drain_notification_outbox",
     "purge_notification_outbox",
+    "issue_gst_documents",
 )
 
 
 class BeatScheduleShapeTests(SimpleTestCase):
-    def test_the_schedule_schedules_exactly_the_three_sweeps(self):
+    def test_the_schedule_schedules_exactly_the_base_sweeps(self):
         schedule = celery_app.conf.beat_schedule
         self.assertEqual(
             set(schedule),
             set(EXPECTED_SWEEPS),
-            "the beat schedule must schedule exactly the three sweeps this "
-            "task exists to schedule, keyed by management-command name",
+            "the beat schedule must schedule exactly the base sweeps, "
+            "each, keyed by management-command name",
         )
 
     def test_every_entry_runs_the_task_named_after_its_command(self):
@@ -472,11 +473,11 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
         self.assertEqual(
             self._production_callers_of("enqueue_durable"),
             [
+                "orders/checkout/placement.py",
                 "orders/events.py",
                 "orders/recorded_refunds.py",
-                "orders/refunds.py",
+                "orders/refunds/settlement.py",
                 "orders/returns.py",
-                "orders/views/checkout.py",
                 "orders/views/guest_claim.py",
                 "orders/views/payment.py",
                 "orders/webhooks.py",

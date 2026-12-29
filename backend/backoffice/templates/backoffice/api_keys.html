@@ -1,0 +1,58 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+<div id="content-main">
+  <h1>API keys</h1>
+
+  <p>A key lets a script or plugin act as you, with whatever your roles allow at that moment.</p>
+
+  {% if secret %}
+  <div class="module">
+    <p><strong>Copy this key now. It will not be shown again.</strong></p>
+    <p><code id="new-api-key">{{ secret }}</code></p>
+  </div>
+  {% endif %}
+
+  {% if not eligible %}
+    <p>Superuser accounts cannot have API keys. Sign in as a staff account to create one.</p>
+  {% elif not has_mfa %}
+    <p>Set up multi-factor authentication on your account before creating a key.</p>
+  {% else %}
+  <form method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <input type="submit" value="Create key" class="default">
+  </form>
+  {% endif %}
+
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Key</th><th>Owner</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+    {% for key in keys %}
+      <tr>
+        <td>{{ key.name }}</td>
+        <td><code>{{ key.prefix }}&hellip;</code></td>
+        <td>{{ key.user.get_username }}</td>
+        <td>{{ key.created_at }}</td>
+        <td>{{ key.last_used_at|default:"Never" }}</td>
+        <td>{{ key.expires_at }}</td>
+        <td>
+          {% if key.revoked_at %}Revoked
+          {% else %}
+            {% if key.expires_at <= now %}Expired{% else %}Active{% endif %}
+            <form method="post" action="{% url 'backoffice:api_key_revoke' key.pk %}">
+              {% csrf_token %}
+              <input type="submit" value="Revoke">
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="7">No keys yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

@@ -105,6 +105,7 @@ urlpatterns = [
         delete_saved_filter,
         name="admin-saved-filter-delete",
     ),
+    path("admin/", include("backoffice.urls")),
     path("admin/", admin.site.urls),
     path("health/", health, name="health"),
     # Sole kept legacy alias: already-emailed unsubscribe links carry it with a

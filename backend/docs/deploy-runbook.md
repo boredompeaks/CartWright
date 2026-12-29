@@ -109,6 +109,29 @@ The variant backfill migration needs catalogue and variant edits paused while
 `migrate` runs. A variant created mid-run can leave an extra `Default`; delete
 it if nothing references it.
 
+### Variant cutover (products 0031-0034)
+
+Run `manage.py migrate` before the new code. Old code keeps working while it
+runs and after a code rollback: variant photos stay in the `image` column, and
+products keep their `price`/`stock` columns (frozen once a variant exists).
+After a rollback, old code cannot delete a gallery photo that a variant uses.
+0031 gives each product photo a gallery row; old code does not write one, so
+pause catalogue writes until its last instance stops. 0031, 0033 and 0034
+commit in small transactions, so after an interruption run `migrate` again.
+
+Old code can still create products with no variant, and upload variant photos,
+until its last instance stops. The new code will not sell a product with no
+variant. Once the old instances are gone, and after every roll forward
+following a code rollback, run `manage.py backfill_variants` (safe to repeat).
+It gives each such product a `Default` variant from its legacy price and stock,
+gives new product photos their gallery row, pools new variant photos and refreshes the catalogue price columns. A variant
+whose legacy price is zero or negative is left unpriced and logged: set a price
+to sell it.
+
+Old code sells from a migrated product's variant rows, so stock stays correct
+during the overlap. Orders it places for a still variant-less product are
+captured against the product's own stock.
+
 ## Rate limits and Redis
 
 Queued jobs use the bundled Redis with no setup. The web cache is separate:

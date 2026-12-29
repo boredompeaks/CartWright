@@ -14,13 +14,13 @@ from products.models import Product, ProductVariant
 
 
 def write_payload(name, price="99.00", stock=9):
+    # Strict cutover: the product carries identity only; price/stock live on
+    # the required nested variants.
     return {
         "name": name,
         "description": "A fragrance with cedar and amber notes.",
-        "price": price,
-        "size": 50,
-        "stock": stock,
         "category": "Woody",
+        "variants": [{"name": "Default", "price": price, "stock": stock}],
     }
 
 
@@ -303,10 +303,10 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertIsNone(large.price)
         self.assertEqual(large.stock, 3)
         self.assertTrue(large.sku)
-        # Post-flip the legacy columns are frozen at the submitted
-        # opening values; the variant rows carry 5.50 / 5.
-        self.assertEqual(product.price, Decimal("99.00"))
-        self.assertEqual(product.stock, 9)
+        # The legacy columns are inert defaults now; the variant rows carry
+        # 5.50 / 5 and the read payload is variant-derived.
+        self.assertEqual(product.price, Decimal("0.00"))
+        self.assertEqual(product.stock, 0)
 
     def test_staff_patch_replaces_the_variant_set(self):
         product = self.make_product(name="Patch Rose", price="30.00", stock=3)
@@ -405,8 +405,8 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertEqual(replaced.data.get("price"), "6.00")
         self.assertEqual(replaced.data.get("stock"), 2)
 
-    def test_create_with_a_null_variant_price_keeps_the_legacy_column(self):
-        payload = write_payload("Quote Rose", price="88.00", stock=4)
+    def test_create_with_a_null_variant_price_has_no_legacy_fallback(self):
+        payload = write_payload("Quote Rose")
         payload["variants"] = [{"name": "Quoted", "price": None, "stock": 0}]
 
         res = self.client.post("/api/v1/store/products/", payload, format="json")
@@ -416,9 +416,8 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertEqual(res.data.get("stock"), 0)
         self.assertEqual(res.data.get("variant_count"), 1)
         product = Product.objects.get(slug=res.data.get("slug"))
-        self.assertEqual(product.price, Decimal("88.00"))
-        # Frozen at the submitted opening stock (4), not the variant's 0.
-        self.assertEqual(product.stock, 4)
+        self.assertEqual(product.price, Decimal("0.00"))
+        self.assertEqual(product.stock, 0)
 
     def test_duplicate_variant_names_are_rejected_with_400(self):
         payload = write_payload("Duplicate Rose")

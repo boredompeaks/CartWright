@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 from django.db.models import F
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
@@ -11,6 +13,7 @@ from config.openapi import enum_ref_field
 from .models import (
     NON_NEGATIVE_PRICE,
     Product,
+    ProductImage,
     ProductVariant,
     StockMovement,
     lock_catalogue_aggregates,
@@ -78,6 +81,42 @@ class BulkStockResponseSerializer(serializers.Serializer):
     adjusted = BulkStockAdjustedSerializer(many=True)
 
 
+class ProductImageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProductImage
+        fields = ["id", "image", "alt_text", "position", "is_primary"]
+        read_only_fields = fields
+
+
+@extend_schema_field({"type": "string", "nullable": True})
+class VariantImageField(serializers.PrimaryKeyRelatedField):
+    """Read a pool image as its URL."""
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("queryset", ProductImage.objects.all())
+        kwargs.setdefault("required", False)
+        kwargs.setdefault("allow_null", True)
+        super().__init__(**kwargs)
+
+    def to_representation(self, value):
+        if value is None:
+            return None
+        pk = getattr(value, "pk", None)
+        pool = self.context.get("variant_images") if self.context else None
+        pool_image = pool.get(pk) if pool and pk is not None else None
+        if pool_image is None:
+            if isinstance(value, ProductImage):
+                pool_image = value
+            elif pk is not None:
+                pool_image = ProductImage.objects.filter(pk=pk).first()
+        if pool_image is None or not pool_image.image:
+            return None
+        try:
+            return pool_image.image.url
+        except ValueError:
+            return None
+
+
 class _ProductVariantSerializer(serializers.ModelSerializer):
     price = serializers.DecimalField(
         max_digits=10,
@@ -86,10 +125,9 @@ class _ProductVariantSerializer(serializers.ModelSerializer):
         allow_null=True,
         validators=[NON_NEGATIVE_PRICE],
     )
-
-    class Meta:
-        model = ProductVariant
-        fields = [
+    image = VariantImageField()
+    _ALLOWED_KEYS = frozenset(
+        {
             "id",
             "name",
             "sku",
@@ -99,6 +137,25 @@ class _ProductVariantSerializer(serializers.ModelSerializer):
             "position",
             "size_value",
             "size_unit",
+            "weight_grams",
+            "image",
+        }
+    )
+
+    class Meta:
+        model = ProductVariant
+        fields = [
+            "id",
+            "name",
+            "image",
+            "sku",
+            "price",
+            "stock",
+            "is_active",
+            "position",
+            "size_value",
+            "size_unit",
+            "weight_grams",
         ]
         # A blank SKU is generated on save and a NULL price means "no variant
         # price", exactly as the model's own contract reads.
@@ -106,15 +163,67 @@ class _ProductVariantSerializer(serializers.ModelSerializer):
             "sku": {"required": False, "allow_blank": True},
         }
 
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            unknown = sorted(set(data.keys()) - self._ALLOWED_KEYS)
+            if unknown:
+                errors = {
+                    key: [
+                        "Tax fields belong on the product, not the variant."
+                        if key in ("tax_code", "hsn_code")
+                        else "Unknown field."
+                    ]
+                    for key in unknown
+                }
+                raise serializers.ValidationError(errors)
+        return super().to_internal_value(data)
+
+
+class _ProductVariantWriteSerializer(serializers.ModelSerializer):
+    """Nested variant write surface: pool image is a ProductImage primary key."""
+
+    price = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        required=False,
+        allow_null=True,
+        validators=[NON_NEGATIVE_PRICE],
+    )
+    image = serializers.PrimaryKeyRelatedField(
+        queryset=ProductImage.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    _ALLOWED_KEYS = _ProductVariantSerializer._ALLOWED_KEYS
+
+    class Meta:
+        model = ProductVariant
+        fields = _ProductVariantSerializer.Meta.fields
+        extra_kwargs = _ProductVariantSerializer.Meta.extra_kwargs
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            unknown = sorted(set(data.keys()) - self._ALLOWED_KEYS)
+            if unknown:
+                errors = {
+                    key: [
+                        "Tax fields belong on the product, not the variant."
+                        if key in ("tax_code", "hsn_code")
+                        else "Unknown field."
+                    ]
+                    for key in unknown
+                }
+                raise serializers.ValidationError(errors)
+        return super().to_internal_value(data)
+
 
 class ProductSerializer(serializers.ModelSerializer):
     """Public product surface: an explicit whitelist instead of ``__all__``, so
     future model columns are never auto-exposed; the field set is pinned by a
     test.
 
-    ``price`` and ``stock`` are variant-derived while variant rows exist. A
-    legacy product with no variant rows falls back to its own columns, so the
-    migration that added variant authority cannot erase it from the store.
+    ``price`` and ``stock`` are strictly variant-derived (active variants
+    only); the legacy product columns are never a read fallback.
     """
 
     # task: T-20261120-009
@@ -123,6 +232,7 @@ class ProductSerializer(serializers.ModelSerializer):
     in_stock = serializers.SerializerMethodField()
     variant_count = serializers.SerializerMethodField()
     variants = serializers.SerializerMethodField()
+    gallery = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -132,7 +242,6 @@ class ProductSerializer(serializers.ModelSerializer):
             "slug",
             "description",
             "price",
-            "size",
             "stock",
             "category",
             "image",
@@ -140,12 +249,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "in_stock",
             "variant_count",
             "variants",
+            "gallery",
         ]
-
-    def _has_variant_rows(self, obj):
-        # task: T-20261206-001 — zero variant rows is the pre-V8 legacy shape;
-        # rows that exist but are all inactive stay unsellable, not legacy.
-        return bool(obj.variants.all())
 
     def _active_variants(self, obj):
         return [variant for variant in obj.variants.all() if variant.is_active]
@@ -158,16 +263,13 @@ class ProductSerializer(serializers.ModelSerializer):
 
     @extend_schema_field({"type": "string", "nullable": True})
     def get_price(self, obj):
-        if not self._has_variant_rows(obj):
-            return _money_string(obj.price)
+        # Strictly variant-derived: no legacy product-column fallback.
         prices = [variant.price for variant in self._active_variants(obj)]
         prices = [price for price in prices if price is not None]
         return _money_string(min(prices)) if prices else None
 
     @extend_schema_field(OpenApiTypes.INT)
     def get_stock(self, obj):
-        if not self._has_variant_rows(obj):
-            return obj.stock
         return sum(variant.stock for variant in self._active_variants(obj))
 
     @extend_schema_field(OpenApiTypes.BOOL)
@@ -180,22 +282,37 @@ class ProductSerializer(serializers.ModelSerializer):
 
     @extend_schema_field(_ProductVariantSerializer(many=True))
     def get_variants(self, obj):
-        return _ProductVariantSerializer(self._visible_variants(obj), many=True).data
+        # Resolve variant pool images from the product's prefetched gallery
+        # (one read per product) instead of one query per variant.
+        variant_images = {image.pk: image for image in obj.images.all()}
+        context = {**self.context, "variant_images": variant_images}
+        return _ProductVariantSerializer(
+            self._visible_variants(obj), many=True, context=context
+        ).data
+
+    @extend_schema_field(ProductImageSerializer(many=True))
+    def get_gallery(self, obj):
+        return ProductImageSerializer(obj.images.all(), many=True).data
 
 
 class _ProductWriteSerializer(serializers.ModelSerializer):
-    """Staff write surface: the same product fields plus nested ``variants``.
+    """Staff write surface: product identity, photo and variants.
 
-    A create or update that names ``variants`` replaces the set and must name
-    at least one; a create that omits the key keeps the legacy client working
-    by minting one default variant from the submitted price/stock.
+    Strict cutover: product-level price/stock/size/weight/tax keys and any
+    unknown key are rejected with 400. Variants are required on create and
+    may be replaced on update; a create without them is never minted a default.
     """
 
-    # task: T-20261120-009
-    price = serializers.DecimalField(
-        max_digits=10, decimal_places=2, validators=[NON_NEGATIVE_PRICE]
+    _REJECTED_KEYS = frozenset(
+        {"price", "stock", "size", "weight_grams", "tax_code", "hsn_code"}
     )
-    variants = _ProductVariantSerializer(many=True, required=False, allow_empty=False)
+    _ALLOWED_KEYS = frozenset(
+        {"name", "slug", "description", "category", "image", "variants"}
+    )
+
+    variants = _ProductVariantWriteSerializer(
+        many=True, required=False, allow_empty=False
+    )
 
     class Meta:
         model = Product
@@ -204,9 +321,6 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             "name",
             "slug",
             "description",
-            "price",
-            "size",
-            "stock",
             "category",
             "image",
             "created_at",
@@ -215,17 +329,45 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Post-flip the legacy stock column is frozen on
-        # existing rows: a REST write of it would bypass the ledger, so
-        # updates expose it read-only (stock changes ride ``variants`` or
-        # the adjust endpoint). ``price`` stays writable but is routed to
-        # the sole variant in ``update`` — the frozen column never moves.
-        # Creation's opening balance stays writable for both.
-        if self.instance is not None:
-            self.fields["stock"].read_only = True
+        if self.instance is None:
+            self.fields["variants"].required = True
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            unknown = sorted(set(data.keys()) - self._ALLOWED_KEYS)
+            if unknown:
+                errors = {}
+                for key in unknown:
+                    if key in self._REJECTED_KEYS:
+                        errors[key] = [
+                            "This field is not accepted on the product; "
+                            "set it on a variant."
+                        ]
+                    else:
+                        errors[key] = ["Unknown field."]
+                raise serializers.ValidationError(errors)
+            variants = data.get("variants")
+            if isinstance(variants, list):
+                variant_errors = []
+                allowed = _ProductVariantWriteSerializer._ALLOWED_KEYS
+                for index, variant in enumerate(variants):
+                    if not isinstance(variant, Mapping):
+                        continue
+                    for key in sorted(set(variant.keys()) - allowed):
+                        if key in ("tax_code", "hsn_code"):
+                            message = (
+                                "tax fields belong on the product, not the variant."
+                            )
+                        else:
+                            message = "unknown field."
+                        variant_errors.append(f"variants[{index}].{key}: {message}")
+                if variant_errors:
+                    raise serializers.ValidationError({"variants": variant_errors})
+        return super().to_internal_value(data)
 
     def validate_variants(self, variants):
         names = set()
+        product = self.instance
         for variant in variants:
             # A partial PATCH still replaces the set, so every row must carry
             # the one required column; a missing key here would 500 on the
@@ -241,6 +383,13 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                     "Variant names must be unique within a product."
                 )
             names.add(key)
+            image = variant.get("image")
+            if image is not None and (
+                product is None or image.product_id != product.pk
+            ):
+                raise serializers.ValidationError(
+                    "Variant image must belong to this product's image pool."
+                )
         return variants
 
     @staticmethod
@@ -271,17 +420,6 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             effective(variant) for variant in variants if effective_active(variant)
         )
 
-    def _price_has_one_destination(self):
-        """The sole active variant, or the legacy column of a variant-less row."""
-        locked = self.context.get("locked_variants")
-        if locked is None:
-            return (
-                self.instance.variants.filter(is_active=True).count() == 1
-                or not self.instance.variants.exists()
-            )
-        rows = locked.get(self.instance.pk, [])
-        return not rows or sum(row.is_active for row in rows) == 1
-
     def validate(self, attrs):
         # task: T-20261206-001 — aggregate variant stock is the sellable
         # quantity, so changing it is an inventory adjustment, not a
@@ -290,23 +428,6 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         # checkout sellable stock, so any active per-name stock change
         # (add/remove/retire included) requires inventory.adjust.
         variants = attrs.get("variants")
-        # Refused before any write: with no single destination the price would
-        # be dropped behind a 200. Submitted ``variants`` carry their own.
-        if (
-            self.instance is not None
-            and variants is None
-            and "price" in attrs
-            and not self._price_has_one_destination()
-        ):
-            raise serializers.ValidationError(
-                {
-                    "price": (
-                        "Price can only be set directly when the product "
-                        "has exactly one active variant; set variant "
-                        "prices instead."
-                    )
-                }
-            )
         if self.instance is not None and variants is not None:
             existing = {
                 variant.name.strip().lower(): variant
@@ -348,45 +469,56 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         variants = validated_data.pop("variants", None)
-        product = super().create(validated_data)
-        if variants is None:
-            ProductVariant.objects.create(
-                product=product,
-                name="Default",
-                price=product.price,
-                stock=product.stock,
+        if not variants:
+            raise serializers.ValidationError(
+                {"variants": ["At least one variant is required."]}
             )
-        else:
-            self._replace_variants(product, variants, opening=True)
+        product = super().create(validated_data)
+        product.mirror_image_into_gallery()
+        self._replace_variants(product, variants, opening=True)
         return product
 
     def update(self, instance, validated_data):
         variants = validated_data.pop("variants", None)
-        if variants is not None or "price" in validated_data:
+        if variants is not None:
             # Before the product row lock taken by Product.save(): the nested
             # variant writes below re-enter this same transaction-scoped lock.
             lock_catalogue_aggregates()
-        # Post-flip the legacy price column is frozen (the model guard
-        # refuses moving it on a variant product), so a submitted price
-        # is routed to the sole variant row instead of the column. A
-        # variant-less product keeps the legacy column write, and a
-        # submitted ``variants`` set (its own prices) wins over both.
-        price = validated_data.pop("price", None)
-        has_variants = instance.variants.exists()
-        if price is not None and not has_variants:
-            validated_data["price"] = price
+        writes_image = "image" in validated_data
+        if writes_image:
+            replaced = self._lock_replaced_image(instance, validated_data["image"])
         instance = super().update(instance, validated_data)
         if variants is not None:
             self._replace_variants(instance, variants)
-        elif has_variants and price is not None:
-            # Sole ACTIVE variant (retired rows may still exist and must
-            # not block the price write).
-            active = instance.variants.filter(is_active=True)
-            if active.count() == 1:
-                sole = active.get()
-                sole.price = price
-                sole.save(update_fields=["price"])
+        if writes_image:
+            # After the variants: dropping a row nulls the variant photos on it.
+            instance.mirror_image_into_gallery(replaced)
         return instance
+
+    @staticmethod
+    def _lock_replaced_image(product, upload):
+        """The stored ``image`` this write replaces, read under the product row
+        lock: ``product`` was loaded before it and may name an older file."""
+        replaced = (
+            Product.objects.select_for_update(no_key=True)
+            .values_list("image", flat=True)
+            .get(pk=product.pk)
+        )
+        rows = ProductImage.objects.filter(product=product)
+        if (
+            upload
+            and not rows.filter(is_primary=True).exists()
+            and rows.count() >= ProductImage.MAX_PER_PRODUCT
+        ):
+            raise serializers.ValidationError(
+                {
+                    "image": [
+                        "A product can have at most "
+                        f"{ProductImage.MAX_PER_PRODUCT} images."
+                    ]
+                }
+            )
+        return replaced
 
     def _mint_movement(self, product, *, variant, delta, stock_after):
         request = self.context.get("request")
@@ -461,11 +593,8 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         """
         # Product before variants. Omitted stocks resolve against these locked
         # rows; only rows about to be deleted are later raised to FOR UPDATE.
-        locked_product = None
         if not opening:
-            locked_product = Product.objects.select_for_update(no_key=True).get(
-                pk=product.pk
-            )
+            Product.objects.select_for_update(no_key=True).get(pk=product.pk)
         existing = (
             list(product.variants.select_for_update(no_key=True).order_by("id"))
             if not opening
@@ -479,11 +608,9 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             # A variant-less product's sellable balance is its legacy
             # column; adding its first variant at the same quantity is
             # not a restock and must not ledger a phantom delta.
-            current_stock = (
-                sum(row.stock for row in existing if row.is_active)
-                if existing
-                else locked_product.stock
-            )
+            # Variant authority: the baseline is the existing active sum; a
+            # variant-less product has no sellable stock (no legacy fallback).
+            current_stock = sum(row.stock for row in existing if row.is_active)
             delta = target_stock - current_stock
             if delta:
                 self._mint_movement(

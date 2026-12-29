@@ -17,7 +17,7 @@ export default function StickyPurchaseBar({
   anchorId: string;
   productId: number;
   stock: number;
-  price: string;
+  price: string | null;
 }) {
   const [visible, setVisible] = useState(false);
 

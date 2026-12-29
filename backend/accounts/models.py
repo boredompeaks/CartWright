@@ -122,6 +122,57 @@ class TOTPDevice(models.Model):
         ).first()
 
 
+class ApiKey(models.Model):
+    """A staff member's credential for scripts and integrations.
+
+    Only the SHA-256 of the key is stored; ``prefix`` is what people and the
+    audit trail call it by. The key has no authority of its own: its user's
+    roles are read on every request.
+    """
+
+    # Read by common.idempotency: a retrying client must name each action.
+    requires_idempotency_key = True
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="api_keys",
+    )
+    name = models.CharField(max_length=60)
+    prefix = models.CharField(max_length=12)
+    digest = models.CharField(max_length=64, unique=True)
+    # Reserved. A row that has a value is refused rather than given full access.
+    scopes = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "API key"
+
+    def __str__(self):
+        return f"{self.name} ({self.prefix})"
+
+
+class PendingEmailVerification(models.Model):
+    """An account still awaiting its first email verification.
+
+    A database trigger removes the row on any write that activates the account.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="pending_email_verification",
+    )
+
+    def __str__(self):
+        return f"Pending verification for {self.user}"
+
+
 class Address(models.Model):
     """A saved delivery address owned by exactly one customer.
 

@@ -35,10 +35,10 @@ from .models import Order, Refund
 from .recorded_refunds import _reconcile_bound_refunds
 from .refunds import (
     RefundRefused,
-    _transition_refund,
-    _unrepresented_reserved_total,
     register_refund_booked_hook,
     reserve_refund,
+    transition_refund,
+    unrepresented_reserved_total,
 )
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 from .tasks import issue_held_capture_refund
@@ -150,14 +150,14 @@ def reconcile_held_intent(order):
         # echo and its still-PENDING reservation are one provider money, and
         # deducting both would shrink this intent for money already counted
         # (task: PR299-overreserve2).
-        others = _unrepresented_reserved_total(order, exclude_pks={intent.pk}, now=now)
+        others = unrepresented_reserved_total(order, exclude_pks={intent.pk}, now=now)
         available = (
             quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
         if quantize_money(intent.amount) <= available:
             continue
         if available <= Decimal("0.00"):
-            _transition_refund(
+            transition_refund(
                 intent,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,
@@ -379,7 +379,7 @@ def reconcile_held_capture_refunds():
                 if locked.gateway_attempted_at is not None
                 else Refund.FailureCode.RESERVATION_EXPIRED
             )
-            updated = _transition_refund(
+            updated = transition_refund(
                 locked,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,

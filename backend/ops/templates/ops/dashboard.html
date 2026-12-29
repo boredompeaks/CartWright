@@ -1,4 +1,5 @@
 {% extends "admin/base_site.html" %}
+{% load admin_links activity %}
 
 {% block title %}Store dashboard — {{ site_title|default:_("Django site admin") }}{% endblock %}
 
@@ -10,34 +11,34 @@
 {% endblock %}
 
 {% block content %}
-  <div id="content-main">
+  <div id="content-main" class="bo-dashboard">
     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 24px;">
-      <div class="module" style="padding: 14px;">
+      <a class="module" style="display: block; padding: 14px; text-decoration: none; color: inherit;" href="{% admin_list_url 'orders.order' %}">
         <div style="font-size: 11px; color: #666; text-transform: uppercase;">Revenue (paid)</div>
         <div style="font-size: 26px; font-weight: 600;">₹{{ stats.revenue }}</div>
         <div style="font-size: 11px; color: #666;">confirmed + shipped + delivered</div>
-      </div>
-      <div class="module" style="padding: 14px;">
+      </a>
+      <a class="module" style="display: block; padding: 14px; text-decoration: none; color: inherit;" href="{% admin_list_url 'orders.order' %}">
         <div style="font-size: 11px; color: #666; text-transform: uppercase;">Orders</div>
         <div style="font-size: 26px; font-weight: 600;">{{ stats.orders_total }}</div>
         <div style="font-size: 11px; color: #666;">all statuses</div>
-      </div>
-      <div class="module" style="padding: 14px;">
+      </a>
+      <a class="module" style="display: block; padding: 14px; text-decoration: none; color: inherit;" href="{% admin_list_url 'orders.order' %}">
         <div style="font-size: 11px; color: #666; text-transform: uppercase;">Average order value</div>
         <div style="font-size: 26px; font-weight: 600;">₹{{ stats.average_order_value }}</div>
         <div style="font-size: 11px; color: #666;">paid revenue ÷ paid orders</div>
-      </div>
-      <div class="module" style="padding: 14px;">
+      </a>
+      <a class="module" style="display: block; padding: 14px; text-decoration: none; color: inherit;" href="{% admin_list_url 'orders.order' status__exact='confirmed' %}">
         <div style="font-size: 11px; color: #666; text-transform: uppercase;">Pending fulfilment</div>
         <div style="font-size: 26px; font-weight: 600;">{{ stats.orders_pending_fulfilment }}</div>
         <div style="font-size: 11px; color: #666;">paid, awaiting shipment (confirmed)</div>
-      </div>
+      </a>
       {% for status, n in stats.orders_by_status.items %}
-        <div class="module" style="padding: 14px;">
+        <a class="module" style="display: block; padding: 14px; text-decoration: none; color: inherit;" href="{% admin_list_url 'orders.order' status__exact=status %}">
           <div style="font-size: 11px; color: #666; text-transform: uppercase;">Orders · {{ status }}</div>
           <div style="font-size: 26px; font-weight: 600;">{{ n }}</div>
           {% if status == "pending" %}<div style="font-size: 11px; color: #666;">awaiting payment</div>{% endif %}
-        </div>
+        </a>
       {% endfor %}
     </div>
 
@@ -78,15 +79,14 @@
     <div class="module" style="padding: 14px; margin-bottom: 24px;">
       <h2 style="margin: 0 0 8px 0; font-size: 14px;">Health monitor</h2>
       <table>
-        <tr><th style="width: 220px;">Database</th><td>{% if health.checks.database %}<strong style="color:#2e7d32;">OK</strong>{% else %}<strong style="color:#c62828;">DOWN</strong>{% endif %}</td></tr>
-        <tr><th>Media directory writable</th><td>{% if health.checks.media_writable %}<strong style="color:#2e7d32;">OK</strong> (product images can upload){% else %}<strong style="color:#c62828;">FAILING</strong> (image uploads will break){% endif %}</td></tr>
-        <tr><th>SMTP</th><td>{% if health.checks.smtp_configured %}<strong style="color:#2e7d32;">Configured</strong> (verification / reset emails can send){% else %}<strong style="color:#e6a700;">Not configured</strong> — set EMAIL_HOST_PASSWORD in .env and restart{% endif %}</td></tr>
-        <tr><th>Razorpay key mode</th><td>{{ health.checks.razorpay_mode }}</td></tr>
+        <tr><th style="width: 220px;">Store data</th><td>{% if health.checks.database %}<strong style="color:#2e7d32;">OK</strong>{% else %}<strong style="color:#c62828;">Issue</strong>{% endif %}</td></tr>
+        <tr><th>Image uploads</th><td>{% if health.checks.media_writable %}<strong style="color:#2e7d32;">OK</strong>{% else %}<strong style="color:#c62828;">Issue</strong>{% endif %}</td></tr>
+        <tr><th>Email</th><td>{% if health.checks.smtp_configured %}<strong style="color:#2e7d32;">Ready</strong>{% else %}<strong style="color:#e6a700;">Not set up</strong>{% endif %}</td></tr>
+        <tr><th>Payments</th><td>{% if health.checks.razorpay_mode == "live" %}<strong style="color:#2e7d32;">Ready (live mode)</strong>{% elif health.checks.razorpay_mode == "test" %}<strong style="color:#e6a700;">Ready (test mode)</strong>{% else %}<strong style="color:#e6a700;">Not set up</strong>{% endif %}</td></tr>
         <tr><th>Open carts</th><td>{{ health.carts }}</td></tr>
-        <tr><th>Orders pending payment</th><td>{{ health.pending_orders }}</td></tr>
+        <tr><th>Orders pending payment</th><td><a href="{% admin_list_url 'orders.order' status__exact='pending' %}">{{ health.pending_orders }}</a></td></tr>
         <tr><th>Low stock (≤ {{ health.low_stock_threshold }})</th><td>{{ health.low_stock }}</td></tr>
         <tr><th>Out of stock</th><td>{{ health.out_of_stock }}</td></tr>
-        <tr><th>Health JSON</th><td><a href="/health/">/health/</a> (public, pollable)</td></tr>
       </table>
     </div>
 
@@ -163,5 +163,11 @@
         </table>
       </div>
     </div>
+
+    {% if show_activity %}
+      <div style="margin-bottom: 24px;">
+        {% activity_stream limit=10 %}
+      </div>
+    {% endif %}
   </div>
 {% endblock %}

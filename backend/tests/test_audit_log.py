@@ -39,13 +39,16 @@ def make_role_user(role, username):
 
 
 def write_payload(name):
+    # Variant authority: price/stock/size live on the variant, never on the
+    # product. The variant name matches the fixture's "Default" row so a PUT
+    # reconciles it in place at an unchanged stock (no inventory.adjust gate).
     return {
         "name": name,
         "description": "Created through the gated API.",
-        "price": "10.00",
-        "size": 30,
-        "stock": 3,
         "category": "Floral",
+        "variants": [
+            {"name": "Default", "price": "10.00", "stock": 10},
+        ],
     }
 
 
@@ -72,7 +75,9 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
     def test_patch_and_put_each_log_a_change(self):
         product = self.make_product(name="Edit Rose")
         res = self.client.patch(
-            f"/api/v1/store/products/{product.slug}/", {"price": "11.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/",
+            {"variants": [{"name": "Default", "price": "11.00"}]},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         res = self.client.put(
@@ -480,7 +485,8 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         self.assertNotIn("detail-marker", cells[3])
 
     def test_detail_key_named_items_renders(self):
-        # PR177-delta1: a detail key "items" must not shadow dict.items().
+        # PR177-delta1: a detail key "items" must not shadow dict.items();
+        # the formatter hides the internal "items" key and humanizes the rest.
         self.client.raise_request_exception = False
         AuditEvent.record(
             AuditEvent.EventType.CATALOGUE_CREATED,
@@ -489,5 +495,5 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         )
         page = self.client.get("/admin/audit-log/")
         self.assertEqual(page.status_code, 200)
-        self.assertContains(page, "items: x")
-        self.assertContains(page, "other: 1")
+        self.assertNotContains(page, "items: x")
+        self.assertContains(page, "Other: 1")

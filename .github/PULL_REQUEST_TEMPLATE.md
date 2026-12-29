@@ -16,6 +16,10 @@ The release-level check fails a missing level or one below the path floor;
 see RELEASING.md.
 -->
 
+## Contribution terms
+
+By opening this pull request I agree to the contribution terms in CONTRIBUTING.md.
+
 ## Verification
 
 <!-- Tests or commands run, and their results. -->

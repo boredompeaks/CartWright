@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.conf import settings
+from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import JsonResponse
@@ -11,10 +12,16 @@ from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
+from backoffice.audit_format import format_audit_entry
 from common import pressure
 from common.admission import admission_snapshot
 from common.models import AuditEvent
-from common.permissions import HasReportsRead, capability_required
+from common.permissions import (
+    HasReportsRead,
+    capability_required,
+    may_view_audit,
+)
 from config.openapi import ERROR_ENVELOPE_REF
 from orders.models import Order
 from products.models import StockMovement
@@ -152,6 +159,7 @@ _HEALTH_DETAIL_SCHEMA = {
     },
 )
 @api_view(["GET"])
+@accepts_api_key
 @permission_classes([HasReportsRead])
 def health_detail(request):
     """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""
@@ -247,9 +255,8 @@ def dashboard(request):
     )
     out_of_stock_items = sellable_queryset().filter(sellable=0).order_by("name")[:10]
 
-    return render(
-        request,
-        "ops/dashboard.html",
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Store dashboard",
             "health": health,
@@ -262,8 +269,11 @@ def dashboard(request):
             "sales_series": sales_series,
             "sales_max_revenue": sales_max_revenue,
             "sales_summary": sales_summary,
-        },
+            "backoffice_live_refresh": True,
+            "show_activity": may_view_audit(request.user),
+        }
     )
+    return render(request, "ops/dashboard.html", context)
 
 
 @capability_required("staff.manage")
@@ -314,18 +324,14 @@ def audit_log(request):
     filter_params.pop("page", None)
     paginator = Paginator(entries, AUDIT_PAGE_SIZE)
     page = paginator.get_page(request.GET.get("page"))
-    # PR177-delta1: template lookup of detail.items resolves a detail key
-    # named "items" first, so precompute its items here instead.
     for entry in page:
-        entry.detail_items = (
-            list(entry.detail.items()) if isinstance(entry.detail, dict) else []
-        )
-    return render(
-        request,
-        "ops/audit_log.html",
+        entry.display = format_audit_entry(entry)
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Audit log",
             "entries": page,
             "filter_querystring": filter_params.urlencode(),
-        },
+        }
     )
+    return render(request, "ops/audit_log.html", context)

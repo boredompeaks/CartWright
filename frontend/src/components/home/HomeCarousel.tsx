@@ -4,6 +4,7 @@ import { useId, useState, type KeyboardEvent } from "react";
 import Link from "next/link";
 import ProductImage from "@/components/ProductImage";
 import { formatINR } from "@/lib/money";
+import { sizeLabel } from "@/lib/variant";
 import type { Product } from "@/lib/types";
 
 /**
@@ -116,7 +117,7 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
           style={{ transform: `translateX(-${index * 100}%)` }}
         >
           {products.map((product, i) => {
-            const inStock = product.stock > 0;
+            const inStock = product.stock > 0 && product.price !== null;
             const active = i === index;
             return (
               <div
@@ -151,7 +152,9 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
                     <div>
                       <div className="flex flex-wrap items-baseline justify-between gap-4">
                         <span className="text-eyebrow uppercase text-bronze">
-                          {product.category} · {product.size} ml
+                          {[product.category, sizeLabel(product)]
+                            .filter(Boolean)
+                            .join(" · ")}
                         </span>
                         {/* §2.2.3 / DESIGN.md: the display price is the one
                             serif money moment — tabular so it cannot jitter. */}
@@ -170,7 +173,7 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
                           Volume
                         </dt>
                         <dd className="col-span-8 text-small tabular-nums lining-nums">
-                          {product.size} ml
+                          {sizeLabel(product)}
                         </dd>
                         <dt className="col-span-4 text-label-sm uppercase text-ink-secondary">
                           Availability
