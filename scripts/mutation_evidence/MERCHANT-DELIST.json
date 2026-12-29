@@ -30,7 +30,7 @@
     {
       "id": "M3",
       "description": "checkout silently skips a delisted cart line: the delist collection becomes a pass-through, the refusal never fires and the order is minted including a product that is not for sale",
-      "path": "backend/orders/views/checkout.py",
+      "path": "backend/orders/checkout/cart_lines.py",
       "find": "        if not product.is_active:\n            delisted.append(product)\n            continue",
       "replace": "        if not product.is_active:\n            pass",
       "expected_failing_tests": [

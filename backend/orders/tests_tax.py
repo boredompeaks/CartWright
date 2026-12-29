@@ -1079,10 +1079,10 @@ class MutationPinOrderTests(TaxTestCase):
         self.assertEqual(item.variant_name, self.product.name)
 
     def test_the_tax_retry_keeps_the_policy_and_its_lines(self):
-        from orders.views import checkout as checkout_views
+        from orders.checkout import placement as checkout_placement
 
         self.make_policy()
-        real = checkout_views._create_order_row
+        real = checkout_placement.create_order_row
         calls = []
 
         def flaky(*args, **kwargs):
@@ -1095,7 +1095,7 @@ class MutationPinOrderTests(TaxTestCase):
 
         with TAX_ON:
             with mock.patch.object(
-                checkout_views, "_create_order_row", side_effect=flaky
+                checkout_placement, "create_order_row", side_effect=flaky
             ):
                 res = self.checkout()
         self.assertEqual(res.status_code, 201, res.data)
@@ -1244,9 +1244,9 @@ class FinalGatePinTests(TaxTestCase):
         self.assertEqual(refund_request_amount(order, [second.id]), Decimal("590.00"))
 
     def _retry_mocks(self):
-        from orders.views import checkout as checkout_views
+        from orders.checkout import placement as checkout_placement
 
-        real = checkout_views._create_order_row
+        real = checkout_placement.create_order_row
         calls = []
 
         def flaky(*args, **kwargs):
@@ -1257,7 +1257,7 @@ class FinalGatePinTests(TaxTestCase):
                 raise IntegrityError("simulated order-number race")
             return real(*args, **kwargs)
 
-        return checkout_views, flaky, calls
+        return checkout_placement, flaky, calls
 
     def test_the_retry_reuses_coupon_shipping_cod_and_tax(self):
         coupon = Coupon.objects.create(
@@ -1272,14 +1272,14 @@ class FinalGatePinTests(TaxTestCase):
             method=method, amount=Decimal("49.00"), region="", postal_code_prefix=""
         )
         self.make_policy()
-        checkout_views, flaky, calls = self._retry_mocks()
+        checkout_placement, flaky, calls = self._retry_mocks()
         with TAX_ON:
             with mock.patch.object(
-                checkout_views, "_create_order_row", side_effect=flaky
+                checkout_placement, "create_order_row", side_effect=flaky
             ):
                 with mock.patch.object(
-                    checkout_views,
-                    "_resolve_adapter_amount",
+                    checkout_placement,
+                    "resolve_adapter_amount",
                     # A second resolution would get 49.00: the retry must reuse
                     # the pre-lock amount, never resolve again in the tx.
                     side_effect=[Decimal("77.00"), Decimal("49.00")],
@@ -1308,10 +1308,10 @@ class FinalGatePinTests(TaxTestCase):
         guest = Client()
         self.seed_session_cart([(self.product, 1)], client=guest)
         self.make_policy()
-        checkout_views, flaky, calls = self._retry_mocks()
+        checkout_placement, flaky, calls = self._retry_mocks()
         with TAX_ON:
             with mock.patch.object(
-                checkout_views, "_create_order_row", side_effect=flaky
+                checkout_placement, "create_order_row", side_effect=flaky
             ):
                 res = guest.post(
                     "/api/v1/store/orders/checkout/",
@@ -1639,9 +1639,9 @@ class RetryFieldPinsTests(TaxTestCase):
         self.make_policy()
 
     def _flaky_row(self, failures):
-        from orders.views import checkout as checkout_views
+        from orders.checkout import placement as checkout_placement
 
-        real = checkout_views._create_order_row
+        real = checkout_placement.create_order_row
         calls = []
 
         def flaky(*args, **kwargs):
@@ -1652,13 +1652,13 @@ class RetryFieldPinsTests(TaxTestCase):
                 raise IntegrityError("simulated order-number race")
             return real(*args, **kwargs)
 
-        return checkout_views, flaky, calls
+        return checkout_placement, flaky, calls
 
     def test_the_retry_keeps_the_idempotency_key(self):
-        checkout_views, flaky, calls = self._flaky_row(1)
+        checkout_placement, flaky, calls = self._flaky_row(1)
         with TAX_ON:
             with mock.patch.object(
-                checkout_views, "_create_order_row", side_effect=flaky
+                checkout_placement, "create_order_row", side_effect=flaky
             ):
                 res = self.checkout(idempotency_key="retry-key")
         self.assertEqual(res.status_code, 201, res.data)
@@ -1668,10 +1668,10 @@ class RetryFieldPinsTests(TaxTestCase):
         self.assertEqual(order.tax_amount, Decimal("152.54"))
 
     def test_a_second_race_on_the_retry_answers_409(self):
-        checkout_views, flaky, calls = self._flaky_row(2)
+        checkout_placement, flaky, calls = self._flaky_row(2)
         with TAX_ON:
             with mock.patch.object(
-                checkout_views, "_create_order_row", side_effect=flaky
+                checkout_placement, "create_order_row", side_effect=flaky
             ):
                 res = self.checkout()
         self.assertEqual(res.status_code, 409, res.data)
