@@ -82,14 +82,19 @@ the `issue_gst_documents` sweep (every minute under Celery beat; run it from
 cron otherwise). Staff can print it from the order page before marking it
 shipped; the customer gets `GET .../orders/<id>/invoice/` once shipped. It stays
 available after refunds, which are recorded as credit notes. Orders shipped
-before "Invoice orders shipped from" (Invoice settings) are left alone. Fonts:
-Noto, SIL OFL (`orders/fonts/`).
+before "Invoice orders shipped from" (Invoice settings) are left alone. Orders
+the sweep cannot document are listed in the admin under "GST document problems",
+with the reason, and are retried until fixed. Migrations cannot be reversed once
+a number has been issued. Fonts: Noto, SIL OFL (`orders/fonts/`).
 
 A credit note (`CN/YY-YY/NNNNNN`, `orders/credit_notes.py`) is created by the
 same sweep and dated by the event: a processed refund, or for cash on delivery
 (which has no refund record) a refused, cancelled or received-back parcel.
-Refund amounts and tax are the stored figures; cash returns are valued from the
-invoice lines, and the return that completes the order includes shipping.
+A note's total is the stored refund amount; cash returns are valued from the
+invoice lines, and the return that completes the order includes shipping. Each
+line is taxed at its invoiced rate. The note prints the refund's stored tax when
+the lines can carry it at those rates, and the nearest figure they can when not;
+the note that credits the last of an invoice takes exactly what is left.
 `GET .../orders/<id>/credit-note/` and the order page give all of them as one PDF.
 
 ## GMV and KPIs

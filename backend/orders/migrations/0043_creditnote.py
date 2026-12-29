@@ -2,6 +2,14 @@
 
 import django.db.models.deletion
 from django.db import migrations, models
+from django.db.migrations.exceptions import IrreversibleError
+
+
+def keep_issued_numbers(apps, schema_editor):
+    """Dropping the table would let numbers already given out be used again."""
+    notes = apps.get_model("orders", "CreditNote").objects
+    if notes.using(schema_editor.connection.alias).exists():
+        raise IrreversibleError("GST credit notes have been issued; not reversing")
 
 
 class Migration(migrations.Migration):
@@ -48,4 +56,6 @@ class Migration(migrations.Migration):
                 ],
             },
         ),
+        # Last, so that it runs first when reversing.
+        migrations.RunPython(migrations.RunPython.noop, keep_issued_numbers),
     ]
