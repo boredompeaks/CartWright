@@ -160,8 +160,8 @@ def _may_fulfil(user, order):
     parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
-        401: ERROR_ENVELOPE_REF,
         400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
         404: ERROR_ENVELOPE_REF,
         409: ERROR_ENVELOPE_REF,
