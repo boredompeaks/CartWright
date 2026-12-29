@@ -4,7 +4,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, connection, transaction
+from django.db import IntegrityError, connection, models, transaction
 from django.db.models import Q, UniqueConstraint
 from django.test import tag
 from django.test.utils import CaptureQueriesContext
@@ -113,9 +113,14 @@ class ProductImageModelTests(ApiTestCase):
         with self.assertRaises(ValidationError):
             validate_image_size(oversized)
 
-    def test_variant_image_size_validator_applies(self):
+    def test_variant_image_is_a_pool_fk_with_size_validated_on_the_pool(self):
         field = ProductVariant._meta.get_field("image")
-        self.assertIn(validate_image_size, field.validators)
+        self.assertIs(field.remote_field.model, ProductImage)
+        self.assertIs(field.remote_field.on_delete, models.SET_NULL)
+        self.assertTrue(field.null)
+        self.assertIn(
+            validate_image_size, ProductImage._meta.get_field("image").validators
+        )
         oversized = _png(
             "big-variant.png", extra=b"x" * (settings.MAX_UPLOAD_MB * 1024 * 1024)
         )
@@ -124,15 +129,18 @@ class ProductImageModelTests(ApiTestCase):
 
     def test_variant_image_saves_and_serializes_in_api(self):
         variant = self.product.variants.first()
-        variant.image = _png("variant.png")
+        pool_image = ProductImage.objects.create(
+            product=self.product, image=_png("variant.png"), position=0
+        )
+        variant.image = pool_image
         variant.save()
         variant.refresh_from_db()
-        self.assertTrue(variant.image.name.startswith("products/variants/"))
+        self.assertEqual(variant.image_id, pool_image.pk)
 
         res = self.client.get(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["variants"][0]["id"], variant.pk)
-        self.assertIn("variants/", res.data["variants"][0]["image"])
+        self.assertIn("products/gallery/", res.data["variants"][0]["image"])
 
     def test_string_representation(self):
         image = self._image()
@@ -184,7 +192,9 @@ class ProductGalleryApiTests(ApiTestCase):
 
     def test_inactive_variant_visibility_unchanged_with_images(self):
         active = self.product.variants.first()
-        active.image = _png("active.png")
+        active.image = ProductImage.objects.create(
+            product=self.product, image=_png("active.png"), position=0
+        )
         active.save()
         inactive = self.make_variant(
             product=self.product,
@@ -194,7 +204,9 @@ class ProductGalleryApiTests(ApiTestCase):
             stock=1,
             is_active=False,
         )
-        inactive.image = _png("retired.png")
+        inactive.image = ProductImage.objects.create(
+            product=self.product, image=_png("retired.png"), position=1
+        )
         inactive.save()
 
         public = self.client.get(f"/api/v1/store/products/{self.product.slug}/")

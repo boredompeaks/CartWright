@@ -1,6 +1,5 @@
 "use strict";
 (function () {
-    var IMAGES_TIP = "Add up to 10 photos; the primary one is shown first.";
     var TIPS = [
         {
             field: "slug",
@@ -10,32 +9,24 @@
         {
             field: "hsn_code",
             key: "product.hsn_code",
-            text: "HSN code classifies this product for GST. Leave blank unless your tax regime uses it.",
+            text: "HSN code classifies this product for tax. Leave blank unless your tax regime uses it.",
         },
         {
             field: "tax_code",
             key: "product.tax_code",
             text: "Tax code classifies this product for tax. Leave blank unless your tax regime uses it.",
         },
+    ];
+    var INLINE_TIPS = [
         {
-            field: "price",
-            key: "product.price",
-            text: "Selling price; variant prices override it when variants exist.",
+            id: "images-heading",
+            key: "product.images",
+            text: "Add up to 10 photos to the product image pool; the primary one is shown first. Variants pick their photo from this pool.",
         },
         {
-            field: "stock",
-            key: "product.stock",
-            text: "Stock changes through the inventory ledger; use Adjust stock from the product list, or edit variant rows.",
-        },
-        {
-            field: "size",
-            key: "product.size",
-            text: "Display size shown to customers (for example 50 or 100).",
-        },
-        {
-            field: "weight_grams",
-            key: "product.weight_grams",
-            text: "Parcel weight in grams; leave blank to use the default shipping weight.",
+            id: "variants-heading",
+            key: "product.variants",
+            text: "Variants are the price, stock, size, weight and photo authority — they are what customers buy. Each variant picks one of the product's pool photos.",
         },
     ];
 
@@ -84,10 +75,13 @@
                 row.appendChild(tip);
             }
         }
-        var heading = document.getElementById("images-heading");
-        if (heading && !hasTip(heading, "product.images")) {
-            heading.appendChild(document.createTextNode(" "));
-            heading.appendChild(createTip("product.images", IMAGES_TIP));
+        for (i = 0; i < INLINE_TIPS.length; i += 1) {
+            var inline = INLINE_TIPS[i];
+            var heading = document.getElementById(inline.id);
+            if (heading && !hasTip(heading, inline.key)) {
+                heading.appendChild(document.createTextNode(" "));
+                heading.appendChild(createTip(inline.key, inline.text));
+            }
         }
     }
 

@@ -171,6 +171,29 @@ the blocking transaction (`pg_stat_activity`) and rerun. An `INVALID` index
 left by a failed concurrent build is named in the output with drop advice; one
 whose build is still running is named as such, and must not be dropped.
 
+### Variant cutover (products 0031-0034)
+
+Run `manage.py migrate` before the new code. Old code keeps working while it
+runs and after a code rollback: variant photos stay in the `image` column, and
+products keep their `price`/`stock` columns (frozen once a variant exists).
+After a rollback, old code cannot delete a gallery photo that a variant uses.
+0031 gives each product photo a gallery row; old code does not write one, so
+pause catalogue writes until its last instance stops. 0031, 0033 and 0034
+commit in small transactions, so after an interruption run `migrate` again.
+
+Old code can still create products with no variant, and upload variant photos,
+until its last instance stops. The new code will not sell a product with no
+variant. Once the old instances are gone, and after every roll forward
+following a code rollback, run `manage.py backfill_variants` (safe to repeat).
+It gives each such product a `Default` variant from its legacy price and stock,
+gives new product photos their gallery row, pools new variant photos and refreshes the catalogue price columns. A variant
+whose legacy price is zero or negative is left unpriced and logged: set a price
+to sell it.
+
+Old code sells from a migrated product's variant rows, so stock stays correct
+during the overlap. Orders it places for a still variant-less product are
+captured against the product's own stock.
+
 ## Environments and the database (SPEC-22-03, closes R-22.3)
 
 `DJANGO_ENV` names the deployment: `local`, `ci`, `staging` or `production`.
@@ -384,22 +407,24 @@ venv\Scripts\python manage.py shell
 from decimal import Decimal
 from django.contrib.auth.models import User
 from orders.models import Coupon
-from products.models import Product
+from products.models import Product, ProductVariant
 
 # A synthetic catalogue. Invented names/prices; `category` is a CharField.
 for i, (name, price) in enumerate(
     [("Rose Aurum", "1499.00"), ("Amber Nocturne", "1899.50"), ("Cedre Blanc", "1299.00")]
 ):
-    Product.objects.get_or_create(
+    product, _ = Product.objects.get_or_create(
         slug=f"sample-{i}",
         defaults=dict(
             name=name,
             description="Synthetic demo row (SPEC-22-09). No customer data.",
-            price=Decimal(price),
-            size=50,
-            stock=25,
             category="Floral",
         ),
+    )
+    ProductVariant.objects.get_or_create(
+        product=product,
+        name="Default",
+        defaults=dict(price=Decimal(price), stock=25, size_value=50, size_unit="ml"),
     )
 
 # A live coupon, so the discount path is exercisable end to end.

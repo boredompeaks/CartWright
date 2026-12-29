@@ -10,7 +10,6 @@ from django.template import Context, Template
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
-from products.admin import gst_regime_active
 from products.models import Product
 
 TEST_PASSWORD = "S3cure-Passphrase!"
@@ -85,42 +84,29 @@ class ProductAdminTaxRegimeTests(TestCase):
     def setUp(self):
         self.client.force_login(make_superuser("polish-tax"))
 
-    def test_gst_regime_is_detected_from_the_registered_regime(self):
-        with override_settings(TAX_REGIME="IN-GST"):
-            self.assertTrue(gst_regime_active())
-        with override_settings(TAX_REGIME="EU-VAT"):
-            self.assertFalse(gst_regime_active())
+    def test_tax_fields_are_generic_and_shown_under_both_regimes(self):
+        for regime in ("IN-GST", "EU-VAT"):
+            with self.subTest(regime=regime), override_settings(TAX_REGIME=regime):
+                product_res = self.client.get(reverse("admin:products_product_add"))
+                self.assertEqual(product_res.status_code, 200)
+                self.assertContains(product_res, 'name="tax_code"')
+                self.assertContains(product_res, 'name="hsn_code"')
+                # Product owns tax; the label is generic (no GST gating).
+                self.assertContains(product_res, "HSN code")
+                self.assertNotContains(product_res, "HSN code (GST)")
 
-    @override_settings(TAX_REGIME="IN-GST")
-    def test_gst_regime_shows_tax_fields_on_both_admins(self):
-        product_res = self.client.get(reverse("admin:products_product_add"))
-        self.assertEqual(product_res.status_code, 200)
-        self.assertContains(product_res, 'name="tax_code"')
-        self.assertContains(product_res, 'name="hsn_code"')
-        self.assertContains(product_res, "HSN code (GST)")
-
-        variant_res = self.client.get(reverse("admin:products_productvariant_add"))
-        self.assertEqual(variant_res.status_code, 200)
-        self.assertContains(variant_res, 'name="tax_code"')
-        self.assertContains(variant_res, 'name="hsn_code"')
-        self.assertContains(variant_res, "HSN code (GST)")
-
-    @override_settings(TAX_REGIME="EU-VAT")
-    def test_vat_regime_hides_gst_only_fields_on_both_admins(self):
-        product_res = self.client.get(reverse("admin:products_product_add"))
-        self.assertEqual(product_res.status_code, 200)
-        self.assertNotContains(product_res, 'name="tax_code"')
-        self.assertNotContains(product_res, 'name="hsn_code"')
-        self.assertNotContains(product_res, "HSN code (GST)")
-
-        variant_res = self.client.get(reverse("admin:products_productvariant_add"))
-        self.assertEqual(variant_res.status_code, 200)
-        self.assertNotContains(variant_res, 'name="tax_code"')
-        self.assertNotContains(variant_res, 'name="hsn_code"')
-        self.assertNotContains(variant_res, "HSN code (GST)")
+    def test_variant_admin_never_exposes_tax_fields(self):
+        for regime in ("IN-GST", "EU-VAT"):
+            with self.subTest(regime=regime), override_settings(TAX_REGIME=regime):
+                variant_res = self.client.get(
+                    reverse("admin:products_productvariant_add")
+                )
+                self.assertEqual(variant_res.status_code, 200)
+                self.assertNotContains(variant_res, 'name="tax_code"')
+                self.assertNotContains(variant_res, 'name="hsn_code"')
 
     @override_settings(TAX_REGIME="EU-VAT")
-    def test_hidden_fields_keep_their_stored_values(self):
+    def test_tax_fields_are_visible_and_keep_their_stored_values(self):
         product = make_product()
         Product.objects.filter(pk=product.pk).update(
             tax_code="HSN-TEST", hsn_code="9999"
@@ -129,7 +115,8 @@ class ProductAdminTaxRegimeTests(TestCase):
             reverse("admin:products_product_change", args=[product.pk])
         )
         self.assertEqual(res.status_code, 200)
-        self.assertNotContains(res, 'name="hsn_code"')
+        self.assertContains(res, 'name="hsn_code"')
+        self.assertContains(res, 'value="9999"')
         product.refresh_from_db()
         self.assertEqual(product.tax_code, "HSN-TEST")
         self.assertEqual(product.hsn_code, "9999")
@@ -151,7 +138,7 @@ class MerchantLabelTests(TestCase):
             form._meta.help_texts["slug"],
             "Preview generated from the product name; saved automatically.",
         )
-        self.assertEqual(form.fields["hsn_code"].label, "HSN code (GST)")
+        self.assertEqual(form.fields["hsn_code"].label, "HSN code")
 
     def test_product_change_page_renders_the_merchant_label(self):
         res = self.client.get(reverse("admin:products_product_add"))
@@ -160,7 +147,8 @@ class MerchantLabelTests(TestCase):
         self.assertContains(
             res, "Preview generated from the product name; saved automatically."
         )
-        self.assertContains(res, "HSN code (GST)")
+        self.assertContains(res, "HSN code")
+        self.assertNotContains(res, "HSN code (GST)")
 
 
 class ActiveFilterTests(TestCase):
@@ -255,11 +243,11 @@ class ProductTipPlacementTests(TestCase):
             "product.slug",
             "product.hsn_code",
             "product.tax_code",
-            "product.price",
-            "product.stock",
-            "product.size",
-            "product.weight_grams",
+            "product.variants",
             "product.images",
         ):
             with self.subTest(key=key):
                 self.assertIn(key, script)
+        for removed in ("product.price", "product.stock", "product.size"):
+            with self.subTest(removed=removed):
+                self.assertNotIn(removed, script)

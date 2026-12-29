@@ -9,6 +9,7 @@ import { useAuth } from "@/lib/auth";
 import { deleteCartItem, patchCartItem } from "@/lib/cart-api";
 import { cartQueryKey } from "@/lib/use-cart";
 import { formatINR } from "@/lib/money";
+import { linePrice, lineStock, sizeLabel } from "@/lib/variant";
 import type { Cart, CartItem } from "@/lib/types";
 import ProductImage from "../ProductImage";
 import { useToast } from "../toast";
@@ -91,7 +92,8 @@ export default function CartLineItem({
     },
   });
 
-  const maxQty = Math.max(1, item.product.stock);
+  const maxQty = Math.max(1, lineStock(item));
+  const price = linePrice(item);
   const busy = patch.isPending || remove.isPending;
 
   return (
@@ -125,11 +127,13 @@ export default function CartLineItem({
               {item.product.name}
             </Link>
             <p className="mt-0.5 text-sm tabular-nums text-ink-secondary">
-              {item.product.size} ml · {formatINR(item.product.price)} each
+              {[sizeLabel(item.product, item.variant), `${formatINR(price)} each`]
+                .filter(Boolean)
+                .join(" · ")}
             </p>
           </div>
           <p className="shrink-0 text-money tabular-nums">
-            {formatINR(Number(item.product.price) * qty)}
+            {formatINR(price === null ? null : Number(price) * qty)}
           </p>
         </div>
 

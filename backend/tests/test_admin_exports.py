@@ -9,6 +9,7 @@ from django.test import RequestFactory, SimpleTestCase, tag
 from django.test.utils import CaptureQueriesContext
 
 from backoffice.export import csv_stream_response, iter_csv
+from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.testing import ApiTestCase
 from orders.admin import OrderAdmin
 from orders.models import Order
@@ -116,18 +117,19 @@ class AdminProductExportTests(ApiTestCase):
         self.assertEqual(len(list(csv.reader(io.StringIO(body)))), 13)
         self.assertLessEqual(small_queries, 4)
 
-    def test_export_values_match_previous_columns(self):
+    def test_export_rows_are_variant_authoritative_and_store_timezone_dated(self):
         product = self.make_product(
             name="Rose, Gold", price="499.99", stock=10, category="Floral"
         )
-        # Second active variant wins the min price and adds stock; an inactive
-        # variant contributes neither.
         ProductVariant.objects.create(
             product=product,
             name="Active",
             sku=f"ACTIVE-{product.pk}",
             price=Decimal("300.00"),
             stock=4,
+            size_value=Decimal("50.00"),
+            size_unit="ml",
+            weight_grams=120,
         )
         ProductVariant.objects.create(
             product=product,
@@ -142,8 +144,29 @@ class AdminProductExportTests(ApiTestCase):
         parsed = list(csv.reader(io.StringIO(body)))
         self.assertEqual(
             parsed[0],
-            ["id", "name", "slug", "category", "price", "size", "stock", "created_at"],
+            [
+                "product_id",
+                "product_name",
+                "product_slug",
+                "product_category",
+                "product_is_active",
+                "variant_id",
+                "variant_name",
+                "variant_sku",
+                "variant_price",
+                "variant_stock",
+                "variant_size_value",
+                "variant_size_unit",
+                "variant_weight_grams",
+                "variant_is_active",
+                "created_at",
+            ],
         )
+        self.assertEqual(len(parsed), 4)  # header + three variant rows
+        tz = fresh_site_timezone()
+        stamped = format_export_datetime(product.created_at, tz)
+        default = product.variants.get(name="Default")
+        active = product.variants.get(name="Active")
         self.assertEqual(
             parsed[1],
             [
@@ -151,17 +174,46 @@ class AdminProductExportTests(ApiTestCase):
                 "Rose, Gold",
                 product.slug,
                 "Floral",
-                "300.00",
-                str(product.size),
-                "14",
-                str(product.created_at),
+                "True",
+                str(default.id),
+                "Default",
+                default.sku,
+                "499.99",
+                "10",
+                "",
+                "",
+                "",
+                "True",
+                stamped,
             ],
         )
+        self.assertEqual(
+            parsed[2],
+            [
+                str(product.id),
+                "Rose, Gold",
+                product.slug,
+                "Floral",
+                "True",
+                str(active.id),
+                "Active",
+                f"ACTIVE-{product.pk}",
+                "300.00",
+                "4",
+                "50.00",
+                "ml",
+                "120",
+                "True",
+                stamped,
+            ],
+        )
+        self.assertEqual(parsed[3][6], "Retired")
+        self.assertEqual(parsed[3][13], "False")
         self.assertEqual(
             response["Content-Disposition"], 'attachment; filename="products.csv"'
         )
 
-    def test_variantless_product_falls_back_to_legacy_columns(self):
+    def test_variantless_product_yields_no_variant_rows(self):
         product = Product.objects.create(
             name="Legacy",
             description="No variant rows.",
@@ -172,8 +224,8 @@ class AdminProductExportTests(ApiTestCase):
         )
         _, body, _ = self._export([product])
         parsed = list(csv.reader(io.StringIO(body)))
-        self.assertEqual(parsed[1][4], "25.50")
-        self.assertEqual(parsed[1][6], "7")
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][0], "product_id")
 
 
 @tag("e2e")

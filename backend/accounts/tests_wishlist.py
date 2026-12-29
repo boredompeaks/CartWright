@@ -53,7 +53,6 @@ class WishlistApiTests(ApiTestCase):
                 "slug",
                 "description",
                 "price",
-                "size",
                 "stock",
                 "category",
                 "image",

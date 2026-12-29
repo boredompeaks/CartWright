@@ -51,6 +51,7 @@ class ProductVariantSchemaTests(ApiTestCase):
                 "product",
                 "name",
                 "image",
+                "legacy_image",
                 "sku",
                 "price",
                 "stock",

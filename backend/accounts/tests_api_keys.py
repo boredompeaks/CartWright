@@ -629,45 +629,50 @@ class RetrySafetyTests(ApiTestCase):
         for method, expected in (("patch", 200), ("put", 409)):
             response = getattr(self.api, method)(
                 detail,
-                {
-                    "name": "Rose",
-                    "description": "d",
-                    "price": "10.00",
-                    "size": 50,
-                    "stock": 0,
-                    "category": "Floral",
-                },
+                {"name": "Rose", "description": "d", "category": "Floral"},
                 format="json",
                 HTTP_IDEMPOTENCY_KEY="edit",
             )
             self.assertEqual(response.status_code, expected, response.content)
 
     def test_a_retried_create_lists_the_product_once(self):
-        def create(colour="red"):
-            image = BytesIO()
-            Image.new("RGB", (8, 8), colour).save(image, "PNG")
+        def create(stock=5):
             return self.api.post(
                 "/api/v1/store/products/",
                 {
                     "name": "Oud",
                     "description": "d",
-                    "price": "10.00",
-                    "size": 50,
-                    "stock": 5,
                     "category": "Floral",
-                    "image": SimpleUploadedFile("a.png", image.getvalue()),
+                    "variants": [{"name": "50ml", "price": "10.00", "stock": stock}],
                 },
-                format="multipart",
+                format="json",
                 HTTP_IDEMPOTENCY_KEY="create",
             )
 
-        with override_settings(STORAGES=IN_MEMORY_STORAGES):
-            first, again = create(), create()
-            other_image = create("blue")
+        first, again = create(), create()
+        other_stock = create(stock=6)
         self.assertEqual(first.status_code, 201, first.content)
         self.assertEqual(first.json(), again.json())
-        self.assertEqual(other_image.status_code, 409)
+        self.assertEqual(other_stock.status_code, 409)
         self.assertEqual(Product.objects.filter(name="Oud").count(), 1)
+
+    def test_a_retried_photo_upload_is_told_apart_by_its_content(self):
+        def upload(colour="red"):
+            image = BytesIO()
+            Image.new("RGB", (8, 8), colour).save(image, "PNG")
+            return self.api.patch(
+                f"/api/v1/store/products/{self.product.slug}/",
+                {"image": SimpleUploadedFile("a.png", image.getvalue())},
+                format="multipart",
+                HTTP_IDEMPOTENCY_KEY="photo",
+            )
+
+        with override_settings(STORAGES=IN_MEMORY_STORAGES):
+            first, again = upload(), upload()
+            other_image = upload("blue")
+        self.assertEqual(first.status_code, 200, first.content)
+        self.assertEqual(first.json(), again.json())
+        self.assertEqual(other_image.status_code, 409)
 
     def test_a_retried_delete_replays_its_empty_answer(self):
         product = Product.objects.create(

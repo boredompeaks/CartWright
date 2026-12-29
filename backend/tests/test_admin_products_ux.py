@@ -256,14 +256,14 @@ class ProductFormSlugAndTipsTests(ApiTestCase):
             "product.slug",
             "product.hsn_code",
             "product.tax_code",
-            "product.price",
-            "product.stock",
-            "product.size",
-            "product.weight_grams",
+            "product.variants",
             "product.images",
-            "Add up to 10 photos; the primary one is shown first.",
+            "Add up to 10 photos to the product image pool; the primary one "
+            "is shown first.",
         ):
             self.assertIn(marker, js)
+        for removed in ("product.price", "product.stock", "product.size"):
+            self.assertNotIn(removed, js)
         res = self.client.get(reverse("admin:products_product_add"))
         self.assertNotContains(res, 'data-bo-tip-key="product.slug"')
         self.assertNotContains(res, 'data-bo-tip-key="product.images"')

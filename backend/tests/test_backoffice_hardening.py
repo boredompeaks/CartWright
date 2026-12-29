@@ -18,7 +18,7 @@ from django.contrib.auth.models import User
 from django.contrib.staticfiles import finders
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection
+from django.db import connection, transaction
 from django.template import Context, Template
 from django.test import override_settings
 from django.utils import timezone
@@ -34,6 +34,7 @@ from common.roles import (
     ROLE_ADMIN,
     ROLE_CATALOGUE,
     ROLE_FINANCE,
+    ROLE_INVENTORY,
     ROLE_SUPERADMIN,
     ROLE_SUPPORT,
     sync_role_groups,
@@ -43,6 +44,7 @@ from ops.models import SiteSettings
 from ops.services import get_sales_series
 from orders.models import Order
 from products.models import Product, ProductImage
+from products.serializers import _ProductWriteSerializer
 
 PASSWORD = "S3cure-Passphrase!"
 
@@ -236,14 +238,16 @@ class GalleryTests(ApiTestCase):
         self.assertEqual(old.image.name, self.stored_image())
         self.assertIn("api", old.image.name)
 
-    def patch_image(self, image, format):
-        self.client.force_authenticate(make_staff("api", ROLE_CATALOGUE))
+    def patch_image(self, image, format, status=200, **extra):
+        staff = User.objects.filter(username="api").first()
+        self.client.force_authenticate(staff or make_staff("api", ROLE_CATALOGUE))
         response = self.client.patch(
             f"/api/v1/store/products/{self.product.slug}/",
-            {"image": image},
+            {"image": image, **extra},
             format=format,
         )
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.status_code, status, response.data)
+        return response
 
     def test_an_api_upload_overwrites_no_picture_when_none_is_primary(self):
         first = self.row("one.png")
@@ -267,6 +271,78 @@ class GalleryTests(ApiTestCase):
 
         self.assertFalse(self.stored_image())
         self.assertFalse(self.product.images.exists())
+
+    def test_clearing_a_photo_a_variant_keeps_naming_unsets_both(self):
+        image = self.row("only.png", primary=True)
+        Product.objects.filter(pk=self.product.pk).update(image=image.image.name)
+        variant = self.product.variants.get()
+
+        self.patch_image(
+            None, "json", variants=[{"name": variant.name, "image": image.pk}]
+        )
+
+        variant.refresh_from_db()
+        self.assertIsNone(variant.image_id)
+        self.assertFalse(self.product.images.exists())
+
+    def test_a_clear_drops_the_photo_uploaded_since_the_product_was_read(self):
+        stale = Product.objects.get(pk=self.product.pk)
+        self.patch_image(png("newer.png"), "multipart")
+
+        clear = _ProductWriteSerializer(stale, data={"image": None}, partial=True)
+        clear.is_valid(raise_exception=True)
+        with transaction.atomic():
+            clear.save()
+
+        self.assertFalse(self.stored_image())
+        self.assertFalse(self.product.images.exists())
+
+    def test_an_api_upload_cannot_grow_a_full_gallery(self):
+        for index in range(10):
+            self.row(f"{index}.png", position=index)
+
+        response = self.patch_image(png("new.png"), "multipart", status=400)
+
+        self.assertIn("image", response.data["details"])
+        self.assertEqual(self.product.images.count(), 10)
+        self.assertFalse(self.stored_image())
+
+    def test_an_api_upload_is_validated_and_gated_like_the_admin_upload(self):
+        url = f"/api/v1/store/products/{self.product.slug}/"
+        fake = SimpleUploadedFile("a.png", b"not an image", "image/png")
+        self.patch_image(fake, "multipart", status=400)
+        with override_settings(MAX_UPLOAD_MB=0):
+            self.patch_image(png("big.png"), "multipart", status=400)
+        self.client.force_authenticate(make_staff("stock", ROLE_INVENTORY))
+
+        denied = self.client.patch(url, {"image": png()}, format="multipart")
+
+        self.assertEqual(denied.status_code, 403, denied.data)
+        self.assertFalse(self.product.images.exists())
+
+    def test_saving_never_drops_a_photo_the_gallery_does_not_hold(self):
+        # The variant migration pools variant photos, so a gallery can be
+        # non-empty and still miss the product's own photo.
+        Product.objects.filter(pk=self.product.pk).update(image="products/front.png")
+        self.row("variant.png")
+
+        self.assertEqual(self.post().status_code, 302)
+
+        self.assertEqual(self.stored_image(), "products/front.png")
+        self.assertEqual(
+            list(self.product.images.filter(is_primary=True).values_list("image")),
+            [("products/front.png",)],
+        )
+
+    def test_more_pooled_photos_than_the_cap_can_be_saved_but_not_grown(self):
+        for index in range(11):
+            self.row(f"{index}.png", position=index, primary=index == 0)
+
+        self.assertEqual(self.post().status_code, 302)
+        response = self.post({11: {"image": png("new.png")}})
+
+        self.assertContains(response, "at most 10 images")
+        self.assertEqual(self.product.images.count(), 11)
 
     def test_a_gallery_edit_reaches_the_cached_catalogue(self):
         image = self.row("a.png", primary=True)

@@ -53,25 +53,19 @@ def cart_snapshot_changed(cart, cart_items, coupon_id):
 
 
 def public_unit_price(product, variant=None):
-    """The price of a line, or None when nothing gives it a public price.
+    """The price of a line, or None when it is not sellable.
 
-    A named variant charges its own price, never ``Product.price`` or a sibling's
-    minimum. A legacy line reads the active-variant minimum, as
-    ``ProductSerializer.get_price`` does; only a product with no variant rows keeps
-    the column price (#108/#130 slice E)."""
+    A named variant charges its own price, never a sibling's minimum. A legacy
+    line reads the active-variant minimum, as ``ProductSerializer.get_price``
+    does. No variant row, or no positive price, is refused, never charged 0
+    (#108/#130 slice E)."""
     if variant is not None:
-        return variant.price
-    variants = list(product.variants.all())
-    prices = [
-        variant.price
-        for variant in variants
-        if variant.is_active and variant.price is not None
-    ]
-    if prices:
-        return min(prices)
-    if not variants:
-        return product.price
-    return None
+        prices = [variant.price]
+    else:
+        prices = [row.price for row in product.variants.all() if row.is_active]
+    return min(
+        (price for price in prices if price is not None and price > 0), default=None
+    )
 
 
 def resolve_line_variant(cart_item):
@@ -150,12 +144,13 @@ def scan_cart_lines(cart_items):
             delisted.append(product)
             continue
 
-        if resolved_variant is not None:
-            on_hand = resolved_variant.stock
-        elif ambiguous:
-            on_hand = product.sellable_stock()
-        else:
-            on_hand = product.stock
+        # The bought variant, or the active sum for an ambiguous line (refused
+        # below on cart shape).
+        on_hand = (
+            resolved_variant.stock
+            if resolved_variant is not None
+            else product.sellable_stock()
+        )
         if cart_item.quantity > on_hand:
             unavailable.append(
                 {

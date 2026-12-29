@@ -75,14 +75,16 @@ def _resolve_cart_variant(product, variant_id):
 
 
 def _line_variant_unavailable(product, variant):
-    """The uniform 404 for a variant checkout would refuse on this line.
+    """The uniform 404 for a line checkout would refuse for want of a variant.
 
     A re-add or quantity-only PATCH keeps the line's variant, so one retired
     after the add must be refused here exactly as checkout refuses it
     (``_cart_line_variant_unavailable``) instead of reporting success.
     """
     if variant is None:
-        return None
+        if product.variants.filter(is_active=True).exists():
+            return None
+        return _product_not_found()
     if variant.product_id != product.id or not variant.is_active:
         return _product_not_found()
     return None
@@ -395,6 +397,9 @@ def cart_detail(request):
         variant_id = body.get("variant_id")
         explicit_variant = variant_id not in (None, "")
         variant, refusal = _resolve_cart_variant(product, variant_id)
+        if refusal is not None:
+            return refusal
+        refusal = _line_variant_unavailable(product, variant)
         if refusal is not None:
             return refusal
 

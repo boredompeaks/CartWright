@@ -1,7 +1,6 @@
 import copy
 
 from django import forms
-from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -17,7 +16,6 @@ from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
-from tax.regimes import GSTRegime, get_regime, is_registered
 
 from .catalogue import invalidate_catalogue
 from .models import (
@@ -37,34 +35,6 @@ from .serializers import BULK_ITEMS_LIMIT, ProductSerializer
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
 INLINE_STOCK_NOTE = "changelist inline stock edit"
-
-# Tax fields that only a GST-type regime uses; hidden from the admin form
-# under VAT regimes without touching the stored columns.
-GST_ONLY_FIELDS = ("tax_code", "hsn_code")
-HSN_LABEL = "HSN code (GST)"
-
-
-def gst_regime_active():
-    """Whether the configured tax regime is a GST-type (HSN-bearing) one."""
-    code = getattr(settings, "TAX_REGIME", "")
-    if not is_registered(code):
-        return False
-    return isinstance(get_regime(code), GSTRegime)
-
-
-class _GstFieldsMixin:
-    def get_fieldsets(self, request, obj=None):
-        fieldsets = super().get_fieldsets(request, obj)
-        if gst_regime_active():
-            return fieldsets
-        kept = []
-        for title, options in fieldsets:
-            fields = tuple(
-                field for field in options["fields"] if field not in GST_ONLY_FIELDS
-            )
-            if fields:
-                kept.append((title, {**options, "fields": fields}))
-        return tuple(kept)
 
 
 class ProductActiveFilter(admin.SimpleListFilter):
@@ -130,14 +100,16 @@ class ProductImageForm(forms.ModelForm):
 
 
 class ProductImageInlineFormSet(BaseInlineFormSet):
-    MAX_IMAGES = 10
+    MAX_IMAGES = ProductImage.MAX_PER_PRODUCT
 
     def clean(self):
         super().clean()
         submitted = self.total_form_count()
         if self.management_form.is_valid():
             submitted = self.management_form.cleaned_data.get("TOTAL_FORMS", submitted)
-        if submitted - len(self.deleted_forms) > self.MAX_IMAGES:
+        # The variant migration can pool past the cap: keep those saveable.
+        limit = max(self.MAX_IMAGES, self.initial_form_count())
+        if submitted - len(self.deleted_forms) > limit:
             raise ValidationError(
                 f"A product can have at most {self.MAX_IMAGES} images."
             )
@@ -167,7 +139,7 @@ class ProductImageInline(admin.TabularInline):
     verbose_name = "Images"
     verbose_name_plural = "Images"
     extra = 0
-    max_num = 10
+    max_num = ProductImage.MAX_PER_PRODUCT
     fields = ("preview", "image", "alt_text", "position", "is_primary")
     readonly_fields = ("preview",)
     ordering = ("position", "id")
@@ -199,6 +171,128 @@ class ProductImageInline(admin.TabularInline):
         return "—"
 
 
+class ProductVariantForm(forms.ModelForm):
+    """Shared admin form: non-negative price and pool-scoped image."""
+
+    class Meta:
+        model = ProductVariant
+        fields = (
+            "name",
+            "sku",
+            "price",
+            "size_value",
+            "size_unit",
+            "weight_grams",
+            "image",
+            "is_active",
+            "position",
+        )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        price = self.fields.get("price")
+        if price is not None:
+            price.validators.append(NON_NEGATIVE_PRICE)
+        image = self.fields.get("image")
+        if image is not None and self.instance.pk is not None:
+            image.queryset = ProductImage.objects.filter(
+                product_id=self.instance.product_id
+            )
+
+    def clean(self):
+        cleaned = super().clean()
+        image = cleaned.get("image")
+        if image is not None:
+            product = cleaned.get("product")
+            product_id = product.pk if product is not None else self.instance.product_id
+            if product_id is None:
+                product = getattr(self.instance, "product", None)
+                product_id = getattr(product, "pk", None)
+            if product_id is None or image.product_id != product_id:
+                self.add_error(
+                    "image",
+                    "Variant image must belong to this variant's product.",
+                )
+        return cleaned
+
+
+class ProductVariantAdminForm(ProductVariantForm):
+    class Meta(ProductVariantForm.Meta):
+        fields = ("product",) + ProductVariantForm.Meta.fields
+
+
+class ProductVariantInlineFormSet(BaseInlineFormSet):
+    def clean(self):
+        super().clean()
+        deleted = set(self.deleted_forms)
+        surviving = [
+            form
+            for form in self.forms
+            if form not in deleted
+            and not (form.empty_permitted and not form.has_changed())
+        ]
+        if self.instance.pk is None and len(surviving) < 1:
+            raise ValidationError(
+                "A product must have at least one variant (what the customer buys)."
+            )
+        if self.instance.pk is not None and self.initial_form_count() and not surviving:
+            raise ValidationError(
+                "A product must keep at least one variant; retire it instead."
+            )
+
+
+class ProductVariantInline(admin.TabularInline):
+    model = ProductVariant
+    form = ProductVariantForm
+    formset = ProductVariantInlineFormSet
+    verbose_name = "Variant"
+    verbose_name_plural = "Variants — what customers buy"
+    extra = 1
+    fields = (
+        "name",
+        "sku",
+        "price",
+        "size_value",
+        "size_unit",
+        "weight_grams",
+        "image",
+        "is_active",
+        "position",
+    )
+    ordering = ("position", "id")
+
+    def _holds(self, request, capability):
+        user = request.user
+        return user.is_superuser or user_has_capability(user, capability)
+
+    def has_view_permission(self, request, obj=None):
+        return self._holds(request, "products.read")
+
+    def has_add_permission(self, request, obj=None):
+        return self._holds(request, "products.write")
+
+    def has_change_permission(self, request, obj=None):
+        return self._holds(request, "products.write")
+
+    def has_delete_permission(self, request, obj=None):
+        return self._holds(request, "products.publish")
+
+    def get_formset(self, request, obj=None, **kwargs):
+        self._parent_obj = obj
+        return super().get_formset(request, obj, **kwargs)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        field = super().formfield_for_foreignkey(db_field, request, **kwargs)
+        if db_field.name == "image" and field is not None:
+            obj = getattr(self, "_parent_obj", None)
+            field.queryset = (
+                ProductImage.objects.filter(product_id=obj.pk)
+                if obj is not None and obj.pk is not None
+                else ProductImage.objects.none()
+            )
+        return field
+
+
 class StockMovementInline(admin.TabularInline):
     model = StockMovement
     extra = 0
@@ -213,9 +307,7 @@ class StockMovementInline(admin.TabularInline):
 
 
 @admin.register(Product)
-class ProductAdmin(
-    _NonNegativePriceMixin, _GstFieldsMixin, SavedFilterMixin, RoleAwareModelAdmin
-):
+class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin):
     # SavedFilterMixin rides first so the saved-filter merge precedes both
     # changelist_view branches. Delete rides ``products.publish``.
     capability_map = {
@@ -264,7 +356,6 @@ class ProductAdmin(
         "name",
         "category",
         "display_price",
-        "size",
         "display_stock",
         "stock_flag",
         "on_sale_flag",
@@ -281,7 +372,7 @@ class ProductAdmin(
     readonly_fields = ("slug", "created_at", "image_preview")
     list_per_page = 25
     actions = ("adjust_stock", "export_csv", "delist_products", "relist_products")
-    inlines = (ProductImageInline, StockMovementInline)
+    inlines = (ProductImageInline, ProductVariantInline, StockMovementInline)
 
     def get_queryset(self, request):
         return (
@@ -306,7 +397,25 @@ class ProductAdmin(
                 and "images-TOTAL_FORMS" not in request.POST
             ):
                 continue
+            # Same compat shim for the variant inline, on change only: an add
+            # must never skip it, or the product is saved with nothing to sell.
+            if (
+                isinstance(inline, ProductVariantInline)
+                and obj is not None
+                and request.method == "POST"
+                and "variants-TOTAL_FORMS" not in request.POST
+            ):
+                continue
             yield formset, inline
+
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        if request.method != "POST":
+            return super().changeform_view(request, object_id, form_url, extra_context)
+        with transaction.atomic():
+            # Saving locks the product before the variant inline asks for this;
+            # taken here first to match every other catalogue writer.
+            lock_catalogue_aggregates()
+            return super().changeform_view(request, object_id, form_url, extra_context)
 
     @property
     def inline_stock_capability(self):
@@ -317,44 +426,44 @@ class ProductAdmin(
         return self.action_capabilities["adjust_stock"]
 
     def get_readonly_fields(self, request, obj=None):
-        # A change-page save must not bypass the ledger; stock is always
-        # read-only on existing rows. Post-flip, price joins it once
-        # variants exist (the frozen legacy column; the variant row is
-        # edited instead). On the add form both are the opening balance.
-        fields = super().get_readonly_fields(request, obj)
-        if obj is None:
-            return fields
-        if obj.variants.exists():
-            return fields + ("price", "stock")
-        return fields + ("stock",)
+        # Legacy price/stock columns are not on the product form any more;
+        # stock moves only through the ledger-keyed adjust_stock paths.
+        return super().get_readonly_fields(request, obj)
 
     @admin.display(description="Price")
     def display_price(self, obj):
         return ProductSerializer(obj).get_price(obj) or "—"
 
+    @staticmethod
+    def _variant_stock(obj):
+        return sum(variant.stock for variant in obj.variants.all() if variant.is_active)
+
     @admin.display(description="Stock")
     def display_stock(self, obj):
-        return obj.sellable_stock()
+        return self._variant_stock(obj)
 
     # slug stays out of prepopulated_fields: it is readonly (the model
     # generates it) and prepopulation on a readonly field crashes the template.
     fieldsets = (
-        ("Product", {"fields": ("name", "slug", "category", "description")}),
         (
-            "Pricing & inventory",
+            "Product — what it is",
             {
                 "fields": (
-                    "price",
-                    "size",
-                    "stock",
+                    "name",
+                    "slug",
+                    "category",
+                    "description",
+                    "tax_code",
+                    "hsn_code",
                     "free_shipping",
-                    # Parcel-booking weight; blank defers to the shipping
-                    # fallback chain (variant, then the settings default).
-                    "weight_grams",
-                )
+                ),
+                "description": (
+                    "What the product is: its name, category, tax classification "
+                    "and photos. Variants below are what customers buy: each has "
+                    "its own size, price, weight and photo."
+                ),
             },
         ),
-        ("Tax", {"fields": ("tax_code", "hsn_code")}),
     )
 
     def save_related(self, request, form, formsets, change):
@@ -388,8 +497,13 @@ class ProductAdmin(
         help_texts["slug"] = (
             "Preview generated from the product name; saved automatically."
         )
-        if gst_regime_active():
-            labels["hsn_code"] = HSN_LABEL
+        labels["hsn_code"] = "HSN code"
+        help_texts["hsn_code"] = (
+            "HSN code classifies this product for tax; leave blank if unused."
+        )
+        help_texts["tax_code"] = (
+            "Tax code classifies this product for tax; leave blank if unused."
+        )
         return super().get_form(
             request, obj, change=change, labels=labels, help_texts=help_texts, **kwargs
         )
@@ -416,7 +530,7 @@ class ProductAdmin(
 
     @admin.display(description="Stock")
     def stock_flag(self, obj):
-        stock = obj.sellable_stock()
+        stock = self._variant_stock(obj)
         if stock == 0:
             # no interpolation -> mark_safe (format_html requires args/kwargs)
             return mark_safe('<strong style="color:#c62828;">out of stock</strong>')
@@ -585,31 +699,53 @@ class ProductAdmin(
         export_tz = fresh_site_timezone()
 
         def rows():
-            products = queryset.prefetch_related("variants").iterator(
-                chunk_size=EXPORT_CHUNK_SIZE
+            products = (
+                queryset.prefetch_related(None)
+                .prefetch_related(
+                    Prefetch(
+                        "variants",
+                        queryset=ProductVariant.objects.order_by("position", "id"),
+                    )
+                )
+                .iterator(chunk_size=EXPORT_CHUNK_SIZE)
             )
             for product in products:
-                yield [
-                    product.id,
-                    product.name,
-                    product.slug,
-                    product.category,
-                    self.display_price(product),
-                    product.size,
-                    product.sellable_stock(),
-                    format_export_datetime(product.created_at, export_tz),
-                ]
+                for variant in product.variants.all():
+                    yield [
+                        product.id,
+                        product.name,
+                        product.slug,
+                        product.category,
+                        product.is_active,
+                        variant.id,
+                        variant.name,
+                        variant.sku,
+                        "" if variant.price is None else str(variant.price),
+                        variant.stock,
+                        "" if variant.size_value is None else str(variant.size_value),
+                        variant.size_unit,
+                        "" if variant.weight_grams is None else variant.weight_grams,
+                        variant.is_active,
+                        format_export_datetime(product.created_at, export_tz),
+                    ]
 
         return csv_stream_response(
             filename="products.csv",
             header=[
-                "id",
-                "name",
-                "slug",
-                "category",
-                "price",
-                "size",
-                "stock",
+                "product_id",
+                "product_name",
+                "product_slug",
+                "product_category",
+                "product_is_active",
+                "variant_id",
+                "variant_name",
+                "variant_sku",
+                "variant_price",
+                "variant_stock",
+                "variant_size_value",
+                "variant_size_unit",
+                "variant_weight_grams",
+                "variant_is_active",
                 "created_at",
             ],
             rows=rows(),
@@ -673,13 +809,14 @@ class ProductAdmin(
 
 
 @admin.register(ProductVariant)
-class ProductVariantAdmin(_NonNegativePriceMixin, _GstFieldsMixin, RoleAwareModelAdmin):
+class ProductVariantAdmin(RoleAwareModelAdmin):
     """Role-gated like ProductAdmin; ``stock`` excluded so variant stock
-    only moves through the ledger-keyed adjust_stock paths. The parent
-    product is read-only on change (re-parenting would move sellable
-    stock between products without the inventory ledger), and the last
-    variant of a product cannot be deleted (retire it instead — a
-    variant-less product would resurrect its frozen legacy columns)."""
+    only moves through the ledger-keyed adjust_stock paths. Tax columns are
+    not exposed — the product owns tax. The parent product is read-only on
+    change (re-parenting would move sellable stock between products without
+    the inventory ledger), and the last variant of a product cannot be
+    deleted (retire it instead — a variant-less product would resurrect its
+    frozen legacy columns)."""
 
     capability_map = {
         "view": "products.read",
@@ -688,13 +825,34 @@ class ProductVariantAdmin(_NonNegativePriceMixin, _GstFieldsMixin, RoleAwareMode
         "delete": "products.publish",
     }
 
-    exclude = ("stock",)
+    form = ProductVariantAdminForm
+    fields = (
+        "product",
+        "name",
+        "sku",
+        "price",
+        "size_value",
+        "size_unit",
+        "weight_grams",
+        "image",
+        "is_active",
+        "position",
+    )
 
     def get_form(self, request, obj=None, change=False, **kwargs):
-        labels = dict(kwargs.pop("labels", None) or {})
-        if gst_regime_active():
-            labels["hsn_code"] = HSN_LABEL
-        return super().get_form(request, obj, change=change, labels=labels, **kwargs)
+        self._form_obj = obj
+        return super().get_form(request, obj, change=change, **kwargs)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        field = super().formfield_for_foreignkey(db_field, request, **kwargs)
+        if db_field.name == "image" and field is not None:
+            obj = getattr(self, "_form_obj", None)
+            field.queryset = (
+                ProductImage.objects.filter(product_id=obj.pk)
+                if obj is not None and obj.pk is not None
+                else ProductImage.objects.none()
+            )
+        return field
 
     def get_readonly_fields(self, request, obj=None):
         fields = super().get_readonly_fields(request, obj)

@@ -132,7 +132,7 @@ class LineProperties(SimpleTestCase):
         rows=st.lists(st.tuples(st.booleans(), st.none() | money), max_size=6),
         column_price=money,
     )
-    def test_a_legacy_line_charges_the_cheapest_active_priced_variant(
+    def test_a_legacy_line_charges_the_cheapest_active_positive_price(
         self, rows, column_price
     ):
         variants = [SimpleNamespace(is_active=a, price=p) for a, p in rows]
@@ -140,11 +140,9 @@ class LineProperties(SimpleTestCase):
             price=column_price,
             variants=SimpleNamespace(all=lambda: variants),
         )
-        priced = [p for a, p in rows if a and p is not None]
+        priced = [p for a, p in rows if a and p is not None and p > 0]
 
-        expected = min(priced) if priced else (None if rows else column_price)
-
-        self.assertEqual(public_unit_price(product), expected)
+        self.assertEqual(public_unit_price(product), min(priced, default=None))
 
     @PROPERTY
     @given(
