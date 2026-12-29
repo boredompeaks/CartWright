@@ -78,6 +78,7 @@ export const buildA = (f: Fonts) => {
   const word = letterGroup(f.black, 'CARTWRIGHT', white, {cap: 0.72, depth: 0.26, track: 0.26}); word.position.set(0, -4.35, LOGO_Z + 0.3); g.add(word);
   const t2 = tunnel(HOLE_R * 0.99, 1.9, T2.z0, T2.z1); g.add(t2.m);
   const wall = new THREE.Mesh(holed(60, 40, HOLE_R * 1.12), std('#141416', 0.85, 0.1)); wall.position.set(0, 0, LOGO_Z - 1.6); wall.receiveShadow = true; g.add(wall);
+  const patch = new THREE.Mesh(new THREE.CircleGeometry(HOLE_R * 1.13, 48), wall.material); patch.receiveShadow = true; wall.add(patch);
 
   // ---- 4. the developer
   const dev = new THREE.Group(); dev.position.copy(DEV); g.add(dev);
@@ -166,7 +167,7 @@ export const buildA = (f: Fonts) => {
     word.children.forEach((m, i) => { const h = m.userData.home as THREE.Vector3, e = outExpo(prog(t, 10.7 + i * 0.035, 11.4 + i * 0.035)); m.position.set(h.x, h.y, (1 - e) * 16); m.visible = e > 0; });
     const pl = S(t, 12.25, 13.6); logo.plug.position.z = logo.hub.position.z - 0.03 * S(t, 12.1, 12.3) - pl * pl * 9; logo.plug.rotation.z = pl * 9;
     if (t > 12.1) logo.plug.scale.setScalar(1 - 0.05 * S(t, 12.1, 12.3)); else logo.plug.scale.setScalar(1);
-    t2.m.visible = t > 12.1 && t < 14.75; t2.mat.uniforms.t.value = t;
+    patch.visible = t < 12.1; t2.m.visible = t > 12.1 && t < 14.75; t2.mat.uniforms.t.value = t;
     logo.orange.emissiveIntensity = 0.05 + 0.3 * S(t, 12, 13.2);
 
     dev.visible = t > E.hubPass - 0.05 && t < E.urlPass; if (!dev.visible) return;

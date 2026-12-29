@@ -71,7 +71,7 @@ export class Post {
         col*=exposure*(1.-smoothstep(.12,.62,dot(c*vec2(.95,1.),c)*1.5)*.75);
         { float l=max(dot(col,vec3(.25,.6,.15)),1e-4); vec3 a=aces(col); float al=aces(vec3(l)).g; col=mix(a,min(col*al/l,vec3(1.)),.3); } col=pow(col,vec3(1./2.2));
         col=mix(vec3(dot(col,vec3(.3,.59,.11))),col,1.06);
-        float g=h(gl_FragCoord.xy+fract(t*7.31)*917.)-.5; col+=g*.032*(1.-.5*col.g);
+        float g=h(gl_FragCoord.xy+fract(t*7.31)*917.)-.5; col+=g*.02*(1.-.5*col.g);
         gl_FragColor=vec4(col*fade,1.);
       }`);
     this.sc.add(this.tri); this.tri.frustumCulled = false;
