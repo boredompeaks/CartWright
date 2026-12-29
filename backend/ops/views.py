@@ -16,7 +16,11 @@ from backoffice.audit_format import format_audit_entry
 from common import pressure
 from common.admission import admission_snapshot
 from common.models import AuditEvent
-from common.permissions import HasReportsRead, capability_required
+from common.permissions import (
+    HasReportsRead,
+    capability_required,
+    may_view_audit,
+)
 from config.openapi import ERROR_ENVELOPE_REF
 from orders.models import Order
 from products.models import StockMovement
@@ -264,6 +268,7 @@ def dashboard(request):
             "sales_max_revenue": sales_max_revenue,
             "sales_summary": sales_summary,
             "backoffice_live_refresh": True,
+            "show_activity": may_view_audit(request.user),
         }
     )
     return render(request, "ops/dashboard.html", context)

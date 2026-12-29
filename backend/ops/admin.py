@@ -136,9 +136,10 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
                     "has to ask for a return after delivery. Leave blank to use "
                     f"the store default of {DEFAULT_RETURN_WINDOW_DAYS} days. "
                     "Set it to "
-                    f"{CLOSED_RETURN_WINDOW_DAYS} to stop accepting returns: "
+                    f"{CLOSED_RETURN_WINDOW_DAYS} to close returns entirely: "
                     "every return request is then declined, whatever the age of "
-                    "the order.</p>"
+                    "the order, and the customer is told returns are not "
+                    "available rather than that the window expired.</p>"
                 ),
             },
         ),

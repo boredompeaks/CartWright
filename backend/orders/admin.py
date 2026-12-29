@@ -12,7 +12,7 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
 
-from backoffice.export import EXPORT_CHUNK_SIZE, export_csv_response_or_offload
+from backoffice.export import EXPORT_CHUNK_SIZE, csv_stream_response
 from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
@@ -988,7 +988,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     format_export_datetime(order.created_at, export_tz),
                 ]
 
-        return export_csv_response_or_offload(
+        return csv_stream_response(
             filename="orders.csv",
             header=[
                 "id",
@@ -999,8 +999,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 "coupon",
                 "created_at",
             ],
-            rows=rows,
-            row_count_hint=queryset.count(),
+            rows=rows(),
         )
 
 
@@ -1132,12 +1131,20 @@ class CouponAdmin(RoleAwareModelAdmin):
         by the time ``save_model`` runs.
         """
         if not change:
+            super().save_model(request, obj, form, change)
             return
         stored = (
             type(obj).objects.filter(pk=obj.pk).values_list(*self.list_editable).first()
         )
         before = dict(zip(self.list_editable, stored or (), strict=False))
-        super().save_model(request, obj, form, change)
+        # Checkout moves used_count while this form is open: never write it back.
+        obj.save(
+            update_fields=[
+                f.name
+                for f in obj._meta.concrete_fields
+                if not f.primary_key and f.name != "used_count"
+            ]
+        )
         changes = model_field_changes(obj, self.list_editable, before=before)
         if changes:
             log_mutation(

@@ -245,6 +245,15 @@ def is_privileged(user: User | AnonymousUser | None) -> bool:
     return user.is_superuser or user_has_capability(user, "staff.manage")
 
 
+def may_view_audit(user: User | AnonymousUser | None) -> bool:
+    """Who may read the audit ledger, wherever it is embedded."""
+    if not (user and user.is_authenticated):
+        return False
+    return user.is_superuser or (
+        user.is_staff and user_has_capability(user, "staff.manage")
+    )
+
+
 def requires_mfa(user: User | AnonymousUser | None) -> bool:
     """PRISTINE-13a (#52): the accounts mandatory MFA applies to.
 

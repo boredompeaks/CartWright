@@ -17,16 +17,42 @@
         return meta && meta.getAttribute("content") ? meta.getAttribute("content") : "";
     }
 
-    function isEditing() {
-        var el = document.activeElement;
-        if (!el) {
-            return false;
+    function isDirty(field) {
+        if (field.type === "checkbox" || field.type === "radio") {
+            return field.checked !== field.defaultChecked;
         }
-        var tag = (el.tagName || "").toUpperCase();
+        if (field.type === "file") {
+            return field.files.length > 0;
+        }
+        if (field.options) {
+            var initial = field.multiple ? -1 : 0;
+            var i;
+            for (i = 0; i < field.options.length; i += 1) {
+                var option = field.options[i];
+                if (field.multiple && option.selected !== option.defaultSelected) {
+                    return true;
+                }
+                if (option.defaultSelected) {
+                    initial = i;
+                }
+            }
+            return !field.multiple && field.selectedIndex !== initial;
+        }
+        return field.value !== field.defaultValue;
+    }
+
+    // A reload would lose focus, typed input or ticked rows.
+    function isBusy() {
+        var el = document.activeElement;
+        var tag = el ? (el.tagName || "").toUpperCase() : "";
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
             return true;
         }
-        return Boolean(el.isContentEditable);
+        if (el && el.isContentEditable) {
+            return true;
+        }
+        var fields = document.querySelectorAll("input, textarea, select");
+        return Array.prototype.some.call(fields, isDirty);
     }
 
     function start() {
@@ -82,7 +108,7 @@
                             schedule();
                             return;
                         }
-                        if (isEditing()) {
+                        if (isBusy()) {
                             schedule();
                             return;
                         }

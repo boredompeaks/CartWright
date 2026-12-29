@@ -19,8 +19,8 @@ import re
 from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError, transaction
 
+from orders.checkout.writer import ORDER_NUMBER_ATTEMPTS, generate_order_number
 from orders.models import Order
-from orders.views.checkout import ORDER_NUMBER_ATTEMPTS, _generate_order_number
 
 # The checkout format (spec 8.3), and the only shape that counts as already
 # reminted. A NULL reference does not match, so a row that predates the column
@@ -164,7 +164,7 @@ class Command(BaseCommand):
         visible, so the second run skips a row instead of overwriting it.
         """
         for _ in range(ORDER_NUMBER_ATTEMPTS):
-            candidate = _generate_order_number()
+            candidate = generate_order_number()
             try:
                 # Savepoint per attempt: a rejected candidate rolls back only
                 # this update and leaves the repair transaction usable.

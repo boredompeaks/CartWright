@@ -47,7 +47,7 @@ class Migration(migrations.Migration):
     atomic = False
 
     dependencies = [
-        ("products", "0031_variant_authority_schema"),
+        ("products", "0032_variant_authority_schema"),
     ]
 
     operations = [

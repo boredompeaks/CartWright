@@ -285,7 +285,7 @@ class VariantBackfillMigrationTests(TransactionTestCase):
     # weight_grams (added by products/0023, after the backfill state),
     # restock_cycle (products/0024, #241), the catalogue aggregates
     # (products/0026, #354), the tax keys (products/0029) and the cutover
-    # image columns (products/0030/0031): a plain get() would SELECT a column
+    # image columns (products/0030/0032): a plain get() would SELECT a column
     # the historical schema does not have.
     _LIVE_VARIANT_DEFER = (
         "weight_grams",
@@ -325,8 +325,13 @@ class VariantBackfillMigrationTests(TransactionTestCase):
         return (f"{row.price:.2f}", row.stock, row.stock > 0)
 
     def _displayed(self, slug):
-        data = ProductSerializer(self._live_product(slug=slug)).data
-        return (data["price"], data["stock"], data["in_stock"])
+        # The getters alone: the full payload reads tables this state lacks.
+        serializer, product = ProductSerializer(), self._live_product(slug=slug)
+        return (
+            serializer.get_price(product),
+            serializer.get_stock(product),
+            serializer.get_in_stock(product),
+        )
 
     def _sole(self, slug):
         variants = list(self._live_product(slug=slug).variants.all())
@@ -423,7 +428,7 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             )
             self.assertEqual(LiveVariant.objects.count(), 11)
 
-            # The live serializer reads the head schema (0031 included), so
+            # The live serializer reads the head schema (0032 included), so
             # migrate to head before reading the displayed payload; the
             # migration rows created at 0019 stay the same.
             self._migrate(self._leaves())

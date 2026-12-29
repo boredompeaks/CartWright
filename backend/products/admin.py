@@ -11,7 +11,7 @@ from django.shortcuts import render
 from django.urls import reverse
 from django.utils.html import format_html, mark_safe
 
-from backoffice.export import EXPORT_CHUNK_SIZE, export_csv_response_or_offload
+from backoffice.export import EXPORT_CHUNK_SIZE, csv_stream_response
 from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.permissions import user_has_capability
@@ -92,6 +92,13 @@ class AdjustStockForm(forms.Form):
         return cleaned
 
 
+class ProductImageForm(forms.ModelForm):
+    def _get_validation_exclusions(self):
+        # "One primary" spans the formset: a per-row check would compare against
+        # the row being replaced. ``ProductImageInlineFormSet.clean`` owns it.
+        return super()._get_validation_exclusions() | {"product"}
+
+
 class ProductImageInlineFormSet(BaseInlineFormSet):
     MAX_IMAGES = 10
 
@@ -104,10 +111,28 @@ class ProductImageInlineFormSet(BaseInlineFormSet):
             raise ValidationError(
                 f"A product can have at most {self.MAX_IMAGES} images."
             )
+        self._resolve_primary()
+
+    def _resolve_primary(self):
+        """A newly ticked primary replaces the old one in the same save."""
+        deleted = self.deleted_forms
+        ticked = [
+            form
+            for form in self.forms
+            if form not in deleted and form.cleaned_data.get("is_primary")
+        ]
+        newly = [form for form in ticked if "is_primary" in form.changed_data]
+        if len(newly) > 1:
+            raise ValidationError("Choose only one primary image.")
+        if newly:
+            for form in ticked:
+                if form is not newly[0]:
+                    form.instance.is_primary = False
 
 
 class ProductImageInline(admin.TabularInline):
     model = ProductImage
+    form = ProductImageForm
     formset = ProductImageInlineFormSet
     verbose_name = "Images"
     verbose_name_plural = "Images"
@@ -440,6 +465,9 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
     )
 
     def save_related(self, request, form, formsets, change):
+        if "images-TOTAL_FORMS" in request.POST:
+            # An image with no gallery row would read as "removed" below.
+            form.instance.adopt_image_into_gallery()
         super().save_related(request, form, formsets, change)
         if request.method != "POST" or "images-TOTAL_FORMS" not in request.POST:
             return
@@ -665,10 +693,8 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
-        # One row per variant: variants are what customers buy. The timezone
-        # is snapshotted once per export so a concurrent settings change
-        # cannot make rows disagree.
-        tz = fresh_site_timezone()
+        # Snapshot the store timezone once per export, never per row.
+        export_tz = fresh_site_timezone()
 
         def rows():
             products = (
@@ -698,10 +724,10 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
                         variant.size_unit,
                         "" if variant.weight_grams is None else variant.weight_grams,
                         variant.is_active,
-                        format_export_datetime(product.created_at, tz),
+                        format_export_datetime(product.created_at, export_tz),
                     ]
 
-        return export_csv_response_or_offload(
+        return csv_stream_response(
             filename="products.csv",
             header=[
                 "product_id",
@@ -720,8 +746,7 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
                 "variant_is_active",
                 "created_at",
             ],
-            rows=rows,
-            row_count_hint=queryset.count(),
+            rows=rows(),
         )
 
     # One wording for both the LogEntry and the flash message.

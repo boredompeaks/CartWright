@@ -309,14 +309,9 @@ class ProductGalleryQueryCountTests(ApiTestCase):
             self.client.login(username="gallery-admin", password="S3cure-Passphrase!")
         )
         self._seed(2, "Admin Small")
-        # Warm the one-time middleware/admin caches (site timezone and
-        # content types) so the budget measures row scaling, not cold start.
-        from backoffice.timezones import site_timezone_name
-
-        site_timezone_name()
-        self._seed(2, "Admin Warmup")
-        self.assertEqual(self.client.get("/admin/products/product/").status_code, 200)
-
+        # The first request also fills the content-type and store-timezone
+        # caches; count only warm requests.
+        self.client.get("/admin/products/product/")
         with CaptureQueriesContext(connection) as small_ctx:
             res = self.client.get("/admin/products/product/")
         self.assertEqual(res.status_code, 200)

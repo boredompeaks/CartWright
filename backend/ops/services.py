@@ -25,6 +25,7 @@ from django.db.models import (
 from django.db.models.functions import Coalesce, Greatest, TruncDate
 from django.utils import timezone
 
+from backoffice.timezones import site_timezone
 from cart.models import Cart
 from common.connection_budget import known_budget
 from common.models import (
@@ -143,25 +144,29 @@ def get_sales_series(days=None):
     # A malformed env window must not produce an empty or reversed range.
     days = max(1, int(days))
 
-    today = timezone.localdate()
-    start = today - timedelta(days=days - 1)
-    paid_in_window = _net_paid_orders(
-        Order.objects.filter(
-            status__in=REVENUE_STATUSES,
-            created_at__date__gte=start,
-            created_at__date__lte=today,
+    # Business days are the store's; a viewer's display zone must not move them.
+    with timezone.override(site_timezone()):
+        today = timezone.localdate()
+        start = today - timedelta(days=days - 1)
+        paid_in_window = _net_paid_orders(
+            Order.objects.filter(
+                status__in=REVENUE_STATUSES,
+                created_at__date__gte=start,
+                created_at__date__lte=today,
+            )
         )
-    )
-    _log_refund_over_capture(paid_in_window)
-    rows = (
-        paid_in_window.annotate(day=TruncDate("created_at"))
-        .values("day")
-        .annotate(
-            revenue=Sum("_net_revenue"), gmv=Sum("_gross_payable"), orders=Count("id")
+        _log_refund_over_capture(paid_in_window)
+        rows = (
+            paid_in_window.annotate(day=TruncDate("created_at"))
+            .values("day")
+            .annotate(
+                revenue=Sum("_net_revenue"),
+                gmv=Sum("_gross_payable"),
+                orders=Count("id"),
+            )
+            .order_by("day")
         )
-        .order_by("day")
-    )
-    by_day = {row["day"]: row for row in rows}
+        by_day = {row["day"]: row for row in rows}
     series = []
     for offset in range(days):
         day = start + timedelta(days=offset)

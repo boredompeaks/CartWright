@@ -1,5 +1,5 @@
 {% extends "admin/change_form.html" %}
-{% load admin_links activity %}
+{% load admin_links activity nav_tags %}
 
 {% block after_related_objects %}
   {{ block.super }}
@@ -13,7 +13,10 @@
         <li><a href="{% admin_list_url 'orders.orderstatusevent' q=original.order_number %}">Status history</a></li>
       </ul>
     </div>
-    <h2 style="padding: 8px 10px; margin: 0;">Activity</h2>
-    {% activity_stream limit=10 order=original %}
+    {% user_can user 'staff.manage' as can_view_activity %}
+    {% if can_view_activity %}
+      <h2 style="padding: 8px 10px; margin: 0;">Activity</h2>
+      {% activity_stream limit=10 order=original %}
+    {% endif %}
   {% endif %}
 {% endblock %}

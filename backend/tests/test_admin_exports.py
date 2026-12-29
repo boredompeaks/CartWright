@@ -3,20 +3,12 @@ import io
 from decimal import Decimal
 
 from django.contrib import admin
-from django.core.files.storage import default_storage
 from django.db import connection
-from django.http import HttpResponseRedirect, StreamingHttpResponse
+from django.http import StreamingHttpResponse
 from django.test import RequestFactory, SimpleTestCase, tag
 from django.test.utils import CaptureQueriesContext
-from storages.backends.s3 import S3Storage
 
-from backoffice.export import (
-    EXPORT_OFFLOAD_THRESHOLD,
-    csv_stream_response,
-    export_csv_response_or_offload,
-    is_object_storage,
-    iter_csv,
-)
+from backoffice.export import csv_stream_response, iter_csv
 from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.testing import ApiTestCase
 from orders.admin import OrderAdmin
@@ -49,35 +41,6 @@ def make_order(
         discount_amount=Decimal(discount),
         coupon=coupon,
     )
-
-
-class StubObjectStorage:
-    is_object_store = True
-
-    def __init__(self, fail=False):
-        self.fail = fail
-        self.saved = []
-
-    def save(self, name, content):
-        if self.fail:
-            raise RuntimeError("bucket unavailable")
-        self.saved.append((name, content.read()))
-        return name
-
-    def url(self, name):
-        return f"https://storage.example/{name}?sig=test"
-
-
-class PlainStorage:
-    def __init__(self):
-        self.saved = []
-
-    def save(self, name, content):
-        self.saved.append((name, content.read()))
-        return name
-
-    def url(self, name):
-        return f"https://storage.example/{name}"
 
 
 def response_body(response):
@@ -123,96 +86,6 @@ class CsvStreamingTests(SimpleTestCase):
         self.assertEqual(
             response["Content-Disposition"], 'attachment; filename="ev_il.csv"'
         )
-
-
-@tag("e2e")
-class ExportOffloadTests(SimpleTestCase):
-    def test_is_object_storage_recognizes_s3_and_duck_typed_stubs(self):
-        self.assertTrue(is_object_storage(object.__new__(S3Storage)))
-        self.assertTrue(is_object_storage(StubObjectStorage()))
-        self.assertFalse(is_object_storage(PlainStorage()))
-        self.assertFalse(is_object_storage(default_storage))
-
-    def test_offload_above_threshold_saves_and_redirects(self):
-        storage = StubObjectStorage()
-        rows = [["pii@example.com", "1"], ["two", "2"]]
-        response = export_csv_response_or_offload(
-            filename="orders.csv",
-            header=["customer", "n"],
-            rows=rows,
-            storage=storage,
-            row_count_hint=2,
-            offload_threshold=2,
-        )
-        self.assertIsInstance(response, HttpResponseRedirect)
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(len(storage.saved), 1)
-        key, data = storage.saved[0]
-        self.assertRegex(key, r"^exports/[0-9a-f]{32}\.csv$")
-        self.assertEqual(
-            response["Location"], f"https://storage.example/{key}?sig=test"
-        )
-        parsed = list(csv.reader(io.StringIO(data.decode())))
-        self.assertEqual(parsed, [["customer", "n"], *rows])
-
-    def test_default_threshold_is_5000(self):
-        self.assertEqual(EXPORT_OFFLOAD_THRESHOLD, 5000)
-
-    def test_below_threshold_streams_without_saving(self):
-        storage = StubObjectStorage()
-        response = export_csv_response_or_offload(
-            filename="orders.csv",
-            header=["customer"],
-            rows=[["only"]],
-            storage=storage,
-            row_count_hint=1,
-            offload_threshold=2,
-        )
-        self.assertIsInstance(response, StreamingHttpResponse)
-        self.assertEqual(storage.saved, [])
-        self.assertEqual(parse_csv(response), [["customer"], ["only"]])
-
-    def test_non_object_storage_streams_without_saving(self):
-        storage = PlainStorage()
-        response = export_csv_response_or_offload(
-            filename="orders.csv",
-            header=["customer"],
-            rows=[["only"]],
-            storage=storage,
-            row_count_hint=10,
-            offload_threshold=2,
-        )
-        self.assertIsInstance(response, StreamingHttpResponse)
-        self.assertEqual(storage.saved, [])
-        self.assertEqual(parse_csv(response), [["customer"], ["only"]])
-
-    def test_storage_failure_falls_back_to_streaming_without_pii_in_log(self):
-        storage = StubObjectStorage(fail=True)
-        calls = []
-
-        def rows():
-            calls.append(1)
-            yield ["secret@example.com", "1"]
-            yield ["other", "2"]
-
-        with self.assertLogs("backoffice.export", level="WARNING") as logs:
-            response = export_csv_response_or_offload(
-                filename="orders.csv",
-                header=["customer", "n"],
-                rows=rows,
-                storage=storage,
-                row_count_hint=2,
-                offload_threshold=2,
-            )
-        self.assertIsInstance(response, StreamingHttpResponse)
-        self.assertEqual(
-            parse_csv(response),
-            [["customer", "n"], ["secret@example.com", "1"], ["other", "2"]],
-        )
-        self.assertEqual(len(calls), 2)
-        output = "\n".join(logs.output)
-        self.assertIn("CSV export offload failed", output)
-        self.assertNotIn("secret@example.com", output)
 
 
 @tag("e2e")

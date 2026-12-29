@@ -264,7 +264,7 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         self.assertContains(page, "Catalogue item created")
         self.assertContains(page, "Catalogue")
         self.assertContains(page, "Ledger Rose")
-        self.assertNotContains(page, "req-g61-marker")
+        self.assertContains(page, "req-g61-marker")
 
     def test_actor_filter_narrows_to_exact_username(self):
         alice = make_role_user(ROLE_CATALOGUE, "filter-alice")

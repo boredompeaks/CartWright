@@ -7,7 +7,7 @@
 # columns while the columns stay in the database for the money-path fallbacks
 # (never dropped here).
 #
-# The data backfill lives in 0032_variant_authority_data: keeping DDL and the
+# The data backfill lives in 0033_variant_authority_data: keeping DDL and the
 # data writes in separate migrations lets PostgreSQL create the new FK's index
 # before any row triggers are pending (a single atomic migration fails with
 # "cannot CREATE INDEX ... pending trigger events").
@@ -22,7 +22,7 @@ import products.models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("products", "0030_productvariant_image_productimage"),
+        ("products", "0031_backfill_product_gallery"),
     ]
 
     operations = [

@@ -97,6 +97,7 @@ class CatalogueQueryShapeTests(ApiTestCase):
 
     def test_list_is_a_constant_four_queries_with_one_variant_query(self):
         captured, _response = self._capture()
+        # Count, page, and one prefetch each for variants and gallery images.
         self.assertEqual(len(captured.captured_queries), 4)
         # Only the page's prefetch touches variants; count and page read the
         # Product columns. On the base shape both of those join variants.

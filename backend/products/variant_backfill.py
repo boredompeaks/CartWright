@@ -1,4 +1,4 @@
-"""Variant authority backfill, shared by migrations 0032/0033 and the
+"""Variant authority backfill, shared by migrations 0033/0034 and the
 ``backfill_variants`` command.
 
 Model classes are arguments so migrations pass historical ones. Every unit of

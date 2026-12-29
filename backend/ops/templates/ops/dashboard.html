@@ -82,7 +82,7 @@
         <tr><th style="width: 220px;">Store data</th><td>{% if health.checks.database %}<strong style="color:#2e7d32;">OK</strong>{% else %}<strong style="color:#c62828;">Issue</strong>{% endif %}</td></tr>
         <tr><th>Image uploads</th><td>{% if health.checks.media_writable %}<strong style="color:#2e7d32;">OK</strong>{% else %}<strong style="color:#c62828;">Issue</strong>{% endif %}</td></tr>
         <tr><th>Email</th><td>{% if health.checks.smtp_configured %}<strong style="color:#2e7d32;">Ready</strong>{% else %}<strong style="color:#e6a700;">Not set up</strong>{% endif %}</td></tr>
-        <tr><th>Payments</th><td>{% if health.checks.razorpay_mode and health.checks.razorpay_mode != "unset" %}<strong style="color:#2e7d32;">Ready</strong>{% else %}<strong style="color:#e6a700;">Not set up</strong>{% endif %}</td></tr>
+        <tr><th>Payments</th><td>{% if health.checks.razorpay_mode == "live" %}<strong style="color:#2e7d32;">Ready (live mode)</strong>{% elif health.checks.razorpay_mode == "test" %}<strong style="color:#e6a700;">Ready (test mode)</strong>{% else %}<strong style="color:#e6a700;">Not set up</strong>{% endif %}</td></tr>
         <tr><th>Open carts</th><td>{{ health.carts }}</td></tr>
         <tr><th>Orders pending payment</th><td><a href="{% admin_list_url 'orders.order' status__exact='pending' %}">{{ health.pending_orders }}</a></td></tr>
         <tr><th>Low stock (≤ {{ health.low_stock_threshold }})</th><td>{{ health.low_stock }}</td></tr>
@@ -164,8 +164,10 @@
       </div>
     </div>
 
-    <div style="margin-bottom: 24px;">
-      {% activity_stream limit=10 %}
-    </div>
+    {% if show_activity %}
+      <div style="margin-bottom: 24px;">
+        {% activity_stream limit=10 %}
+      </div>
+    {% endif %}
   </div>
 {% endblock %}

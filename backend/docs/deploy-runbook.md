@@ -171,12 +171,14 @@ the blocking transaction (`pg_stat_activity`) and rerun. An `INVALID` index
 left by a failed concurrent build is named in the output with drop advice; one
 whose build is still running is named as such, and must not be dropped.
 
-### Variant cutover (products 0031-0033)
+### Variant cutover (products 0031-0034)
 
 Run `manage.py migrate` before the new code. Old code keeps working while it
 runs and after a code rollback: variant photos stay in the `image` column, and
 products keep their `price`/`stock` columns (frozen once a variant exists).
-0032 and 0033 commit row by row, so after an interruption run `migrate` again.
+0031 gives each product photo a gallery row; old code does not write one, so
+pause catalogue writes until its last instance stops. 0031, 0033 and 0034
+commit in small transactions, so after an interruption run `migrate` again.
 
 Old code can still create products with no variant, and upload variant photos,
 until its last instance stops. The new code will not sell a product with no

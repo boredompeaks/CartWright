@@ -14,15 +14,15 @@ from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase
 
 from common.testing import ApiTestCase
+from orders.checkout.cart_lines import public_unit_price
 from orders.models import Order, OrderItem
-from orders.views.checkout import _public_unit_price
 from products import variant_backfill
 from products.models import Product, ProductImage, ProductVariant, StockMovement
 from shipping.lifecycle import _decrement_cod_sale_stock
 
 BEFORE = ("products", "0030_productvariant_image_productimage")
-SCHEMA = ("products", "0031_variant_authority_schema")
-DATA = ("products", "0032_variant_authority_data")
+SCHEMA = ("products", "0032_variant_authority_schema")
+DATA = ("products", "0033_variant_authority_data")
 
 
 def legacy_product(model, slug, **fields):
@@ -64,7 +64,7 @@ class CutoverMigrationTests(TransactionTestCase):
         legacy_product(self.Product, "cheap", price=Decimal("10.00"))
         legacy_product(self.Product, "dear", price=Decimal("300.00"))
         # Variants present but aggregates never refreshed: a database that
-        # already ran 0032 as first written.
+        # already ran 0033 as first written.
         self.migrate(DATA)
         self.migrate()
 
@@ -159,10 +159,10 @@ class BackfillCommandTests(ApiTestCase):
 class UnpricedNeverSellsTests(ApiTestCase):
     def test_no_variant_or_no_positive_price_is_not_sellable(self):
         bare = legacy_product(Product, "bare")
-        self.assertIsNone(_public_unit_price(bare))
+        self.assertIsNone(public_unit_price(bare))
         zero = self.make_variant(product=bare, price=Decimal("0.00"))
-        self.assertIsNone(_public_unit_price(bare))
-        self.assertIsNone(_public_unit_price(bare, zero))
+        self.assertIsNone(public_unit_price(bare))
+        self.assertIsNone(public_unit_price(bare, zero))
 
     def test_checkout_refuses_a_variantless_product(self):
         self.make_user("buyer")

@@ -32,7 +32,7 @@ class PreferencesForm(forms.Form):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["language"].choices = [("", "Use default")] + list(
-            settings.LANGUAGES
+            settings.ADMIN_LANGUAGES
         )
 
     def clean_timezone(self) -> str:

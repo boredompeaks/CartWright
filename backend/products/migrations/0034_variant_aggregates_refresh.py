@@ -1,5 +1,5 @@
-# 0032 creates variants through historical models, which skip the catalogue
-# aggregate upkeep. Separate from 0032 so databases that already ran it are
+# 0033 creates variants through historical models, which skip the catalogue
+# aggregate upkeep. Separate from 0033 so databases that already ran it are
 # repaired too.
 
 from django.db import migrations
@@ -19,7 +19,7 @@ class Migration(migrations.Migration):
     atomic = False
 
     dependencies = [
-        ("products", "0032_variant_authority_data"),
+        ("products", "0033_variant_authority_data"),
     ]
 
     operations = [migrations.RunPython(forward, migrations.RunPython.noop)]

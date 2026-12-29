@@ -647,8 +647,9 @@ class VariantAuthorityAdminTests(ApiTestCase):
 
 
 MIGRATION_BEFORE = ("products", "0030_productvariant_image_productimage")
-MIGRATION_SCHEMA = ("products", "0031_variant_authority_schema")
-MIGRATION_CUTOVER = ("products", "0032_variant_authority_data")
+MIGRATION_GALLERY = ("products", "0031_backfill_product_gallery")
+MIGRATION_SCHEMA = ("products", "0032_variant_authority_schema")
+MIGRATION_CUTOVER = ("products", "0033_variant_authority_data")
 
 
 @tag("migrations")
@@ -664,7 +665,8 @@ class VariantCutoverMigrationTests(TransactionTestCase):
         self.assertIn(MIGRATION_SCHEMA, graph.nodes)
         self.assertIn(MIGRATION_CUTOVER, graph.nodes)
         self.assertIn(MIGRATION_SCHEMA, graph.node_map[MIGRATION_CUTOVER].parents)
-        self.assertIn(MIGRATION_BEFORE, graph.node_map[MIGRATION_SCHEMA].parents)
+        self.assertIn(MIGRATION_GALLERY, graph.node_map[MIGRATION_SCHEMA].parents)
+        self.assertIn(MIGRATION_BEFORE, graph.node_map[MIGRATION_GALLERY].parents)
         try:
             self._migrate([MIGRATION_BEFORE])
             apps = (
@@ -702,8 +704,29 @@ class VariantCutoverMigrationTests(TransactionTestCase):
                 stock=2,
                 image="products/variants/old-photo.png",
             )
+            Product0.objects.filter(pk=with_image.pk).update(image="products/front.png")
+
+            def assert_both_photos_once():
+                self.assertEqual(
+                    sorted(
+                        ProductImage.objects.filter(
+                            product_id=with_image.pk
+                        ).values_list("image", "is_primary")
+                    ),
+                    [
+                        ("products/front.png", True),
+                        ("products/variants/old-photo.png", False),
+                    ],
+                )
+                self.assertEqual(
+                    Product.objects.values_list("image", flat=True).get(
+                        pk=with_image.pk
+                    ),
+                    "products/front.png",
+                )
 
             self._migrate(self._leaves())
+            assert_both_photos_once()
 
             backfilled = Product.objects.get(pk=legacy.pk)
             self.assertEqual(backfilled.variants.count(), 1)
@@ -727,7 +750,7 @@ class VariantCutoverMigrationTests(TransactionTestCase):
 
             # Idempotent forward: a second run creates no duplicate rows.
             module = importlib.import_module(
-                "products.migrations.0032_variant_authority_data"
+                "products.migrations.0033_variant_authority_data"
             )
             state_apps = (
                 MigrationExecutor(connection).loader.project_state(self._leaves()).apps

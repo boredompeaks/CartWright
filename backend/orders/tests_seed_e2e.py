@@ -383,7 +383,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         )
         with mock.patch.object(
             seed_e2e,
-            "_generate_order_number",
+            "generate_order_number",
             side_effect=[
                 taken,
                 "ORD-2026-BBBBBBBB",
@@ -397,7 +397,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
 
         _run("--cleanup")
         Order.objects.filter(order_number=taken).delete()
-        with mock.patch.object(seed_e2e, "_generate_order_number", return_value=taken):
+        with mock.patch.object(seed_e2e, "generate_order_number", return_value=taken):
             Order.objects.create(
                 user=holder,
                 full_name="Holder",

@@ -1,27 +1,16 @@
 import csv
 import io
-import logging
 import os
 import re
-import tempfile
-import uuid
+from decimal import Decimal
 
-from django.core.files import File
-from django.core.files.storage import default_storage
-from django.http import HttpResponseRedirect, StreamingHttpResponse
+from django.http import StreamingHttpResponse
 
-try:
-    from storages.backends.s3 import S3Storage
-except ImportError:  # pragma: no cover - optional dependency
-    S3Storage = None
-
-logger = logging.getLogger(__name__)
-
-EXPORT_OFFLOAD_THRESHOLD = 5000
 EXPORT_CHUNK_SIZE = 500
 CSV_CONTENT_TYPE = "text/csv"
-_OFFLOAD_SPOOL_BYTES = 1024 * 1024
 _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]")
+# Spreadsheets evaluate a cell that opens with one of these.
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 class CsvStreamingResponse(StreamingHttpResponse):
@@ -35,8 +24,16 @@ class CsvStreamingResponse(StreamingHttpResponse):
         return self._consumed_content
 
 
+def _safe_cell(value):
+    """Quote-prefix text a spreadsheet would run; numbers stay numbers."""
+    if value is None or isinstance(value, (bool, int, float, Decimal)):
+        return value
+    text = str(value)
+    return f"'{text}" if text.startswith(_FORMULA_PREFIXES) else text
+
+
 def _write_row(buffer, writer, row):
-    writer.writerow(row)
+    writer.writerow([_safe_cell(value) for value in row])
     chunk = buffer.getvalue()
     buffer.seek(0)
     buffer.truncate(0)
@@ -64,60 +61,3 @@ def csv_stream_response(filename, header, rows):
         f'attachment; filename="{_sanitize_filename(filename)}"'
     )
     return response
-
-
-def is_object_storage(storage):
-    """S3-compatible storages only; an explicit ``is_object_store`` flag lets
-    injected test doubles opt in without the S3 backend."""
-    flag = getattr(storage, "is_object_store", None)
-    if flag is not None:
-        return bool(flag)
-    if S3Storage is None:
-        return False
-    return isinstance(storage, S3Storage)
-
-
-def _resolve_rows(rows):
-    # A callable re-runs the queryset after a failed offload; a plain
-    # generator would only replay its exhausted self.
-    return rows() if callable(rows) else rows
-
-
-def export_csv_response_or_offload(
-    *,
-    filename,
-    header,
-    rows,
-    storage=None,
-    row_count_hint=None,
-    offload_threshold=EXPORT_OFFLOAD_THRESHOLD,
-):
-    storage = default_storage if storage is None else storage
-    if (
-        row_count_hint is not None
-        and row_count_hint >= offload_threshold
-        and is_object_storage(storage)
-    ):
-        key = f"exports/{uuid.uuid4().hex}.csv"
-        try:
-            with tempfile.SpooledTemporaryFile(
-                max_size=_OFFLOAD_SPOOL_BYTES, mode="w+b"
-            ) as spool:
-                text = io.TextIOWrapper(spool, encoding="utf-8", newline="")
-                writer = csv.writer(text)
-                writer.writerow(header)
-                for row in _resolve_rows(rows):
-                    writer.writerow(row)
-                text.flush()
-                text.detach()
-                spool.seek(0)
-                saved_name = storage.save(key, File(spool, name=key))
-            url = storage.url(saved_name)
-        except Exception as exc:
-            logger.warning(
-                "CSV export offload failed (%s); streaming response instead",
-                type(exc).__name__,
-            )
-        else:
-            return HttpResponseRedirect(url)
-    return csv_stream_response(filename, header, _resolve_rows(rows))
