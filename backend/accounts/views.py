@@ -1141,7 +1141,7 @@ def verify_email(request):
     # Non-object JSON bodies route to the invalid-link 400, never a 500.
     payload = request.data if isinstance(request.data, dict) else {}
     user = _get_user(payload.get("uid"))
-    if user is None or not activate_by_link(user.pk, payload.get("token", "")):
+    if user is None or not activate_by_link(user, payload.get("token", "")):
         return Response(
             {"error": "This verification link is invalid or expired."},
             status=status.HTTP_400_BAD_REQUEST,

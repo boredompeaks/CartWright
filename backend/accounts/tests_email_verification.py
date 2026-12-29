@@ -3,24 +3,34 @@
 import threading
 import time
 import unittest
+from importlib import import_module
+from unittest import mock
 
-from django.contrib.auth.models import Group, User
+from django.contrib.admin.models import CHANGE, LogEntry
+from django.contrib.auth.models import Group, Permission, User
+from django.contrib.contenttypes.models import ContentType
 from django.core import mail
 from django.db import connection, connections, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase, tag
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
+from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 
+from accounts.models import Address, WishlistItem
 from accounts.serializers import RegisterSerializer
 from accounts.services import erase_account
 from accounts.tokens import (
     email_verification_token_generator,
     password_reset_token_generator,
 )
+from accounts.verification import activate_by_link
 from common.models import AuditEvent
 from common.testing import ApiTestCase
+from orders.models import Order
+from products.models import Product
 
 PASSWORD = "S3cure-Passphrase!"
 VERIFY = "/api/v1/account/verify-email/"
@@ -99,10 +109,38 @@ class EmailLinkEligibilityTests(ApiTestCase):
         self.assert_not_eligible(user, sent)
 
     def test_staff_account_is_not_eligible(self):
-        user = self.make_user("staffer", is_active=False)
+        user = sign_up("staffer")
         User.objects.filter(pk=user.pk).update(is_staff=True)
+        self.assert_not_eligible(user)
+
+    def test_superuser_account_is_not_eligible(self):
+        user = sign_up("trustee")
+        User.objects.filter(pk=user.pk).update(is_superuser=True)
+        self.assert_not_eligible(user)
+
+    def test_account_with_a_role_is_not_eligible(self):
+        user = sign_up("roleholder")
         user.groups.add(Group.objects.create(name="any-role"))
         self.assert_not_eligible(user)
+
+    def test_saving_an_unverified_account_keeps_it_eligible(self):
+        user = sign_up("edited")
+        set_active(user, False)
+        res = self.client.post(VERIFY, link(user), "json")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertTrue(is_active(user))
+
+    def test_bad_token_takes_no_row_lock(self):
+        user = sign_up("guessed")
+        with self.assertNumQueries(0):
+            self.assertFalse(activate_by_link(user, "bad-token"))
+
+    def test_token_is_checked_again_against_the_locked_row(self):
+        stale = User.objects.get(pk=sign_up("changed").pk)
+        token = email_verification_token_generator.make_token(stale)
+        User.objects.filter(pk=stale.pk).update(email="new@example.com")
+        self.assertFalse(activate_by_link(stale, token))
+        self.assertFalse(is_active(stale))
 
     def test_bulk_activation_ends_eligibility(self):
         user = sign_up("bulk")
@@ -178,15 +216,13 @@ class EmailLinkEligibilityTests(ApiTestCase):
 @unittest.skipUnless(connection.vendor == "postgresql", "needs real row locks")
 class VerificationRowLockTests(TransactionTestCase):
     def test_link_waits_for_an_account_update_in_progress(self):
-        from accounts.verification import activate_by_link
-
-        user = sign_up("racer")
+        user = User.objects.get(pk=sign_up("racer").pk)
         token = link(user)["token"]
         outcome = []
 
         def verify():
             try:
-                outcome.append(activate_by_link(user.pk, token))
+                outcome.append(activate_by_link(user, token))
             finally:
                 connections.close_all()
 
@@ -204,6 +240,11 @@ class VerificationRowLockTests(TransactionTestCase):
 
 @tag("migrations")
 class PendingVerificationBackfillTests(TransactionTestCase):
+    @mock.patch.object(
+        import_module("accounts.migrations.0008_backfill_pending_verification"),
+        "CHUNK",
+        2,
+    )
     def test_marks_only_accounts_awaiting_verification(self):
         executor = MigrationExecutor(connection)
         leaves = executor.loader.graph.leaf_nodes()
@@ -229,6 +270,40 @@ class PendingVerificationBackfillTests(TransactionTestCase):
             account("staff", is_staff=True)
             account("role").groups.add(Group.objects.create(name="any-role"))
             account("active", is_active=True)
+            account("superuser", is_superuser=True)
+            account("seen", last_login=timezone.now())
+            erased = account("erased")
+            erased.set_unusable_password()
+            erased.save()
+            account("permitted").user_permissions.add(Permission.objects.first())
+            Address.objects.create(
+                user=account("has_address"),
+                line1="1 Rose St",
+                city="Pune",
+                postal_code="411001",
+                country="India",
+            )
+            WishlistItem.objects.create(
+                user=account("has_wishlist"),
+                product=Product.objects.create(
+                    name="Rose", price=1, size=50, stock=1, category="Floral"
+                ),
+            )
+            Order.objects.create(user=account("has_order"), total_amount=1)
+            OutstandingToken.objects.create(
+                user=account("has_token"),
+                jti="jti",
+                token="token",
+                expires_at=timezone.now(),
+            )
+            LogEntry.objects.create(
+                user=account("editor", (), is_active=True),
+                content_type=ContentType.objects.get_for_model(User),
+                object_id=str(account("staff_edited").pk),
+                object_repr="staff_edited",
+                action_flag=CHANGE,
+            )
+            account("latecomer")
         finally:
             MigrationExecutor(connection).migrate(leaves)
 
@@ -238,5 +313,5 @@ class PendingVerificationBackfillTests(TransactionTestCase):
                     pending_email_verification__isnull=False
                 ).values_list("username", flat=True)
             ),
-            {"unverified", "guessed"},
+            {"unverified", "guessed", "latecomer"},
         )
