@@ -85,10 +85,10 @@ export const makeCamera = (roast: {cx: number; cy: number}, portal: THREE.Vector
     {t: 57.45, f: B, p: [HX, -24.6, ANVIL.z - 1], l: [HX, -24.4, OUT.z], fov: 54, roll: 0.05, foc: 20, ap: 4},
     {t: 58.1, f: B, p: [HX + 0.8, OUT.y - 0.4, OUT.z + 18.5], l: [HX, OUT.y - 0.2, OUT.z], fov: 44, foc: 18, ap: 5},
     {t: 59.4, f: B, p: [HX + 0.5, OUT.y - 0.5, OUT.z + 14.6], l: [HX, OUT.y - 0.35, OUT.z], fov: 39, foc: 14.2, ap: 6},
-    {t: 61.5, f: B, p: [HX, OUT.y - 0.45, OUT.z + 13.6], l: [HX, OUT.y - 0.35, OUT.z], fov: 38, foc: 13.4, ap: 5},
-    {t: 62.4, f: B, p: [HX, OUT.y - 0.5, OUT.z + 13.6], l: [HX, OUT.y - 0.42, OUT.z], fov: 38, foc: 13.4, ap: 5},
-    {t: 63.3, f: B, p: [HX, OUT.y - 0.8, OUT.z + 15.2], l: [HX, OUT.y - 0.72, OUT.z], fov: 38, foc: 14.9, ap: 5},
-    {t: 67.2, f: B, p: [HX, OUT.y - 0.82, OUT.z + 14.7], l: [HX, OUT.y - 0.74, OUT.z], fov: 38, foc: 14.4, ap: 5},
+    {t: 61.2, f: B, p: [HX + 0.1, OUT.y - 0.6, OUT.z + 14.9], l: [HX, OUT.y - 0.66, OUT.z], fov: 38, foc: 13.4, ap: 5},
+    {t: 63.5, f: B, p: [HX, OUT.y - 0.62, OUT.z + 14.5], l: [HX, OUT.y - 0.68, OUT.z], fov: 38, foc: 13.4, ap: 5},
+    {t: 64.3, f: B, p: [HX, OUT.y - 0.8, OUT.z + 15.2], l: [HX, OUT.y - 0.72, OUT.z], fov: 38, foc: 14.9, ap: 5},
+    {t: 67.9, f: B, p: [HX, OUT.y - 0.82, OUT.z + 14.7], l: [HX, OUT.y - 0.74, OUT.z], fov: 38, foc: 14.4, ap: 5},
   );
   void push; void GX; void FLOOR; void LEDGE; void PIT;
   const curve = (ks: K[]) => {

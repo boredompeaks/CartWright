@@ -66,7 +66,7 @@ f = np.interp(t, *zip(*[(a, n) for i, (s, n) in enumerate(notes) for a in (s, (n
 ph = 2 * np.pi * np.cumsum(f) / SR
 drone = np.sin(ph) * .6 + np.sin(ph * 2.003 + .4) * .32 + np.sin(ph * 3.01) * .13 + np.sin(ph * 4.02 + 1) * .07 * (1 + np.sin(t * .9))
 air = band(rs.standard_normal(N), 180, 900); air /= np.abs(air).max()
-lev = np.interp(t, [0, .5, 3, 5, 13, 14.4, 21.4, 22.4, 28, 28.8, 30.5, 30.62, 30.94, 31.3, 35, 48.3, 50, 56.05, 56.2, 56.68, 56.9, 59, 64.5, 67.2], [0, .3, .5, .7, .7, .4, .6, .8, .45, .8, .9, .04, .04, .7, .5, .6, .8, .9, .05, .05, .9, .7, .5, 0])
+lev = np.interp(t, [0, .5, 3, 5, 13, 14.4, 21.4, 22.4, 28, 28.8, 30.5, 30.62, 30.94, 31.3, 35, 48.3, 50, 56.05, 56.2, 56.68, 56.9, 59, 65.2, 67.9], [0, .3, .5, .7, .7, .4, .6, .8, .45, .8, .9, .04, .04, .7, .5, .6, .8, .9, .05, .05, .9, .7, .5, 0])
 for c in range(2): mix[:, c] += drone * lev * .17 + np.roll(air, c * 3000) * lev * .05
 def pulse(a, b, bpm, g, acc=0):
     a, b = float(film(a)), float(film(b)); s = a
@@ -145,7 +145,7 @@ for j, fr in enumerate((73.4, 110, 146.8, 220, 293.7, 370)):
     x = T(4.4); put(np.sin(2 * np.pi * fr * x + j) * np.minimum(1, x * 1.6) * np.minimum(1, (4.4 - x) / 2.2), 59.5, -21 - j * 1.2, (-1) ** j * .4, .6)
 
 # the plain lines: what it is, sold once, the test, the link
-for at, g in ((11.0, -13), (11.2, -16), (33.0, -14), (33.4, -9), (50.5, -13)): put(whoosh(.4, .85), at - .3, g - 6); put(thud(.35, 40, 700), at + .1, g); put(boom(.5, 100, 45, 9), at + .1, g)
+for at, g in ((11.0, -13), (11.2, -16), (33.0, -14), (33.4, -9), (50.5, -13), (E["free"] + .1, -13)): put(whoosh(.4, .85), at - .3, g - 6); put(thud(.35, 40, 700), at + .1, g); put(boom(.5, 100, 45, 9), at + .1, g)
 put(whoosh(.6, .85), E["card"] - .1, -12); put(boom(1.8, 100, 34, 3), E["card"] + .45, -6, rev=.6); put(clang(220, 2.4, 1.8, (1, 1.5, 2, 3)), E["card"] + .45, -19, rev=.8)
 for j, fr in enumerate((73.4, 146.8, 220, 293.7, 440)):
     x = T(4.4); put(np.sin(2 * np.pi * fr * x + j) * np.minimum(1, x * 3) * np.minimum(1, (4.4 - x) / 2.6), E["card"] + .3, -21 - j * 1.2, (-1) ** j * .4, .6)
