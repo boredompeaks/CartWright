@@ -302,7 +302,7 @@ def admin_post(browser, path, form):
     )
     page = raw.decode(errors="replace")
     errors = re.findall(r'class="errorlist[^"]*">(.*?)</ul>', page, re.S)
-    assert status == 200 and not errors, (path, status, errors[:5], page[:300])
+    assert status == 200 and not errors, (path, status, errors[:5])
     return page, url
 
 

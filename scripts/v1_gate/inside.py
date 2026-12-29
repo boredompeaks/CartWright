@@ -16,6 +16,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
+from django.core.management import call_command, get_commands
 from django.db import connection, transaction
 from django.utils import timezone
 from django.utils.encoding import force_bytes
@@ -332,6 +333,10 @@ def seed(data):
         # Kept free of stock movements, so only its photo refers to it.
         "doomed": make_product("doomed-musk", "100.00", 1, color="black"),
     }
+    # The new release sells variants only; its admin cannot save a product
+    # without one.
+    if "backfill_variants" in get_commands():
+        call_command("backfill_variants")
     plain, single, multi = (products[n] for n in ("plain", "single", "multi"))
 
     superuser = data["superuser"]
