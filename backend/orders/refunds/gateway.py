@@ -45,7 +45,11 @@ def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
 
 def fetch_refund(payment_id, gateway_refund_id):
     """The provider's record of one refund; provider errors propagate."""
-    return get_provider_adapter().fetch_refund(payment_id, gateway_refund_id)
+    record = get_provider_adapter().fetch_refund(payment_id, gateway_refund_id)
+    if record is None:
+        # Absence is only ever ProviderRefundNotFound.
+        raise ProviderUnavailable("adapter returned no refund record")
+    return record
 
 
 def gateway_refund_key(refund):

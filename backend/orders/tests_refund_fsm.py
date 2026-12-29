@@ -1585,6 +1585,32 @@ class Round2PinTests(RefundFSMBase):
         self.assertIsNone(receipt)
         self.assertTrue(verified)
 
+    def test_verify_refuses_reopen_when_adapter_returns_no_record(self):
+        order = self.captured_order()
+        row = self.refund_row(
+            order,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            gateway_refund_id="rfnd_NONE1",
+            idempotency_key="fsm-verify-none",
+        )
+        with mock.patch.object(
+            refund_gateway,
+            "get_provider_adapter",
+            return_value=_FetchStubAdapter(None),
+        ):
+            with self.assertRaises(RefundGatewayError):
+                verify_expired_reopen(
+                    request=self.request_by(),
+                    order_id=order.pk,
+                    idempotency_key="fsm-verify-none",
+                    source="test",
+                    on_settled=None,
+                )
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertEqual(row.failure_code, Refund.FailureCode.RESERVATION_EXPIRED)
+
     def test_clean_reopen_runs_the_settle_hook(self):
         order = self.captured_order()
         row = Refund.objects.create(
