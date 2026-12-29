@@ -25,15 +25,15 @@ export const makeCamera = (roast: {cx: number; cy: number}, portal: THREE.Vector
     {t: 8.05, p: [-0.5, 0.3, -29.2], l: [0.2, 0.7, -46], fov: 42, roll: 0.02, foc: 12, ap: 7},
     {t: 8.75, p: [-0.2, 0.2, -36.6], l: [-0.2, 0.6, -48], fov: 42, foc: 11, ap: 6},
     {t: 9.5, p: [0.1, 0.1, -38.2], l: [0, 0.3, -48], fov: 42, foc: 12, ap: 6},
-    {t: 10.5, p: [1.7, -0.3, -37.4], l: [0.1, -0.5, LOGO_Z], fov: 38, foc: 16.6, ap: 6},
-    {t: 11.8, p: [1.0, -0.5, -36.6], l: [0, -0.85, LOGO_Z], fov: 38, foc: 17, ap: 6},
+    {t: 10.5, p: [1.7, -0.3, -37.4], l: [0.1, -0.9, LOGO_Z], fov: 38, foc: 16.6, ap: 6},
+    {t: 11.8, p: [1.0, -0.8, -36.4], l: [0, -1.55, LOGO_Z], fov: 38, foc: 17, ap: 6},
     {t: 12.35, p: [0.6, -0.3, -38.4], l: [0, -0.35, LOGO_Z], fov: 39, foc: 15.6, ap: 6},
     {t: 13.0, p: [0.03, 0, -48.5], l: [0, 0, LOGO_Z - 4], fov: 48, roll: 0.08, foc: 5.5, ap: 9},
     {t: E.hubPass, p: [0, 0, LOGO_Z + 0.2], l: [0, 0, LOGO_Z - 14], fov: 60, roll: 0.16, foc: 8, ap: 2},
     {t: 14.15, p: [0, 0.03, -74.5], l: [0, 0, -90], fov: 48, foc: 11.6, ap: 5},
-    {t: 14.75, f: D, p: [0.5, 1.4, 5.5], l: [0.32, 1.16, 0], fov: 38, foc: 5.4, ap: 9},
-    {t: 15.7, f: D, p: [0.52, 1.36, 4.35], l: [0.34, 1.16, 0], fov: 36, foc: 4.2, ap: 9},
-    {t: 16.65, f: D, p: [0.5, 1.33, 3.85], l: [0.36, 1.14, 0], fov: 35, foc: 3.8, ap: 9},
+    {t: 14.75, f: D, p: [0.5, 1.4, 5.5], l: [0.32, 1.16, 0], fov: 38, foc: 5.4, ap: 3.5},
+    {t: 15.7, f: D, p: [0.52, 1.36, 4.35], l: [0.34, 1.16, 0], fov: 36, foc: 4.2, ap: 3.5},
+    {t: 16.65, f: D, p: [0.5, 1.33, 3.85], l: [0.36, 1.14, 0], fov: 35, foc: 3.8, ap: 3.5},
     {t: 17.2, f: D, p: [-0.75, 1.5, 3.1], l: [0.45, 1.24, 0], fov: 36, roll: -0.03, foc: 3.3, ap: 8},
     {t: 17.85, f: D, p: [-1.6, 2.05, 1.65], l: [0.9, 1.4, 0.0], fov: 37, foc: 3.0, ap: 9},
     {t: 18.5, f: D, p: [-1.5, 2.3, 1.0], l: [1.1, 1.46, -0.08], fov: 37, foc: 2.95, ap: 9},
@@ -59,9 +59,9 @@ export const makeCamera = (roast: {cx: number; cy: number}, portal: THREE.Vector
     {t: E.grab, f: B, p: [XS - 0.3, 9.6, W + 10.4], l: [XS, 10.45, W], fov: 39, foc: 9.2, ap: 9},
     {t: 31.4, f: B, p: [XS - 0.1, 9.7, W + 10.3], l: [XS + 0.1, 10.2, W], fov: 38, foc: 9.2, ap: 9},
     {t: 32.3, f: B, p: [XS + 0.8, 9.9, W + 10.2], l: [XS + 0.75, 10.1, W + 1], fov: 38, foc: 8.8, ap: 9},
-    {t: 33.1, f: B, p: [XS - 0.3, 10.0, W + 8.6], l: [XS - 0.8, 10.0, W + 1.5], fov: 38, foc: 7, ap: 10},
-    {t: 34.1, f: B, p: [winnerX(34.1) + 1.1, 9.9, W + 8.0], l: [winnerX(34.1) - 0.2, 9.6, W + 1.6], fov: 38, foc: 6.4, ap: 10},
-    {t: 34.85, f: B, p: [winnerX(34.85) + 1.6, 9.9, W + 8.6], l: [winnerX(34.85) + 0.4, 9.5, W + 1.6], fov: 39, foc: 7, ap: 10},
+    {t: 33.1, f: B, p: [XS - 0.5, 10.1, W + 9.0], l: [XS - 1.3, 10.25, W + 1.5], fov: 38, foc: 7, ap: 10},
+    {t: 34.1, f: B, p: [winnerX(34.1) + 0.6, 10.1, W + 8.9], l: [winnerX(34.1) - 0.6, 10.25, W + 1.6], fov: 38, foc: 6.4, ap: 10},
+    {t: 34.85, f: B, p: [winnerX(34.85) + 1.0, 10.1, W + 9.1], l: [winnerX(34.85) + 0.0, 10.1, W + 1.6], fov: 39, foc: 7, ap: 10},
     {t: 35.45, f: B, p: [-4, 2.0, W + 27], l: [6, -4.5, W], fov: 48, roll: 0.1, foc: 22, ap: 6},
     {t: 36.1, f: B, p: [26.4, -10.3, W + 9.0], l: [26.9, -10.3, W], fov: 38, foc: 8.8, ap: 12},
     {t: 36.8, f: B, p: [26.9, -10.7, W + 8.6], l: [26.9, -10.9, W], fov: 38, foc: 8.4, ap: 12},
@@ -86,7 +86,9 @@ export const makeCamera = (roast: {cx: number; cy: number}, portal: THREE.Vector
     {t: 58.1, f: B, p: [HX + 0.8, OUT.y - 0.4, OUT.z + 18.5], l: [HX, OUT.y - 0.2, OUT.z], fov: 44, foc: 18, ap: 5},
     {t: 59.4, f: B, p: [HX + 0.5, OUT.y - 0.5, OUT.z + 14.6], l: [HX, OUT.y - 0.35, OUT.z], fov: 39, foc: 14.2, ap: 6},
     {t: 61.5, f: B, p: [HX, OUT.y - 0.45, OUT.z + 13.6], l: [HX, OUT.y - 0.35, OUT.z], fov: 38, foc: 13.4, ap: 5},
-    {t: 64, f: B, p: [HX, OUT.y - 0.45, OUT.z + 13.3], l: [HX, OUT.y - 0.35, OUT.z], fov: 38, foc: 13.1, ap: 5},
+    {t: 62.4, f: B, p: [HX, OUT.y - 0.5, OUT.z + 13.6], l: [HX, OUT.y - 0.42, OUT.z], fov: 38, foc: 13.4, ap: 5},
+    {t: 63.3, f: B, p: [HX, OUT.y - 0.8, OUT.z + 15.2], l: [HX, OUT.y - 0.72, OUT.z], fov: 38, foc: 14.9, ap: 5},
+    {t: 67.2, f: B, p: [HX, OUT.y - 0.82, OUT.z + 14.7], l: [HX, OUT.y - 0.74, OUT.z], fov: 38, foc: 14.4, ap: 5},
   );
   void push; void GX; void FLOOR; void LEDGE; void PIT;
   const curve = (ks: K[]) => {
@@ -97,7 +99,7 @@ export const makeCamera = (roast: {cx: number; cy: number}, portal: THREE.Vector
   };
   const cA = curve(keys), cB = curve(keysB);
   // [time, strength, decay]; every shake has a contact that causes it
-  const hits: [number, number, number][] = [[E.own, 0.25, 9], [E.store, 0.35, 9], [E.rent, 1.1, 6], [E.logoSmash, 0.6, 6], [E.logoLock, 0.5, 8], [E.enter, 0.12, 12], [24.62, 0.55, 7], [E.raceWord + 0.2, 0.4, 8], [E.burst, 1.3, 5], [E.lockShut, 1.9, 4.5], [E.bonk, 0.7, 7], [36.12, 0.45, 8], [E.tap1 + 0.04, 0.9, 6], [E.tap2 + 0.04, 1.4, 5], [E.snap, 0.55, 8], [E.trap, 0.7, 6], [E.land, 0.9, 6], [E.hit1, 1.3, 4.5], [E.hit2, 1.8, 4.2], [E.hit3, 2.3, 3.8], [E.hit4, 4.2, 2.8], [E.outroLock, 0.25, 8]];
+  const hits: [number, number, number][] = [[E.own, 0.25, 9], [E.store, 0.35, 9], [E.rent, 1.1, 6], [E.logoSmash, 0.6, 6], [E.logoLock, 0.5, 8], [E.enter, 0.12, 12], [24.62, 0.55, 7], [E.raceWord + 0.2, 0.4, 8], [E.burst, 1.3, 5], [E.lockShut, 1.9, 4.5], [E.bonk, 0.7, 7], [36.12, 0.45, 8], [E.tap1 + 0.04, 0.9, 6], [E.tap2 + 0.04, 1.4, 5], [E.snap, 0.55, 8], [E.trap, 0.7, 6], [E.land, 0.9, 6], [E.hit1, 1.3, 4.5], [E.hit2, 1.8, 4.2], [E.hit3, 2.3, 3.8], [E.hit4, 4.2, 2.8], [E.outroLock, 0.25, 8], [E.card + 0.45, 0.3, 8]];
 
   return (t: number, cam: THREE.PerspectiveCamera) => {
     let s = t < zs ? cA(t) : cB(t);

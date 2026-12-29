@@ -5,7 +5,16 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 E = json.loads((ROOT / "src/events.json").read_text())
 SR = 44100
-N = int(E["duration"] * SR)
+
+
+def film(t):
+    """Scene time to film time: the same holds as src/time.ts."""
+    t = np.asarray(t, float); y = t.copy()
+    for a, b, extra in E["holds"]: x = np.clip((t - a) / (b - a), 0, 1); y = y + extra * x ** 3 * (x * (6 * x - 15) + 10)
+    return y
+
+
+N = int(round(float(film(E["duration"])) * 30) / 30 * SR)
 mix = np.zeros((N, 2)); send = np.zeros((N, 2))
 rs = np.random.default_rng(7)
 T = lambda d: np.arange(int(d * SR)) / SR
@@ -22,8 +31,8 @@ def noise(d, lo=20, hi=18000):
     x = band(rs.standard_normal(int(d * SR)), lo, hi); return x / (np.abs(x).max() + 1e-9)
 
 
-def put(x, at, gain=0.0, pan=0.0, rev=0.25):
-    i = int(at * SR)
+def put(x, at, gain=0.0, pan=0.0, rev=0.25, raw=False):
+    i = int((at if raw else float(film(at))) * SR)
     if i < 0: x = x[-i:]; i = 0
     x = x[: max(0, N - i)] * db(gain)
     st = np.stack([x * np.cos((pan + 1) * np.pi / 4), x * np.sin((pan + 1) * np.pi / 4)], 1) * 1.2
@@ -51,18 +60,18 @@ def whoosh(d, peak=0.6, lo=200, hi=5000):
 
 
 # --- bed: low drone that shifts under each act, with a slow pulse
-t = np.arange(N) / SR
+grid = np.linspace(0, E["duration"], 20000); t = np.interp(np.arange(N) / SR, film(grid), grid)  # scene time per sample
 notes = [(0, 36.7), (5.6, 41.2), (13.4, 36.7), (21.8, 32.7), (28.8, 41.2), (35.0, 36.7), (48.35, 30.9), (57.0, 36.7)]
 f = np.interp(t, *zip(*[(a, n) for i, (s, n) in enumerate(notes) for a in (s, (notes[i + 1][0] - 0.4) if i + 1 < len(notes) else E["duration"])]))
 ph = 2 * np.pi * np.cumsum(f) / SR
 drone = np.sin(ph) * .6 + np.sin(ph * 2.003 + .4) * .32 + np.sin(ph * 3.01) * .13 + np.sin(ph * 4.02 + 1) * .07 * (1 + np.sin(t * .9))
 air = band(rs.standard_normal(N), 180, 900); air /= np.abs(air).max()
-lev = np.interp(t, [0, .5, 3, 5, 13, 14.4, 21.4, 22.4, 28, 28.8, 30.5, 30.62, 30.94, 31.3, 35, 48.3, 50, 56.05, 56.2, 56.68, 56.9, 59, 62.5, 64], [0, .3, .5, .7, .7, .4, .6, .8, .45, .8, .9, .04, .04, .7, .5, .6, .8, .9, .05, .05, .9, .7, .5, 0])
+lev = np.interp(t, [0, .5, 3, 5, 13, 14.4, 21.4, 22.4, 28, 28.8, 30.5, 30.62, 30.94, 31.3, 35, 48.3, 50, 56.05, 56.2, 56.68, 56.9, 59, 64.5, 67.2], [0, .3, .5, .7, .7, .4, .6, .8, .45, .8, .9, .04, .04, .7, .5, .6, .8, .9, .05, .05, .9, .7, .5, 0])
 for c in range(2): mix[:, c] += drone * lev * .17 + np.roll(air, c * 3000) * lev * .05
 def pulse(a, b, bpm, g, acc=0):
-    s = a
+    a, b = float(film(a)), float(film(b)); s = a
     while s < b:
-        put(boom(.25, 70, 42, 16), s, g + acc * (s - a) / (b - a), rev=.1); put(click(.03, 5000, 12000), s + 30 / bpm, g - 12, rs.uniform(-.4, .4), .2); s += 60 / bpm
+        put(boom(.25, 70, 42, 16), s, g + acc * (s - a) / (b - a), rev=.1, raw=True); put(click(.03, 5000, 12000), s + 30 / bpm, g - 12, rs.uniform(-.4, .4), .2, raw=True); s += 60 / bpm
 pulse(6.2, 12.0, 116, -13); pulse(23.7, 27.2, 116, -15); pulse(28.8, 30.45, 174, -11, 5); pulse(37.0, 47.2, 104, -17); pulse(50.8, 55.9, 116, -14, 3)
 
 # --- 1 roast / 2 stack / 3 mark
@@ -135,6 +144,12 @@ put(boom(2.4, 90, 32, 2), E["outroLock"], -4, rev=.6); put(clang(147, 3, 1.4, (1
 for j, fr in enumerate((73.4, 110, 146.8, 220, 293.7, 370)):
     x = T(4.4); put(np.sin(2 * np.pi * fr * x + j) * np.minimum(1, x * 1.6) * np.minimum(1, (4.4 - x) / 2.2), 59.5, -21 - j * 1.2, (-1) ** j * .4, .6)
 
+# the plain lines: what it is, sold once, the test, the link
+for at, g in ((11.0, -13), (11.2, -16), (33.0, -14), (33.4, -9), (50.5, -13)): put(whoosh(.4, .85), at - .3, g - 6); put(thud(.35, 40, 700), at + .1, g); put(boom(.5, 100, 45, 9), at + .1, g)
+put(whoosh(.6, .85), E["card"] - .1, -12); put(boom(1.8, 100, 34, 3), E["card"] + .45, -6, rev=.6); put(clang(220, 2.4, 1.8, (1, 1.5, 2, 3)), E["card"] + .45, -19, rev=.8)
+for j, fr in enumerate((73.4, 146.8, 220, 293.7, 440)):
+    x = T(4.4); put(np.sin(2 * np.pi * fr * x + j) * np.minimum(1, x * 3) * np.minimum(1, (4.4 - x) / 2.6), E["card"] + .3, -21 - j * 1.2, (-1) ** j * .4, .6)
+
 # --- one room for everything: convolution reverb, then a soft limiter
 L = int(2.6 * SR); it = np.arange(L) / SR
 wet = np.zeros_like(send); M = 1 << int(np.ceil(np.log2(N + L)))
@@ -142,7 +157,7 @@ for c in range(2):
     ir = band(rs.standard_normal(L), 120, 5200) * np.exp(-it * 2.7); ir /= np.sqrt((ir ** 2).sum())
     wet[:, c] = np.fft.irfft(np.fft.rfft(send[:, c], M) * np.fft.rfft(ir, M), M)[:N]
 y = mix + wet * .55; y = np.stack([band(y[:, c], 30, 17000) for c in range(2)], 1)
-y /= np.percentile(np.abs(y), 99.3); y = np.tanh(y * 1.05) * .94
+y /= np.percentile(np.abs(y), 99.3); y = np.tanh(y * 1.05) * .76  # headroom: AAC overshoots on the hits
 y[-int(.5 * SR):] *= np.linspace(1, 0, int(.5 * SR))[:, None]
 with wave.open(str(ROOT / "public/soundtrack.wav"), "wb") as w:
     w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR); w.writeframes((np.clip(y, -1, 1) * 32767).astype("<i2").tobytes())

@@ -76,6 +76,8 @@ export const buildA = (f: Fonts) => {
   // ---- 3. the mark
   const logo = makeLogo(LOGO_S); logo.group.position.set(0, 0, LOGO_Z); g.add(logo.group);
   const word = letterGroup(f.black, 'CARTWRIGHT', white, {cap: 0.72, depth: 0.26, track: 0.26}); word.position.set(0, -4.35, LOGO_Z + 0.3); g.add(word);
+  const what = letterGroup(f.black, 'THE BACKEND FOR YOUR ONLINE STORE.', orange, {cap: 0.46, depth: 0.14, track: 0.03}), does = letterGroup(f.bold, 'STOCK.  ORDERS.  PAYMENTS.  REFUNDS.', white, {cap: 0.31, depth: 0.08, track: 0.1});
+  what.position.set(0, -5.4, LOGO_Z + 0.35); does.position.set(0, -6.12, LOGO_Z + 0.35); g.add(what, does); for (const o of [word, what, does]) o.children.forEach((c) => { c.castShadow = false; });
   const t2 = tunnel(HOLE_R * 0.99, 1.9, T2.z0, T2.z1); g.add(t2.m);
   const wall = new THREE.Mesh(holed(60, 40, HOLE_R * 1.12), std('#141416', 0.85, 0.1)); wall.position.set(0, 0, LOGO_Z - 1.6); wall.receiveShadow = true; g.add(wall);
   const patch = new THREE.Mesh(new THREE.CircleGeometry(HOLE_R * 1.13, 48), wall.material); patch.receiveShadow = true; wall.add(patch);
@@ -134,7 +136,8 @@ export const buildA = (f: Fonts) => {
   const glow = new THREE.PointLight('#ffd9b8', 1.6, 6, 1.8); glow.position.set(0, 0, 0.35); mon.add(glow);
   const caret = new THREE.Mesh(new THREE.PlaneGeometry(adv * 0.9, CAP * 1.35), tc.o); mon.add(caret);
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), std('#17171a', 0.62, 0.3)); floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; dev.add(floor);
-  const back = textMesh(f.black, 'ONE COMMAND.', std('#5a5a60', 0.5, 0.3), {cap: 0.8, depth: 0.35, track: -0.01}); back.position.set(0.5, 1.98, -3.1); back.receiveShadow = true; dev.add(back);
+  const signO = std('#d2622a', 0.5, 0.05, {emissive: '#ff5a1c', emissiveIntensity: 0}), signW = std('#d8d2c4', 0.5, 0.05, {emissive: '#ffe9cf', emissiveIntensity: 0});
+  const sign = new THREE.Group(); sign.position.set(-3.05, 2.36, -3.1); dev.add(sign); sign.add(textMesh(f.black, 'ONE COMMAND.', signO, {cap: 0.385, depth: 0.18, track: -0.01, align: 'l'})); const signB = textMesh(f.bold, 'RUNS ON YOUR SERVER.', signW, {cap: 0.205, depth: 0.08, track: 0.06, align: 'l'}); signB.position.set(0.02, -0.36, 0); sign.add(signB);
   g.updateMatrixWorld(true);
   const portalWorld = mon.localToWorld(oLocal.clone());
 
@@ -165,12 +168,14 @@ export const buildA = (f: Fonts) => {
     logo.assemble((i) => { const k = prog(t, 9.3 + i * 0.13, 10.15 + i * 0.145); return inCubic(k) * 0.3 + outCubic(k) * 0.7; }, 30);
     logo.group.rotation.set(0.0, kf(t, [9.4, -0.75, 11.5, -0.3, 12.5, 0]), 0);
     word.children.forEach((m, i) => { const h = m.userData.home as THREE.Vector3, e = outExpo(prog(t, 10.7 + i * 0.035, 11.4 + i * 0.035)); m.position.set(h.x, h.y, (1 - e) * 16); m.visible = e > 0; });
+    for (const [o, at] of [[what, 10.95], [does, 11.15]] as const) { o.visible = lv && t > at; o.children.forEach((m, i) => { const h = m.userData.home as THREE.Vector3, e = outExpo(prog(t, at + i * 0.008, at + 0.4 + i * 0.008)); m.position.set(h.x, h.y - (1 - e) * 1.6, (1 - e) * 5); m.rotation.x = (1 - e) * 1.5; m.visible = e > 0; }); }
     const pl = S(t, 12.25, 13.6); logo.plug.position.z = logo.hub.position.z - 0.03 * S(t, 12.1, 12.3) - pl * pl * 9; logo.plug.rotation.z = pl * 9;
     if (t > 12.1) logo.plug.scale.setScalar(1 - 0.05 * S(t, 12.1, 12.3)); else logo.plug.scale.setScalar(1);
     patch.visible = t < 12.1; t2.m.visible = t > 12.1 && t < 14.75; t2.mat.uniforms.t.value = t;
     logo.orange.emissiveIntensity = 0.05 + 0.3 * S(t, 12, 13.2);
 
     dev.visible = t > E.hubPass - 0.05 && t < E.urlPass; if (!dev.visible) return;
+    signO.emissiveIntensity = 0.62 * S(t, 14.2, 14.9) * (Math.floor(t * 24) % 5 === 0 && t < 14.7 ? 0.4 : 1); signW.emissiveIntensity = 0.5 * S(t, 14.9, 15.4);
     man.rest(); man.root.position.set(-0.42, -0.36, 0); man.root.rotation.y = Math.PI / 2;
     const breath = Math.sin(t * 1.9) * 0.012, up = S(t, E.enter - 0.45, E.enter - 0.1) * (1 - S(t, E.enter + 0.15, E.enter + 0.7)), look = S(t, E.enter + 0.2, E.enter + 1.4);
     man.torso.rotation.x = 0.4 + breath - look * 0.1; man.head.rotation.x = 0.28 + Math.sin(t * 0.8) * 0.03 - look * 0.38; man.head.rotation.z = -0.16 * (1 - look * 0.6);

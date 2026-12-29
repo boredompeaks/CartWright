@@ -5,6 +5,7 @@ import {Post} from './post';
 import {buildA, DEV, LOGO_Z} from './setA';
 import {ANVIL, buildB, HX, LEDGE, OUT, PIT, W, winnerX, workerX, XS} from './setB';
 import {Fonts, loadFonts} from './text';
+import {toScene} from './time';
 import {kf, S, V} from './util';
 
 const studio = (r: THREE.WebGLRenderer) => {
@@ -48,13 +49,14 @@ export class World {
     this.a.portalMat.color.set('#2a1c14');
   }
 
-  render(t: number) {
+  render(film: number) {
+    const t = toScene(film);
     this.scene.updateMatrixWorld(true); this.a.group.visible = t < E.urlPass; if (t < E.urlPass) this.a.update(t); this.b.update(t); this.lights(t);
-    const vis = this.rig(Math.max(0, t - 0.55 / 30), this.prev); void vis; const vp = new THREE.Matrix4().multiplyMatrices(this.prev.projectionMatrix, this.prev.matrixWorldInverse); const s = this.rig(t, this.cam);
+    const vis = this.rig(toScene(Math.max(0, film - 0.55 / 30)), this.prev); void vis; const vp = new THREE.Matrix4().multiplyMatrices(this.prev.projectionMatrix, this.prev.matrixWorldInverse); const s = this.rig(t, this.cam);
     const inZoom = t > 20.45 && t < 22.2; void inZoom;
     const crossing = Math.abs(t - E.urlPass) < 0.05; if (crossing) vp.multiplyMatrices(this.cam.projectionMatrix, this.cam.matrixWorldInverse);
     const flash = [E.lockShut, E.hit1, E.hit2, E.hit3, E.hit4].reduce((a, q, i) => a + (t >= q ? Math.exp(-(t - q) * 9) * (i === 4 ? 1.3 : 0.25) : 0), 0);
-    this.post.render(this.scene, this.cam, vp, {focus: s.foc, ap: s.ap, t, bloom: 0.34 + 0.3 * flash, exposure: 0.92 + flash * 0.5, ca: 1 + 2 * flash, fade: S(t, 0, 0.35) * (1 - S(t, 63.5, 63.95))});
+    this.post.render(this.scene, this.cam, vp, {focus: s.foc, ap: s.ap, t, bloom: 0.34 + 0.3 * flash, exposure: 0.92 + flash * 0.5, ca: 1 + 2 * flash, fade: S(t, 0, 0.35) * (1 - S(t, E.duration - 0.5, E.duration - 0.05))});
     void winnerX; void workerX; void LEDGE;
   }
 }
