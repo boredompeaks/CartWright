@@ -32,7 +32,7 @@ from orders.models import Order
 TEST_PASSWORD = "S3cure-Passphrase!"
 CHANGE_URL = "/admin/ops/sitesettings/1/change/"
 PREFERENCES_URL = "/admin/preferences/"
-MIGRATION_NAME = "0004_sitesettings_timezone"
+MIGRATION_NAME = "0005_sitesettings_timezone"
 
 
 def make_staff(username, role="support"):

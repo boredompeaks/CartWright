@@ -1,4 +1,4 @@
-"""Celery tasks for the three scheduled sweeps.
+"""Celery tasks for the scheduled sweeps.
 
 Each calls its management command through ``call_command``, so the scheduled tick
 and an operator's manual run execute one implementation.
@@ -34,3 +34,9 @@ def purge_notification_outbox():
     """Delete outbox rows past ``expires_at`` and terminal intents past the
     same TTL; unexpired rows are still owed and untouched."""
     call_command("purge_notification_outbox", verbosity=_VERBOSITY)
+
+
+@shared_task(name="common.tasks.issue_gst_documents")
+def issue_gst_documents():
+    """Issue the GST documents now due (one pass), as the command does."""
+    call_command("issue_gst_documents", verbosity=_VERBOSITY)

@@ -9,10 +9,13 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Fixed
 
+- fix(accounts): track email verification separately from account status. Run migrations before the new code. Accounts registered while the previous release is still serving, or with no recorded sign-up, are activated by staff.
 - fix(orders): adding a coupon in Django admin saves it; editing one no longer overwrites a redemption committed during the save.
 
 ### Added
 
+- feat(orders): GST tax invoice PDFs, created when an order ships (`issue_gst_documents`, every minute under Celery beat), for the order's owner, account or guest (`GET .../orders/<id>/invoice/`) and from the order admin. Set the address and GSTIN under Invoice settings; run migrations.
+- feat(orders): GST credit note PDFs, created when a refund settles, or when a cash on delivery parcel is refused, returned or cancelled (`GET .../orders/<id>/credit-note/` and the order admin); run migrations.
 - feat(ops): Prometheus metrics on an unpublished `:9808` listener (web and Celery worker), load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
 - feat(admin): the product admin now separates **Product — what it is** (name, category, generic tax code/HSN code, photos) from the **Variants — what customers buy** inline (size, price, weight, pool photo), with a standalone variant admin that hides stock and tax fields.
 - feat(products): variant photos now point into the product's `ProductImage` pool (≤10 images), so selecting a variant switches the displayed image. A data migration moves existing variant image files into the pool and backfills a default variant for every variantless product.

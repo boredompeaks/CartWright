@@ -829,6 +829,17 @@ def _beat_schedule():
                 month_of_year="*",
             ),
         },
+        # Invoices are dated by the event, so a late tick costs nothing.
+        "issue_gst_documents": {
+            "task": "common.tasks.issue_gst_documents",
+            "schedule": crontab(
+                minute="*",
+                hour="*",
+                day_of_week="*",
+                day_of_month="*",
+                month_of_year="*",
+            ),
+        },
     }
 
 
@@ -1454,6 +1465,7 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
+        "invoice": os.getenv("THROTTLE_INVOICE_RATE", "30/min"),
         "cart": os.getenv("THROTTLE_CART_RATE", "60/min"),
         # The guest checkout door gets its own budget, independent of the
         # session-cart funnel it terminates (task: T-20261120-006).

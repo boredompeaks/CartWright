@@ -1,6 +1,7 @@
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
@@ -14,6 +15,7 @@ from .models import (
     MFA_CODE_REQUIRED,
     MFA_ENROLLMENT_REQUIRED,
     Address,
+    PendingEmailVerification,
     TOTPDevice,
     WishlistItem,
 )
@@ -40,12 +42,14 @@ class RegisterSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
 
-        user = User.objects.create_user(
-            username=validated_data["username"],
-            email=validated_data["email"],
-            password=validated_data["password"],
-            is_active=False,
-        )
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=validated_data["username"],
+                email=validated_data["email"],
+                password=validated_data["password"],
+                is_active=False,
+            )
+            PendingEmailVerification.objects.create(user=user)
 
         return user
 

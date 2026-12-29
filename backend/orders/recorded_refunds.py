@@ -29,9 +29,9 @@ from common.money import (
 from ._deadlock import with_deadlock_retries
 from .models import Order, PaymentEvent, Refund
 from .refunds import (
-    _transition_refund,
     apply_refund_to_payment,
     run_refund_booked_hooks,
+    transition_refund,
 )
 from .state import WEBHOOK_REFUND_EVENTS
 
@@ -168,7 +168,7 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
             kind=kind,
             gateway_refund_id=gateway_refund_id,
         )
-        _transition_refund(created, Refund.Status.PROCESSED, expected_from=None)
+        transition_refund(created, Refund.Status.PROCESSED, expected_from=None)
         return created
 
     if (
@@ -176,7 +176,7 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
         or refund.gateway_refund_id != gateway_refund_id
     ):
         refund.order = order
-        _transition_refund(
+        transition_refund(
             refund,
             Refund.Status.PROCESSED,
             expected_from=refund.status,

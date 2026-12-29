@@ -24,7 +24,7 @@ import re
 from django.contrib.auth import get_user_model
 from django.db import transaction
 
-from accounts.models import Address
+from accounts.models import Address, PendingEmailVerification
 from common.models import AuditEvent
 
 # RFC 2606 reserves ``.invalid`` as a guaranteed-non-resolvable TLD, and the
@@ -156,6 +156,7 @@ def erase_account(user, *, actor=None, reason=""):
     # Destroyed, not blanked-and-kept: the address is the customer's, the
     # order does not reference it, and the erasure request covers it.
     Address.objects.filter(user_id=account.pk).delete()
+    PendingEmailVerification.objects.filter(user_id=account.pk).delete()
 
     AuditEvent.record(
         _ERASED_EVENT_TYPE,

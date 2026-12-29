@@ -1,16 +1,22 @@
 from django import forms
-from django.contrib import admin
+from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied
+from django.http import HttpResponseRedirect
 from django.shortcuts import redirect
+from django.urls import path, reverse
+from django.utils.html import format_html
 
 from backoffice.timezones import is_valid_timezone
 from backoffice.widgets import SearchableTimezoneWidget
 from common.admin import RoleAwareModelAdmin
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
+from orders.invoice_pdf import example_invoice, invoice_response, printable
 
 from .models import (
     CLOSED_RETURN_WINDOW_DAYS,
     DEFAULT_RETURN_WINDOW_DAYS,
+    InvoiceSettings,
     SiteSettings,
 )
 
@@ -205,3 +211,112 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
         if obj:
             return redirect("admin:ops_sitesettings_change", object_id=str(obj.pk))
         return super().changelist_view(request, extra_context)
+
+
+_FROM_SITE_SETTINGS = ("name", "phone", "email")
+
+
+class InvoiceSettingsForm(forms.ModelForm):
+    """Shows the Site settings value in a blank field, ready to edit.
+
+    A value left as shown is stored blank, so it keeps following Site settings.
+    """
+
+    class Meta:
+        model = InvoiceSettings
+        fields = (
+            "name",
+            "address",
+            "gstin",
+            "phone",
+            "email",
+            "footer_note",
+            "issue_from",
+        )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.inherited = InvoiceSettings().seller()
+        for name in _FROM_SITE_SETTINGS:
+            if name in self.fields and not self.initial.get(name):
+                self.initial[name] = self.inherited[name]
+
+    def clean(self):
+        data = super().clean()
+        for name in _FROM_SITE_SETTINGS:
+            if data.get(name) == self.inherited[name]:
+                data[name] = ""
+        return data
+
+
+@admin.register(InvoiceSettings)
+class InvoiceSettingsAdmin(RoleAwareModelAdmin):
+    """Seller details for GST invoices: one row, edit only."""
+
+    capability_map = {
+        "view": "settings.manage",
+        "change": "settings.manage",
+    }
+    form = InvoiceSettingsForm
+    list_display = ("__str__", "gstin", "updated_at")
+    readonly_fields = ("example",)
+    fieldsets = (
+        (
+            "Printed on every new invoice",
+            {
+                "fields": (
+                    "name",
+                    "address",
+                    "gstin",
+                    "phone",
+                    "email",
+                    "footer_note",
+                    "example",
+                ),
+                "description": (
+                    "<p>Address and GSTIN are required before any invoice can be "
+                    "issued. Buyer, items and tax come from the order. Invoices "
+                    "already issued never change.</p>"
+                ),
+            },
+        ),
+    )
+
+    def get_queryset(self, request):
+        InvoiceSettings.load()
+        return super().get_queryset(request)
+
+    @admin.display(description="Example invoice")
+    def example(self, obj):
+        return format_html(
+            '<a class="button" href="{}" target="_blank">View example invoice</a>'
+            " Uses the saved values, so save first.",
+            reverse("admin:ops_invoicesettings_example"),
+        )
+
+    def get_urls(self):
+        example = path(
+            "example/",
+            self.admin_site.admin_view(self.example_view),
+            name="ops_invoicesettings_example",
+        )
+        return [example, *super().get_urls()]
+
+    def example_view(self, request):
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        seller = InvoiceSettings.load().seller()
+        if not all(printable(value) for value in seller.values()):
+            self.message_user(
+                request, "The invoice fonts cannot print this text.", messages.ERROR
+            )
+            return HttpResponseRedirect(
+                reverse("admin:ops_invoicesettings_change", args=[1])
+            )
+        return invoice_response(example_invoice(seller))
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

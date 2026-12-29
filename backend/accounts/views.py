@@ -77,6 +77,7 @@ from .tokens import (
     email_verification_token_generator,
     password_reset_token_generator,
 )
+from .verification import activate_by_link, awaiting_verification
 
 logger = logging.getLogger(__name__)
 
@@ -1144,24 +1145,12 @@ def verify_email(request):
     # Non-object JSON bodies route to the invalid-link 400, never a 500.
     payload = request.data if isinstance(request.data, dict) else {}
     user = _get_user(payload.get("uid"))
-    token = payload.get("token", "")
-    if user is None or not email_verification_token_generator.check_token(user, token):
+    if user is None or not activate_by_link(user, payload.get("token", "")):
         return Response(
             {"error": "This verification link is invalid or expired."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if not user.is_active:
-        # Activation and audit row commit together; re-verifying an active
-        # account is a no-op.
-        with transaction.atomic():
-            user.is_active = True
-            user.save(update_fields=["is_active"])
-            AuditEvent.record(
-                AuditEvent.EventType.AUTH_EMAIL_VERIFIED,
-                actor=user,
-                detail={"username": user.username},
-            )
     return Response({"message": "Email verified. You can now log in."})
 
 
@@ -1180,7 +1169,7 @@ def verify_email(request):
 def resend_verification(request):
     payload = request.data if isinstance(request.data, dict) else {}
     email = payload.get("email", "").strip()
-    user = User.objects.filter(email__iexact=email, is_active=False).first()
+    user = awaiting_verification().filter(email__iexact=email).first()
     if user:
         try:
             _send_verification_email(user)
@@ -1292,7 +1281,11 @@ def reset_password(request):
     user = _get_user(payload.get("uid"))
     token = payload.get("token", "")
     password = payload.get("password", "")
-    if user is None or not password_reset_token_generator.check_token(user, token):
+    if (
+        user is None
+        or not user.is_active
+        or not password_reset_token_generator.check_token(user, token)
+    ):
         return Response(
             {"error": "This password-reset link is invalid or expired."},
             status=status.HTTP_400_BAD_REQUEST,
