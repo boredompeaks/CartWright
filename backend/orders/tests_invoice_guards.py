@@ -73,12 +73,13 @@ class CreditNoteRaceTests(TransactionTestCase):
             Invoice, "INV", {"order": bare_order()}, date(2026, 5, 1), data=data
         )
         # Without a lock both threads work out what is left before either writes.
+        # The wait stays under the 1s database lock_timeout the loser sits in.
         both = threading.Barrier(2)
         real = credit_notes._snapshot
 
         def meet(*args):
             with contextlib.suppress(threading.BrokenBarrierError):
-                both.wait(timeout=3)
+                both.wait(timeout=0.3)
             return real(*args)
 
         failures = []
