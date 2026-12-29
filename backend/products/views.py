@@ -905,19 +905,11 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
         request, audit_rows, AuditEvent.EventType.CATALOGUE_UPDATED, "updated"
     )
     # One fresh read, so the response shows the committed variant rows.
-    prefetch_related_objects(
-        products,
-        "variants",
-        Prefetch(
-            "images",
-            queryset=ProductImage.objects.order_by("position", "id"),
-        ),
-    )
+    prefetch_related_objects(products, "variants")
+    # Price only: serializing the whole product would read its gallery too.
+    serializer = ProductSerializer(context={"staff": True})
     return [
-        {
-            "product_id": product.id,
-            "price": ProductSerializer(product, context={"staff": True}).data["price"],
-        }
+        {"product_id": product.id, "price": serializer.get_price(product)}
         for product in products
     ]
 
