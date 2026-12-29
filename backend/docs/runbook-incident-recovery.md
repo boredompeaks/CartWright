@@ -96,19 +96,21 @@ Restore into a new database. Never drop the current one.
       pg_restore --no-owner --no-privileges -d "${DATABASE_URL%/*}/$RESTORE_DB" /backups/cartwright-<stamp>.dump'
    ```
 
-   Each attempt creates a new database, so after a failure rerun the whole
+   Pick the `<stamp>` from before the incident: step 2's dump is now the
+   newest. Each attempt creates a new database, so after a failure rerun the whole
    block. Drop the leftovers once the incident is closed.
 
 4. Set `POSTGRES_DB` in `.env` to the name step 3 printed (or edit the database
    name in `DATABASE_URL` if you set it). If the dump predates a key rotation,
    also set the old `TOTP_ENCRYPTION_KEY`.
-5. `docker compose up -d`, then `dj showmigrations`; if any are unapplied, run
-   `bash scripts/release.sh`. Then `dj check` and `/health/`.
+5. `bash scripts/release.sh`: it migrates the restored database before it starts
+   the app and workers, so do not run `up -d` first. Then `dj check` and
+   `/health/`.
 
    UAT (`compose.uat.yml`): in step 3 use
    `docker compose -f docker-compose.yml -f compose.uat.yml run --no-deps ...`;
    in step 4 edit `DATABASE_URL`; in step 5 run `bash scripts/release-uat.sh`
-   instead of `up -d` and `release.sh`.
+   instead.
 6. Check the newest order, the customer count and the last audit event against
    what you expect, then reconcile (§3b).
 

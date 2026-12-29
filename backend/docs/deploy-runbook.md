@@ -268,7 +268,8 @@ undo them.
 ```sh
 cd /srv/cartwright-store
 git fetch --prune origin
-git ls-tree --name-only <known-good-sha> backend/<app>/migrations/   # <previous> is the last one
+git ls-tree --name-only <known-good-sha> backend/<app>/migrations/
+# <previous>: the last numbered migration file listed, without .py
 docker compose run --rm -T backend python manage.py migrate <app> <previous> --plan
 docker compose stop backend worker beat
 docker compose run --rm -T -e PGOPTIONS='-c statement_timeout=0' backend python manage.py migrate <app> <previous>
