@@ -1,6 +1,7 @@
 """Email links apply only to accounts awaiting their first verification."""
 
 import threading
+import time
 import unittest
 
 from django.contrib.auth.models import Group, User
@@ -56,6 +57,16 @@ def set_active(user, value):
 
 def is_active(user):
     return User.objects.get(pk=user.pk).is_active
+
+
+def blocked_on_a_lock(thread):
+    with connection.cursor() as cursor:
+        while thread.is_alive():
+            cursor.execute("SELECT 1 FROM pg_locks WHERE NOT granted")
+            if cursor.fetchone():
+                return True
+            time.sleep(0.01)
+    return False
 
 
 @tag("accounts")
@@ -184,8 +195,8 @@ class VerificationRowLockTests(TransactionTestCase):
             set_active(user, True)
             set_active(user, False)
             thread.start()
-            thread.join(timeout=2)
-            self.assertTrue(thread.is_alive(), "verification did not wait")
+            # Commit as soon as the thread blocks, well inside lock_timeout.
+            self.assertTrue(blocked_on_a_lock(thread), "verification did not wait")
         thread.join(timeout=10)
         self.assertEqual(outcome, [False])
         self.assertFalse(is_active(user))
