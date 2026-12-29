@@ -17,7 +17,7 @@ from backoffice.models import StaffPreference
 from backoffice.nav import NAV_GROUPS
 from cart.models import Cart
 from common.roles import ROLE_SUPPORT
-from ops.models import SiteSettings
+from ops.models import InvoiceSettings, SiteSettings
 from orders.models import OrderStatusEvent, OrderTaxLine
 from shipping.models import ShipmentEvent, ShippingProvider, ShippingRate
 from tax.models import TaxPolicy, TaxRate
@@ -181,11 +181,14 @@ class NavGroupingTests(TestCase):
         self.assertLess(shipping.index(ShippingRate), shipping.index(ShippingProvider))
         self.assertNotIn(ShippingProvider, models_in(app_list, "advanced"))
 
-    def test_tax_models_sit_under_settings_after_site_settings(self):
+    def test_store_invoice_and_tax_models_sit_under_settings(self):
         app_list = self.client.get("/admin/").context["app_list"]
 
         settings_models = models_in(app_list, "settings")
-        self.assertEqual(settings_models, [SiteSettings, TaxPolicy, TaxRate])
+        self.assertEqual(
+            settings_models, [SiteSettings, InvoiceSettings, TaxPolicy, TaxRate]
+        )
+        self.assertNotIn(InvoiceSettings, models_in(app_list, "advanced"))
         self.assertNotIn(TaxPolicy, models_in(app_list, "advanced"))
         self.assertNotIn(TaxRate, models_in(app_list, "advanced"))
 

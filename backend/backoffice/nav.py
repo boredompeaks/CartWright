@@ -37,7 +37,12 @@ NAV_GROUPS = (
     (
         "settings",
         "Settings",
-        ("ops.sitesettings", "tax.taxpolicy", "tax.taxrate"),
+        (
+            "ops.sitesettings",
+            "ops.invoicesettings",
+            "tax.taxpolicy",
+            "tax.taxrate",
+        ),
     ),
     (
         "advanced",
