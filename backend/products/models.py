@@ -915,7 +915,9 @@ class ProductVariant(models.Model):
         blank=True,
         related_name="variants",
     )
+    # Keeps the old column name so pre-cutover code still reads and writes it.
     legacy_image = models.ImageField(
+        db_column="image",
         upload_to="products/variants/",
         blank=True,
         null=True,

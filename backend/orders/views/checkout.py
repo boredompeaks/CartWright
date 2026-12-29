@@ -717,31 +717,21 @@ def _canonical_guest_email(body):
 
 
 def _public_unit_price(product, variant=None):
-    """The price charged for one cart line.
+    """The price charged for one cart line, or None if it is not sellable.
 
     task: T-20261206-002; #108/#130 slice E
-    A line naming a variant is charged that variant's own price — what
-    the catalogue shows for the bought variant — never the legacy
-    ``Product.price`` column and never another variant's minimum. A
-    legacy line reads the same active-variant minimum as
-    ``ProductSerializer.get_price``. A product with no variant row at all
-    is the pre-variant legacy shape and keeps its column price; a variant
-    (or product) whose rows expose no price has no public price and is
-    not sellable.
+    A line naming a variant is charged that variant's own price. An unnamed
+    line reads the same active-variant minimum as
+    ``ProductSerializer.get_price``. No variant row, or no positive price,
+    means no public price: the line is refused, never charged 0.
     """
     if variant is not None:
-        return variant.price
-    variants = list(product.variants.all())
-    prices = [
-        variant.price
-        for variant in variants
-        if variant.is_active and variant.price is not None
-    ]
-    if prices:
-        return min(prices)
-    if not variants:
-        return product.price
-    return None
+        prices = [variant.price]
+    else:
+        prices = [row.price for row in product.variants.all() if row.is_active]
+    return min(
+        (price for price in prices if price is not None and price > 0), default=None
+    )
 
 
 def _resolve_line_variant(cart_item):
@@ -859,14 +849,13 @@ def _scan_cart_lines(cart_items):
             delisted.append(product)
             continue
 
-        # Advisory on-hand for the bought variant (post-flip authority);
-        # the legacy column only for a variant-less product.
-        if resolved_variant is not None:
-            on_hand = resolved_variant.stock
-        elif ambiguous:
-            on_hand = product.sellable_stock()
-        else:
-            on_hand = product.stock
+        # Advisory on-hand: the bought variant, or the active sum for an
+        # ambiguous line (refused below on cart shape).
+        on_hand = (
+            resolved_variant.stock
+            if resolved_variant is not None
+            else product.sellable_stock()
+        )
         if cart_item.quantity > on_hand:
             unavailable.append(
                 {

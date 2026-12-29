@@ -18,6 +18,7 @@ from common import totp
 from orders.management.commands import seed_e2e
 from orders.models import Coupon, Order, OrderItem
 from products.models import Product
+from products.serializers import ProductSerializer
 from shipping.lifecycle import sync_order_status
 from shipping.models import (
     Shipment,
@@ -114,16 +115,16 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
 
         marj = Product.objects.get(slug="marj")
         self.assertEqual(marj.name, "Marj")
-        self.assertEqual(marj.price, Decimal("2499.00"))
-        self.assertEqual(marj.size, 50)
-        self.assertEqual(marj.stock, 50)
+        shown = ProductSerializer(marj).data
+        self.assertEqual((shown["price"], shown["stock"]), ("2499.00", 50))
+        self.assertEqual(marj.variants.get().size_value, Decimal("50"))
         self.assertEqual(marj.category, "floral")
         self.assertTrue(marj.is_active)
         oud = Product.objects.get(slug="oud-noir")
         self.assertEqual(oud.name, "Oud Noir")
-        self.assertEqual(oud.price, Decimal("4999.00"))
-        self.assertEqual(oud.size, 100)
-        self.assertEqual(oud.stock, 20)
+        shown = ProductSerializer(oud).data
+        self.assertEqual((shown["price"], shown["stock"]), ("4999.00", 20))
+        self.assertEqual(oud.variants.get().size_value, Decimal("100"))
         self.assertEqual(oud.category, "woody")
         self.assertTrue(oud.is_active)
 

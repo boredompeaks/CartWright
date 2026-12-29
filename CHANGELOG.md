@@ -5,7 +5,7 @@ All notable changes to Cartwright are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The per-task engineering ledger is
 `backend/docs/changes.md`; `RELEASING.md` describes the release process.
 
-## [0.2.0] - 2026-12-27
+## [Unreleased]
 
 ### Added
 
@@ -26,7 +26,7 @@ All notable changes to Cartwright are recorded here. The format follows
 - chore(api): the legacy `/api/...` mount is gone, so its `Deprecation`/`Sunset` headers and migration census log are removed with it; the already-emailed restock-unsubscribe alias and the refresh cookie's `/api/` path stay (#79).
 - **Breaking — product/variant cutover:** the product write API now rejects product-level `price`, `stock`, `size`, `weight_grams`, `image`, `tax_code`, `hsn_code` and any unknown top-level key with 400; `variants` is required on product create; nested variant writes reject unknown keys and variant tax fields with 400; variant images must be a `ProductImage` belonging to the product. Product reads drop `size` and derive price/stock strictly from active variants (no legacy column fallback). Variant reads add `weight_grams` and expose the variant image URL. Variant tax fields are removed from the admin and API (the product owns tax; columns stay deprecated).
 - **Breaking — product CSV export:** `ProductAdmin.export_csv` now emits one row per variant with the header `product_id,product_name,product_slug,product_category,product_is_active,variant_id,variant_name,variant_sku,variant_price,variant_stock,variant_size_value,variant_size_unit,variant_weight_grams,variant_is_active,created_at`, with `created_at` formatted in the store timezone as ISO with offset.
-- chore(products): the product-level `price`/`stock`/`size`/`weight_grams` columns are kept as deprecated frozen columns for money-path fallbacks (never dropped), and a variant-authority cutover migration (reversible, idempotent, chunked) backfills a default variant for variantless products and moves legacy variant image references into the pool.
+- chore(products): the product-level `price`/`stock`/`size`/`weight_grams` columns are kept as deprecated frozen columns (never dropped). A reversible, rerunnable migration backfills a default variant for variantless products and pools variant images. A product with no variant or no positive price is refused at checkout. After old instances stop (and after a code rollback) run `manage.py backfill_variants`.
 - chore(admin): `_GstFieldsMixin`/GST-regime field gating is removed; product `tax_code`/`hsn_code` are shown for every tax regime and `hsn_code` is labelled "HSN code" (not "(GST)").
 
 ## [0.1.0] - 2026-12-13

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Cartwright API
-  version: 0.2.0
+  version: 0.1.0
   description: 'Cartwright headless commerce core -- storefront, accounts, admin operations
     and the payment/carrier webhooks, under /api/v1/. Money travels as decimal JSON
     values (minor units exist only at the payment gateway). Every error response uses

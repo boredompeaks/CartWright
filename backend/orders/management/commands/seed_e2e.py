@@ -63,7 +63,7 @@ from orders.views.checkout import (
     ORDER_NUMBER_ATTEMPTS,
     _generate_order_number,
 )
-from products.models import Product
+from products.models import Product, ProductVariant
 from shipping.models import (
     Shipment,
     ShippingMethod,
@@ -476,10 +476,18 @@ def _seed_products():
             defaults={
                 "name": row["name"],
                 "description": row["description"],
-                "price": row["price"],
-                "size": row["size"],
-                "stock": row["stock"],
                 "category": row["category"],
+                "is_active": True,
+            },
+        )
+        ProductVariant.objects.update_or_create(
+            product=product,
+            name="Default",
+            defaults={
+                "price": row["price"],
+                "stock": row["stock"],
+                "size_value": row["size"],
+                "size_unit": "ml",
                 "is_active": True,
             },
         )
@@ -565,8 +573,9 @@ def _seed_orders(user, product_by_slug, method_by_code, rows=TEST_ORDERS):
     seeded = {}
     for row in rows:
         product = product_by_slug[row["item_slug"]]
+        variant = product.variants.get(name="Default")
         quantity = row["item_quantity"]
-        merchandise_total = product.price * quantity
+        merchandise_total = variant.price * quantity
         # payment/fulfilment dimensions come from the machine's own mapping, so
         # a "confirmed" order carries the captured payment the shipped
         # precondition requires and a "delivered" one is fulfilled -- a seed row
@@ -597,10 +606,11 @@ def _seed_orders(user, product_by_slug, method_by_code, rows=TEST_ORDERS):
             order=order,
             product=product,
             defaults={
+                "variant": variant,
                 "product_name": product.name,
                 "variant_name": product.name,
                 "sku": "",
-                "price": product.price,
+                "price": variant.price,
                 "quantity": quantity,
                 "subtotal": merchandise_total,
                 "currency": "INR",
@@ -823,9 +833,11 @@ class Command(BaseCommand):
         )
         write("  products:")
         for product in summary["products"]:
+            variant = product.variants.get(name="Default")
             write(
-                f"    {product.slug}: {product.name}, {product.price} INR, "
-                f"{product.size} ml, stock {product.stock}, {product.category}"
+                f"    {product.slug}: {product.name}, {variant.price} INR, "
+                f"{variant.size_value:.0f} ml, stock {variant.stock}, "
+                f"{product.category}"
             )
         write("  coupons:")
         for coupon in summary["coupons"]:

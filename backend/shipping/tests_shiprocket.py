@@ -2349,6 +2349,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             category="attar",
             stock=10,
         )
+        product.variants.create(name="Default", price=Decimal("500.00"), stock=10)
         cart = Cart.objects.create(user=buyer)
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         payload = {

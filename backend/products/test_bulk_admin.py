@@ -170,7 +170,12 @@ class BulkPriceApiTests(ApiTestCase):
         self.catmgr = _role_user(ROLE_CATALOGUE, "bulk-price-cat")
         self.invmgr = _role_user(ROLE_INVENTORY, "bulk-price-inv")
         self.admin_user = _role_user(ROLE_ADMIN, "bulk-price-admin")
-        self.legacy = _bare_product("price-legacy", price="10.00", name="Legacy Oud")
+        # A migrated pre-variant product: one "Default" variant.
+        self.legacy = _variant_product(
+            "price-legacy",
+            [{"name": "Default", "sku": "price-legacy-d", "price": Decimal("10.00")}],
+            name="Legacy Oud",
+        )
         self.sole = _variant_product(
             "price-sole",
             [
@@ -214,6 +219,9 @@ class BulkPriceApiTests(ApiTestCase):
         self.multi_variants = list(self.multi.variants.order_by("id"))
         self.client.force_authenticate(self.catmgr)
 
+    def _legacy_price(self):
+        return self.legacy.variants.get().price
+
     def _post(self, items, client=None):
         client = client or self.client
         return client.post(self.URL, {"items": items}, format="json")
@@ -235,9 +243,8 @@ class BulkPriceApiTests(ApiTestCase):
                 ]
             },
         )
-        self.legacy.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("12.34"))
-        self.assertEqual(self.legacy.variants.count(), 0)
+        self.assertEqual(self._legacy_price(), Decimal("12.34"))
+        self.assertEqual(self.legacy.variants.count(), 1)
         self.sole.refresh_from_db()
         self.assertEqual(self.sole.price, Decimal("5.00"))
         self.assertEqual(self.sole.variant_min_price, Decimal("7.50"))
@@ -259,9 +266,8 @@ class BulkPriceApiTests(ApiTestCase):
             res.data["error"],
             "items[1].price: Ensure this value is greater than or equal to 0.",
         )
-        self.legacy.refresh_from_db()
         self.sole_variant.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("10.00"))
+        self.assertEqual(self._legacy_price(), Decimal("10.00"))
         self.assertEqual(self.sole_variant.price, Decimal("5.00"))
         self.assertEqual(LogEntry.objects.count(), 0)
 
@@ -272,9 +278,8 @@ class BulkPriceApiTests(ApiTestCase):
             ]
         )
         self.assertEqual(res.status_code, 200, res.data)
-        self.legacy.refresh_from_db()
         self.sole_variant.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("0.00"))
+        self.assertEqual(self._legacy_price(), Decimal("0.00"))
         self.assertEqual(self.sole_variant.price, Decimal("7.50"))
 
     def test_rejected_price_item_leaves_every_target_unchanged(self):
@@ -288,8 +293,7 @@ class BulkPriceApiTests(ApiTestCase):
         self.assertEqual(
             res.data["error"], "items[1].price: A valid number is required."
         )
-        self.legacy.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("10.00"))
+        self.assertEqual(self._legacy_price(), Decimal("10.00"))
         self.sole_variant.refresh_from_db()
         self.assertEqual(self.sole_variant.price, Decimal("5.00"))
         self.assertEqual(LogEntry.objects.count(), 0)
@@ -308,8 +312,7 @@ class BulkPriceApiTests(ApiTestCase):
             "items[1].price: Price can only be set directly when the product has "
             "exactly one active variant; set variant prices instead.",
         )
-        self.legacy.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("10.00"))
+        self.assertEqual(self._legacy_price(), Decimal("10.00"))
         for variant in self.multi_variants:
             variant.refresh_from_db()
         self.assertEqual(
@@ -342,8 +345,7 @@ class BulkPriceApiTests(ApiTestCase):
                 res = self._post(items)
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(res.data["error"], expected)
-        self.legacy.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("10.00"))
+        self.assertEqual(self._legacy_price(), Decimal("10.00"))
         self.assertEqual(LogEntry.objects.count(), 0)
 
     def test_oversized_batch_is_400_and_writes_nothing(self):
@@ -351,14 +353,13 @@ class BulkPriceApiTests(ApiTestCase):
         res = self._post(items)
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "items must contain at most 100 entries")
-        self.legacy.refresh_from_db()
-        self.assertEqual(self.legacy.price, Decimal("10.00"))
+        self.assertEqual(self._legacy_price(), Decimal("10.00"))
 
     def test_batch_at_the_limit_is_accepted(self):
         products = [
-            _bare_product(
+            _variant_product(
                 f"price-limit-{index}",
-                price="1.00",
+                [{"name": "D", "sku": f"limit-{index}", "price": Decimal("1.00")}],
                 name=f"Limit {index}",
             )
             for index in range(100)
@@ -373,7 +374,7 @@ class BulkPriceApiTests(ApiTestCase):
         )
         self.assertEqual(
             set(
-                Product.objects.filter(pk__in=[p.pk for p in products]).values_list(
+                ProductVariant.objects.filter(product__in=products).values_list(
                     "price", flat=True
                 )
             ),

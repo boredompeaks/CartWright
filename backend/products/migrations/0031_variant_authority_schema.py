@@ -1,7 +1,7 @@
 # Variant authority cutover — schema.
 #
-# ProductVariant.image (ImageField) is renamed to legacy_image (frozen
-# deprecated column) and a new ProductVariant.image ForeignKey points at the
+# ProductVariant.image (ImageField) becomes legacy_image in model state only:
+# the column stays ``image`` so old code works during rollout and rollback. A new ProductVariant.image ForeignKey points at the
 # product's ProductImage pool (nullable, SET_NULL). Product.price / Product.size
 # get inert defaults so the product write surface can stop accepting legacy
 # columns while the columns stay in the database for the money-path fallbacks
@@ -16,6 +16,8 @@ from decimal import Decimal
 
 import django.db.models.deletion
 from django.db import migrations, models
+
+import products.models
 
 
 class Migration(migrations.Migration):
@@ -36,10 +38,25 @@ class Migration(migrations.Migration):
             name="size",
             field=models.PositiveBigIntegerField(default=0),
         ),
-        migrations.RenameField(
-            model_name="productvariant",
-            old_name="image",
-            new_name="legacy_image",
+        migrations.SeparateDatabaseAndState(
+            state_operations=[
+                migrations.RenameField(
+                    model_name="productvariant",
+                    old_name="image",
+                    new_name="legacy_image",
+                ),
+                migrations.AlterField(
+                    model_name="productvariant",
+                    name="legacy_image",
+                    field=models.ImageField(
+                        blank=True,
+                        db_column="image",
+                        null=True,
+                        upload_to="products/variants/",
+                        validators=[products.models.validate_image_size],
+                    ),
+                ),
+            ],
         ),
         migrations.AddField(
             model_name="productvariant",

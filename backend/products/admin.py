@@ -370,16 +370,25 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
                 and "images-TOTAL_FORMS" not in request.POST
             ):
                 continue
-            # Same compat shim for the variant inline: an old POST that never
-            # rendered the variant management keys is treated as "no variant
-            # changes" instead of failing the product form.
+            # Same compat shim for the variant inline, on change only: an add
+            # must never skip it, or the product is saved with nothing to sell.
             if (
                 isinstance(inline, ProductVariantInline)
+                and obj is not None
                 and request.method == "POST"
                 and "variants-TOTAL_FORMS" not in request.POST
             ):
                 continue
             yield formset, inline
+
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        if request.method != "POST":
+            return super().changeform_view(request, object_id, form_url, extra_context)
+        with transaction.atomic():
+            # Saving locks the product before the variant inline asks for this;
+            # taken here first to match every other catalogue writer.
+            lock_catalogue_aggregates()
+            return super().changeform_view(request, object_id, form_url, extra_context)
 
     @property
     def inline_stock_capability(self):

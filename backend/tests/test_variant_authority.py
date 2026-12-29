@@ -721,7 +721,9 @@ class VariantCutoverMigrationTests(TransactionTestCase):
             self.assertEqual(
                 variant.image.image.name, "products/variants/old-photo.png"
             )
-            self.assertEqual(variant.legacy_image, "")
+            self.assertEqual(
+                variant.legacy_image.name, "products/variants/old-photo.png"
+            )
 
             # Idempotent forward: a second run creates no duplicate rows.
             module = importlib.import_module(

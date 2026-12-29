@@ -309,7 +309,7 @@ class MixedCartShapeTests(ApiTestCase):
         # line for one product must not refuse a variant line for another.
         cart = self._account_cart()
         legacy = self._zero_variant_product()
-        self.assertEqual(legacy.variants.count(), 0)
+        sole = legacy.variants.create(name="Default", price=Decimal("15.00"), stock=3)
         CartItem.objects.create(cart=cart, product=legacy, quantity=2)
         CartItem.objects.create(
             cart=cart, product=self.product, variant=self.variant, quantity=1
@@ -319,7 +319,7 @@ class MixedCartShapeTests(ApiTestCase):
         self.assertEqual(placed.status_code, 201, placed.data)
         order = Order.objects.get(pk=placed.data["id"])
         legacy_item = order.items.get(product=legacy)
-        self.assertIsNone(legacy_item.variant_id)
+        self.assertEqual(legacy_item.variant_id, sole.id)
         self.assertEqual(legacy_item.price, Decimal("15.00"))
         self.assertEqual(legacy_item.sku, "")
         self.assertEqual(legacy_item.quantity, 2)
@@ -336,12 +336,12 @@ class MixedCartShapeTests(ApiTestCase):
         }
         self.assertEqual(
             holds,
-            {(legacy.id, None): 2, (self.product.id, self.variant.id): 1},
+            {(legacy.id, sole.id): 2, (self.product.id, self.variant.id): 1},
         )
         # Checkout mints holds only; on-hand moves at capture.
-        legacy.refresh_from_db()
+        sole.refresh_from_db()
         self.variant.refresh_from_db()
-        self.assertEqual(legacy.stock, 3)
+        self.assertEqual(sole.stock, 3)
         self.assertEqual(self.variant.stock, 10)
 
     def test_cross_product_legacy_ats_still_gates_with_variant_line_present(self):
@@ -350,6 +350,7 @@ class MixedCartShapeTests(ApiTestCase):
         # though the variant line beside it is fully available.
         cart = self._account_cart()
         legacy = self._zero_variant_product()
+        legacy.variants.create(name="Default", price=Decimal("15.00"), stock=3)
         Product.objects.filter(pk=legacy.pk).update(safety_stock=2)
         CartItem.objects.create(cart=cart, product=legacy, quantity=2)
         CartItem.objects.create(
@@ -1243,7 +1244,7 @@ class MutationPinRound2Tests(ApiTestCase):
         self.assertEqual(caught.exception.requested, 1)
         self.assertEqual(caught.exception.available, 0)
 
-    def test_bare_product_checkout_stays_legacy(self):
+    def test_bare_product_checkout_is_refused(self):
         bare = Product.objects.create(
             name="Bare Checkout",
             description="d",
@@ -1258,10 +1259,8 @@ class MutationPinRound2Tests(ApiTestCase):
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=bare, quantity=1)
         placed = self.checkout()
-        self.assertEqual(placed.status_code, 201, placed.data)
-        item = OrderItem.objects.get(order_id=placed.data["id"])
-        self.assertIsNone(item.variant_id)
-        self.assertEqual(item.price, Decimal("10.00"))
+        self.assertEqual(placed.status_code, 400, placed.data)
+        self.assertFalse(OrderItem.objects.exists())
 
     def test_order_lines_distinguish_variants_and_are_order_independent(self):
         from orders.views.checkout import _order_lines

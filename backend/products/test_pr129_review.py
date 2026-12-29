@@ -5,6 +5,7 @@ from django.test import tag
 
 from common.roles import ROLE_CATALOGUE, sync_role_groups
 from common.testing import ApiTestCase
+from orders.models import Order
 from products.models import Product, StockMovement
 from products.views import _catalogue_queryset
 
@@ -90,7 +91,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
         self.assertIsNone(prices[self.product.slug])
         self.assertEqual(prices[variant_product.slug], Decimal("9.00"))
 
-    def test_cart_and_checkout_agree_with_the_legacy_columns(self):
+    def test_cart_and_checkout_refuse_a_variantless_product(self):
         self.make_user("legacy-buyer")
         self.api_login("legacy-buyer")
 
@@ -99,20 +100,15 @@ class VariantlessLegacyReadTests(ApiTestCase):
 
         self.assertEqual(cart.status_code, 200, cart.data)
         line = cart.data["items"][0]
-        # The nested product payload is strict variant authority; the untouched
-        # money path still prices/sells the cart line from the legacy fallback.
+        # Cart payload and money path agree: no variant, nothing to charge.
         self.assertIsNone(line["product"]["price"])
         self.assertEqual(line["product"]["stock"], 0)
         self.assertFalse(line["product"]["in_stock"])
 
         checkout = self.checkout()
 
-        self.assertEqual(checkout.status_code, 201, checkout.data)
-        item = checkout.data["items"][0]
-        self.assertEqual(item["product_name"], self.product.name)
-        self.assertEqual(item["price"], "12.34")
-        self.assertEqual(item["quantity"], 2)
-        self.assertEqual(item["subtotal"], "24.68")
+        self.assertEqual(checkout.status_code, 400, checkout.data)
+        self.assertFalse(Order.objects.exists())
 
 
 @tag("products")

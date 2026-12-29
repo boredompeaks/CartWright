@@ -1,6 +1,6 @@
 [project]
 name = "cartwright-backend"
-version = "0.2.0"
+version = "0.1.0"
 description = "Cartwright headless commerce core - Django/DRF backend"
 readme = "README.md"
 requires-python = ">=3.12"
