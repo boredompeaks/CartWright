@@ -16,6 +16,7 @@ from django.test import TransactionTestCase
 from common.testing import ApiTestCase
 from orders.checkout.cart_lines import public_unit_price
 from orders.models import Order, OrderItem
+from products import admin as products_admin
 from products import variant_backfill
 from products.models import Product, ProductImage, ProductVariant, StockMovement
 from shipping.lifecycle import _decrement_cod_sale_stock
@@ -214,8 +215,9 @@ class ProductAdminTests(ApiTestCase):
             save(instance, *args, **kwargs)
 
         with (
-            patch(
-                "products.admin.lock_catalogue_aggregates",
+            patch.object(
+                products_admin,
+                "lock_catalogue_aggregates",
                 lambda: calls.append("catalogue"),
             ),
             patch.object(Product, "save", recording_save),

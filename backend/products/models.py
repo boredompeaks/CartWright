@@ -154,7 +154,8 @@ def _stock_crossing(variants, target, stock, delta):
         after = sum(row.stock for row in variants if row.is_active)
         before = after - delta if target.is_active else after
     else:
-        after, before = stock, stock - delta
+        # A variant-less row is not for sale, so it never comes back in stock.
+        return -1 if stock == 0 < stock - delta else 0
     if after > 0 and before <= 0:
         return 1
     if after == 0 and before > 0:

@@ -1387,16 +1387,16 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
             follow=True,
         )
 
-    def _wait_until_row_locked(self, product):
+    def _wait_until_row_locked(self, row):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             try:
                 with transaction.atomic():
-                    Product.objects.select_for_update(nowait=True).get(pk=product.pk)
+                    type(row).objects.select_for_update(nowait=True).get(pk=row.pk)
             except OperationalError:
                 return
             time.sleep(0.01)
-        self.fail(f"product {product.pk} was never locked by the batch")
+        self.fail(f"{type(row).__name__} {row.pk} was never locked by the batch")
 
     def _wait_for_blocked_product_locks(self, count):
         deadline = time.monotonic() + 15
@@ -1429,15 +1429,26 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
             time.sleep(0.01)
         self.fail("no writer blocked on the catalogue advisory lock")
 
-    def _run_while_batch_blocked(self, start_batch, while_locked):
+    def _run_while_batch_blocked(self, start_batch, while_locked, variants=False):
         """Run a batch that locks `first` then blocks on `second`'s row lock.
 
         The returned ``while_locked(first, second)`` runs while the batch
-        transaction is open and holding the product row locks.
+        transaction is open and holding the product row locks. With
+        ``variants`` the batch blocks on `second`'s variant row instead, so it
+        also holds both products and `first`'s variant.
         """
         first = _bare_product("conc-first", stock=10, name="Conc First")
         second = _bare_product("conc-second", stock=10, name="Conc Second")
         self.assertLess(first.pk, second.pk)
+        held, contended = first, second
+        if variants:
+            held, contended = (
+                ProductVariant.objects.create(
+                    product=product, name="One", price=Decimal("10.00"), stock=10
+                )
+                for product in (first, second)
+            )
+            self.assertLess(held.pk, contended.pk)
         q_locked = threading.Event()
         release_q = threading.Event()
         blocker_errors = {}
@@ -1447,7 +1458,7 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
             close_old_connections()
             try:
                 with transaction.atomic():
-                    Product.objects.select_for_update().get(pk=second.pk)
+                    type(contended).objects.select_for_update().get(pk=contended.pk)
                     q_locked.set()
                     release_q.wait(timeout=30)
             except Exception as exc:  # pragma: no cover - surfaced below
@@ -1472,7 +1483,7 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
             batch_thread = threading.Thread(target=run_batch)
             batch_thread.start()
             try:
-                self._wait_until_row_locked(first)
+                self._wait_until_row_locked(held)
                 result = while_locked(first, second)
             finally:
                 release_q.set()
@@ -1508,6 +1519,7 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
                     cursor.execute("SET LOCAL lock_timeout = '1000ms'")
                 StockReservation.objects.create(
                     product=first,
+                    variant=first.variants.first(),
                     order=order,
                     quantity=1,
                     expires_at=timezone.now() + timedelta(minutes=5),
@@ -1794,15 +1806,13 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
             )
 
         first, second, outcome, response = self._run_while_batch_blocked(
-            start_batch, self._fk_insert_against
+            start_batch, self._fk_insert_against, variants=True
         )
         self.assertNotIn("error", outcome, outcome.get("error"))
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(StockReservation.objects.filter(product=first).count(), 1)
-        first.refresh_from_db()
-        second.refresh_from_db()
-        self.assertEqual(first.price, Decimal("8.00"))
-        self.assertEqual(second.price, Decimal("9.00"))
+        self.assertEqual(first.variants.get().price, Decimal("8.00"))
+        self.assertEqual(second.variants.get().price, Decimal("9.00"))
 
     def test_admin_bulk_adjust_key_share_commit_succeeds_while_batch_holds_rows(
         self,
@@ -1932,7 +1942,7 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
                     client.force_authenticate(user=User.objects.get(pk=self.catmgr.id))
                     writer["response"] = client.patch(
                         f"/api/v1/store/products/{first.slug}/",
-                        {"price": "6.00"},
+                        {"variants": [{"name": "One", "price": "6.00"}]},
                         format="json",
                     )
                 except Exception as exc:  # pragma: no cover - surfaced below
@@ -1945,14 +1955,12 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
             self._wait_for_blocked_advisory()
 
         first, second, _, response = self._run_while_batch_blocked(
-            start_batch, start_writer
+            start_batch, start_writer, variants=True
         )
         writer["thread"].join(timeout=30)
         self.assertFalse(writer["thread"].is_alive())
         self.assertNotIn("error", writer, writer.get("error"))
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(writer["response"].status_code, 200, writer["response"].data)
-        first.refresh_from_db()
-        second.refresh_from_db()
-        self.assertEqual(first.price, Decimal("6.00"))
-        self.assertEqual(second.price, Decimal("9.00"))
+        self.assertEqual(first.variants.get().price, Decimal("6.00"))
+        self.assertEqual(second.variants.get().price, Decimal("9.00"))

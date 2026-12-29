@@ -433,7 +433,7 @@ class CatalogueSearchBenchTests(ApiTestCase):
     def test_sku_case_is_measured_for_page_and_facets(self):
         with patch.object(statistics, "median", return_value=2.0):
             report = self._report(2)
-        for part, queries, ms in (("page", 2, "4.00"), ("facets", 5, "10.00")):
+        for part, queries, ms in (("page", 2, "4.00"), ("facets", 4, "8.00")):
             with self.subTest(part=part):
                 self.assertRegex(
                     report,

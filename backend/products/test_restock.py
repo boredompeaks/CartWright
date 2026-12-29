@@ -1337,6 +1337,28 @@ class RestockDurableTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 0)
         self.assertEqual(NotificationOutbox.objects.get().status, "dead")
 
+    def test_variantless_restock_starts_no_episode(self):
+        """A variant-less row cannot be bought, so no restock path may mail it."""
+        from decimal import Decimal
+
+        legacy = Product.objects.create(
+            name="Unsold Rose",
+            description="No variants yet.",
+            price=Decimal("10.00"),
+            size=50,
+            category="Floral",
+            stock=0,
+        )
+        RestockNotification.objects.create(user=self.buyer, product=legacy)
+        legacy.adjust_stock(None, 3, "restock")
+        legacy.refresh_from_db()
+        with transaction.atomic():
+            Product.bulk_adjust_stock(None, [(legacy, None, -3, "sale", "")], {})
+            Product.bulk_adjust_stock(None, [(legacy, None, 2, "restock", "")], {})
+        legacy.refresh_from_db()
+        self.assertEqual((legacy.stock, legacy.restock_cycle), (2, 0))
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+
     def test_serializer_first_variant_crossing_enqueues(self):
         """Variant-less legacy product at 0 gains its first variant at 5: that is a crossing, not a migration (no phantom exemption)."""
         from decimal import Decimal

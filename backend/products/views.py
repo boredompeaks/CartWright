@@ -73,9 +73,8 @@ from .serializers import (
 
 
 # task: T-20261206-001 — the catalogue is the on-sale products with an active
-# variant, plus legacy rows 0016 left without any variant. Those rows keep
-# selling from their product-level price/stock until the V8 cutover; a product
-# that does have variants still needs an active one to stay visible.
+# variant, plus variant-less rows, which are listed unpriced and not sold.
+# A product that does have variants needs an active one to stay visible.
 # #354: membership and the variant minimum come from the product columns kept
 # by ProductVariant writes, never from re-aggregating the variant table here.
 def _catalogue_queryset():
@@ -390,7 +389,11 @@ def _catalogue_payload(request):
         "created_at",
         "-created_at",
     ]
-    price_ordering = {"price": "from_price", "-price": "-from_price"}
+    # Unpriced rows sort last in both directions, on every backend.
+    price_ordering = {
+        "price": F("from_price").asc(nulls_last=True),
+        "-price": F("from_price").desc(nulls_last=True),
+    }
 
     # Facets read the filtered queryset before ordering/pagination.
     facets = _facets_for(products_data) if facets_requested else None

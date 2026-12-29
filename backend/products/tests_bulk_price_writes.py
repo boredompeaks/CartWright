@@ -560,14 +560,13 @@ class BulkPriceLockHoldTests(TransactionTestCase):
         ids = [product.pk for product in products]
         locks_held, probed = threading.Barrier(2), threading.Barrier(2)
         results = {}
-        serializer_class = products_views._ProductWriteSerializer
+        apply_prices = products_views._apply_bulk_prices
 
-        def park_once(*args, **kwargs):
-            if "parked" not in results:
-                results["parked"] = True
-                locks_held.wait(timeout=30)
-                probed.wait(timeout=30)
-            return serializer_class(*args, **kwargs)
+        def park_once(*args):
+            results["parked"] = True
+            locks_held.wait(timeout=30)
+            probed.wait(timeout=30)
+            return apply_prices(*args)
 
         def bulk():
             close_old_connections()
@@ -583,34 +582,39 @@ class BulkPriceLockHoldTests(TransactionTestCase):
             finally:
                 connection.close()
 
-        def lock_rows(**options):
+        def lock_rows(model, field, **options):
             list(
-                Product.objects.select_for_update(no_key=True, **options)
-                .filter(pk__in=ids)
+                model.objects.select_for_update(no_key=True, **options)
+                .filter(**{f"{field}__in": ids})
                 .order_by("id")
             )
+
+        def lock_as_capture():
+            lock_rows(Product, "pk")
+            lock_rows(ProductVariant, "product_id")
 
         def capture():
             close_old_connections()
             try:
                 locks_held.wait(timeout=30)
-                try:
-                    with transaction.atomic():
-                        lock_rows(nowait=True)
-                except Exception as exc:
-                    results["probe"] = type(exc).__name__
+                for model, field in ((Product, "pk"), (ProductVariant, "product_id")):
+                    try:
+                        with transaction.atomic():
+                            lock_rows(model, field, nowait=True)
+                    except Exception as exc:
+                        results[model.__name__] = type(exc).__name__
                 probed.wait(timeout=30)
                 with transaction.atomic():
                     with connection.cursor() as cursor:
                         cursor.execute("SET LOCAL lock_timeout = '3s'")
-                    lock_rows()
+                    lock_as_capture()
                 results["capture"] = "locked"
             except Exception as exc:
                 results["capture"] = str(exc)
             finally:
                 connection.close()
 
-        with mock.patch.object(products_views, "_ProductWriteSerializer", park_once):
+        with mock.patch.object(products_views, "_apply_bulk_prices", park_once):
             threads = [threading.Thread(target=t) for t in (bulk, capture)]
             for thread in threads:
                 thread.start()
@@ -621,7 +625,8 @@ class BulkPriceLockHoldTests(TransactionTestCase):
             results,
             {
                 "parked": True,
-                "probe": "OperationalError",
+                "Product": "OperationalError",
+                "ProductVariant": "OperationalError",
                 "bulk": 200,
                 "capture": "locked",
             },

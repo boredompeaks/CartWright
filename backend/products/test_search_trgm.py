@@ -370,10 +370,16 @@ class CatalogueSearchTrgmTests(ApiTestCase):
     # -- Pre-existing params stay compatible ----------------------------------
 
     def test_existing_filters_and_ordering_regressions(self):
+        # The variant-less row has no price, so it is last both ways.
         _res, ids = self._ids({"ordering": "price"})
         self.assertEqual(
             ids,
-            [self.p_legacy.id, self.p_rose.id, self.p_oud.id, self.p_jasmine.id],
+            [self.p_rose.id, self.p_oud.id, self.p_jasmine.id, self.p_legacy.id],
+        )
+        _res, ids = self._ids({"ordering": "-price"})
+        self.assertEqual(
+            ids,
+            [self.p_jasmine.id, self.p_oud.id, self.p_rose.id, self.p_legacy.id],
         )
         _res, ids = self._ids({"category": "floral", "min_price": "150"})
         self.assertEqual(ids, [self.p_jasmine.id])
