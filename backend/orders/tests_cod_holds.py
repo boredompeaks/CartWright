@@ -14,8 +14,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from common.testing import ApiSettings, ApiTestCase
+from orders.checkout.writer import mint_order_reservations
 from orders.models import Order, OrderItem
-from orders.views.checkout import _mint_order_reservations
 from products.models import (
     Product,
     ProductVariant,
@@ -275,14 +275,14 @@ class CodHoldTests(_Shop, ApiTestCase):
                 order.stock_reservations.update(
                     variant=variant, status=EXPIRED, expires_at=timezone.now()
                 )
-                _mint_order_reservations(order, lines, buyer)
+                mint_order_reservations(order, lines, buyer)
                 hold = order.stock_reservations.get()
                 self.assertEqual(
                     (hold.variant, hold.quantity, hold.status, hold.expires_at),
                     (self.variant, 1, HELD, StockReservation.ORDER_LIFETIME_EXPIRY),
                 )
         order.stock_reservations.all().delete()
-        _mint_order_reservations(order, lines, buyer)
+        mint_order_reservations(order, lines, buyer)
         hold = order.stock_reservations.get()
         self.assertEqual(
             (hold.owner, hold.variant, hold.quantity, hold.expires_at),
