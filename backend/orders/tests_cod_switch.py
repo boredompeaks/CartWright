@@ -16,8 +16,8 @@ from common import notifications
 from common.models import AuditEvent
 from common.roles import ROLE_SUPPORT
 from common.testing import ApiTestCase
+from orders.checkout import pricing as checkout_pricing
 from orders.models import Order, OrderStatusEvent
-from orders.views import checkout
 from products.models import ProductVariant, StockReservation
 from shipping.fake import FakeShippingAdapter
 from shipping.lifecycle import append_carrier_scan, book_shipment
@@ -112,7 +112,7 @@ class CodOffTests(_Shopper):
 
     def test_a_refused_cod_order_asks_no_carrier(self):
         self.seed_session_cart([(self.product, 1)])
-        with mock.patch.object(checkout, "adapter_shipping_amount") as carrier:
+        with mock.patch.object(checkout_pricing, "adapter_shipping_amount") as carrier:
             response = self.place(self.client, {})
         self.assertEqual(response.json(), REFUSAL)
         carrier.assert_not_called()
@@ -134,7 +134,9 @@ class CodOffTests(_Shopper):
         for who, client, _extra in self.shoppers():
             with self.subTest(who=who):
                 self.seed_session_cart([(self.product, 1)], client=client)
-                with mock.patch.object(checkout, "adapter_shipping_amount") as carrier:
+                with mock.patch.object(
+                    checkout_pricing, "adapter_shipping_amount"
+                ) as carrier:
                     response = client.get(ESTIMATE_URL, ESTIMATE)
                 self.assertEqual(response.status_code, 200, response.content)
                 self.assertIsNone(response.json()["cod"])

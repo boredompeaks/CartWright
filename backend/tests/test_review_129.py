@@ -24,8 +24,10 @@ from cart.models import CartItem
 from common.models import AuditEvent
 from common.testing import ApiTestCase
 from orders.access import guest_token, owns_order
+from orders.checkout import coupons as checkout_coupons
+from orders.checkout import pricing as checkout_pricing
+from orders.checkout import replay as checkout_replay
 from orders.models import Coupon, Order, OrderItem, PaymentEvent
-from orders.views import checkout as checkout_views
 from products.models import Product, StockReservation
 
 GUEST_EMAIL = "review-guest@example.com"
@@ -66,13 +68,15 @@ class ReviewGuestCredentialTests(ApiTestCase):
         request = self.request_with_token("")
         request.session = {}
         self.assertTrue(
-            checkout_views._guest_replay_proof(object(), request, account, None)
+            checkout_replay._guest_replay_proof(object(), request, account, None)
         )
         guest = Order(id=1, user=None, guest_token="guest-token")
-        self.assertFalse(checkout_views._guest_replay_proof(None, request, guest, None))
+        self.assertFalse(
+            checkout_replay._guest_replay_proof(None, request, guest, None)
+        )
         other_cart = SimpleNamespace(order_id=2)
         self.assertFalse(
-            checkout_views._guest_replay_proof(None, request, guest, other_cart)
+            checkout_replay._guest_replay_proof(None, request, guest, other_cart)
         )
 
 
@@ -119,7 +123,7 @@ class ReviewDerivedPriceTests(ApiTestCase):
             name="Review Mid Checkout Price", price="100.00", stock=10
         )
         self.seed_session_cart([(product, 1)])
-        original_price_delivery = checkout_views._price_delivery
+        original_price_delivery = checkout_pricing._price_delivery
 
         def price_delivery_changing_variant(*args, **kwargs):
             variant = product.variants.first()
@@ -128,7 +132,7 @@ class ReviewDerivedPriceTests(ApiTestCase):
             return original_price_delivery(*args, **kwargs)
 
         with patch.object(
-            checkout_views, "_price_delivery", price_delivery_changing_variant
+            checkout_pricing, "_price_delivery", price_delivery_changing_variant
         ):
             res = self.checkout()
 
@@ -162,7 +166,7 @@ class ReviewCouponSubtotalBoundaryTests(ApiTestCase):
         Product.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
 
     def validate(self, coupon, cart):
-        return checkout_views.validate_redeemable_coupon(coupon.code, cart)
+        return checkout_coupons.validate_redeemable_coupon(coupon.code, cart)
 
     def test_coupon_minimum_accepts_equality_and_rejects_a_shortfall(self):
         self.seed_session_cart([(self.product, 2)])
@@ -442,10 +446,10 @@ class ReviewKeyAdoptionTests(ApiTestCase):
         # Force the race both writers loaded a keyless row before either
         # commit; the conditional UPDATE, not the in-memory check, decides.
         with patch.object(Order, "refresh_from_db", lambda self, fields=None: None):
-            checkout_views._collapse_onto_duplicate(
+            checkout_replay.collapse_onto_duplicate(
                 stale_first, "review-adopt-1", None, owner
             )
-            checkout_views._collapse_onto_duplicate(
+            checkout_replay.collapse_onto_duplicate(
                 stale_second, "review-adopt-2", None, owner
             )
 

@@ -725,19 +725,18 @@ class ShippingCostAtomicityTests(ApiTestCase):
 
     def test_the_price_is_resolved_inside_the_atomic_block(self):
         observed = {}
-        # The spy has to replace the binding create_order actually resolves, in the checkout module's own
-        # globals; rebinding the name on the package facade would leave the view reading its own binding.
-        from orders.views import checkout as checkout_views
+        # Spy on the binding the pricing module resolves.
+        from orders.checkout import pricing as checkout_pricing
 
-        real_quote = checkout_views.quote_shipping
+        real_quote = checkout_pricing.quote_shipping
 
         def spy(**kwargs):
             observed["in_atomic_block"] = connection.in_atomic_block
             observed["lock_requested"] = kwargs.get("lock")
             return real_quote(**kwargs)
 
-        checkout_views.quote_shipping = spy
-        self.addCleanup(setattr, checkout_views, "quote_shipping", real_quote)
+        checkout_pricing.quote_shipping = spy
+        self.addCleanup(setattr, checkout_pricing, "quote_shipping", real_quote)
 
         self.seed_session_cart([(self.product, 1)])
         self.checkout()

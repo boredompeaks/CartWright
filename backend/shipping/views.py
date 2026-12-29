@@ -22,8 +22,8 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from config.openapi import ERROR_ENVELOPE_REF
+from orders.checkout.pricing import quote_cod_total
 from orders.serializers import money_string
-from orders.views.checkout import quote_cod_total
 
 from .lifecycle import append_carrier_scan
 from .models import Shipment
