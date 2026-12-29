@@ -9,6 +9,7 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Fixed
 
+- fix(accounts): track email verification separately from account status. Run migrations before the new code. Accounts registered while the previous release is still serving, or with no recorded sign-up, are activated by staff.
 - fix(orders): adding a coupon in Django admin saves it; editing one no longer overwrites a redemption committed during the save.
 
 ### Added
