@@ -37,7 +37,7 @@ def log_mutation(request, obj, event_type, action, source, changes=()):
         source=source,
     )
     if source == AuditEvent.Source.ADMIN:
-        # #186: tell the admin mirror (common.admin) a structured twin for
+        # Tell the admin mirror (common.admin) a structured twin for
         # this object exists in this request, so Django's own log_change
         # does not add a second page row. Server-side registry only —
         # never dedup on the caller-supplied request id.

@@ -114,7 +114,7 @@ class Command(BaseCommand):
 
         result = None
         if not options.get("status_only"):
-            # Issue #110 R2: replay durable intents first so a failed enqueue
+            # Replay durable intents first so a failed enqueue
             # at a money site lands in the outbox before this pass sends.
             # The post-drain hooks run in a finally: a failing drain is exactly
             # when its backlog/degraded alert matters, and each hook is

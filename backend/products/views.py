@@ -85,7 +85,7 @@ from .serializers import (
 # task: T-20261206-001 — the catalogue is the on-sale products with an active
 # variant, plus variant-less rows, which are listed unpriced and not sold.
 # A product that does have variants needs an active one to stay visible.
-# #354: membership and the variant minimum come from the product columns kept
+# Membership and the variant minimum come from the product columns kept
 # by ProductVariant writes, never from re-aggregating the variant table here.
 def _catalogue_queryset():
     # Strict variant authority: the from-price is always the active-variant

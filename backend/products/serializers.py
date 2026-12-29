@@ -617,7 +617,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                     product, variant=None, delta=delta, stock_after=target_stock
                 )
                 if target_stock > 0 and current_stock <= 0:
-                    # New back-in-stock episode (#241): bump the cycle the
+                    # New back-in-stock episode: bump the cycle the
                     # durable enqueue keys on, atomically (a variant-less
                     # product holds no variant locks to serialize this).
                     Product.objects.filter(pk=product.pk).update(

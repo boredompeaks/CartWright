@@ -1340,7 +1340,7 @@ def _body_value(request, key):
 
 
 # A staff admin who can reset that account's password could otherwise attach a
-# device they control (#109); an authenticated superuser session keeps the normal path.
+# device they control; an authenticated superuser session keeps the normal path.
 MFA_SUPERUSER_BOOTSTRAP_REFUSED = (
     "Superuser accounts cannot be enrolled with a password alone."
 )

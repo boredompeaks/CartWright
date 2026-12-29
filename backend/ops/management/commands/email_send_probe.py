@@ -110,7 +110,7 @@ class Command(BaseCommand):
         self.stdout.write(
             f"probe accepted by the server for {len(recipients)} recipient(s). "
             "Accepted is not delivered: check each recipient's inbox AND spam "
-            "folder, then the SPF/DKIM/DMARC section of docs/deploy-runbook.md."
+            'folder, then "Email delivery verification" in docs/deploy-runbook.md.'
         )
 
     def _recipients(self, requested, allowlist):

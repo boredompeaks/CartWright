@@ -1,6 +1,6 @@
 """Shared test infrastructure for the whole suite.
 
-Security rules enforced here (per docs/conventions.md and docs/test-gaps.md):
+Security rules enforced here (per docs/conventions.md):
 
 - Tests must never hit the network. The Razorpay client is always mocked
   (``razorpay_mock``) and the settings are pointed at throwaway dummy keys so
@@ -45,7 +45,7 @@ TEST_RAZORPAY_KEY_ID = "rzp_test_TESTINGONLYDO NOTUSE"
 TEST_RAZORPAY_KEY_SECRET = "TESTINGONLYSECRET-DO-NOT-USE"
 # Fixture TOTP secret (the RFC 6238 vector key, recognizably not a real
 # credential): api_login enrolls it for privileged users so the suite's
-# staff logins keep working under mandatory MFA (SPEC-17-05) without every
+# staff logins keep working under mandatory MFA without every
 # fixture growing device-setup code.
 TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 # Test uploads must never land in the developer's real media/ directory.
@@ -97,7 +97,7 @@ class ApiTestCase(TestCase):
         )
 
     def make_staff(self, username="staff", password="S3cure-Passphrase!"):
-        # SPEC-6-03c: API write authority flows from the roles map, so the
+        # API write authority flows from the roles map, so the
         # shared staff fixture holds the admin role — the role-map equivalent
         # of the legacy blanket is_staff authority it replaces.
         user = User.objects.create_user(

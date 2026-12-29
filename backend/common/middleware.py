@@ -57,7 +57,7 @@ def current_request_id(default=""):
 # model label, object_id as str); value = (seen_at, frozenset of normalized
 # covered field names). Deliberately NOT keyed on the request id:
 # X-Request-ID is caller-supplied, so keying dedup on it would let a staff
-# user suppress their own later audit rows by reusing a header (#186/Strix).
+# user suppress their own later audit rows by reusing a header.
 _admin_audit_twins: ContextVar[dict[tuple, tuple] | None] = ContextVar(
     "admin_audit_twins", default=None
 )

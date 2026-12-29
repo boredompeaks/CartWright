@@ -4260,21 +4260,12 @@ components:
       description: |-
         Login serializer with mandatory TOTP for the MFA population (SPEC-17-05).
 
-        BACKEND_REQUESTS.md defines no MFA contract, so the simpler
-        single-request shape is used and declared: the population
-        :func:`common.permissions.requires_mfa` names (PRISTINE-13b: superusers,
-        ``staff.manage`` holders, and every role holding a capability that moves
-        money, reaches customer PII or changes stock) must include a valid
-        ``totp`` code in the login body; everyone else is untouched. Failures
-        raise after ``super().validate()`` has accepted the password, so
-        LoginView's existing rejection path audits them as AUTH_LOGIN_FAILED and
-        no tokens are ever minted without the second factor. Rollout: a required
-        user with no confirmed device is blocked at login (mandatory means
-        mandatory) with the enrollment path named in the message.
-
-        A device the user explicitly trusted skips the challenge
-        (:func:`accounts.mfa_trust.is_trusted_device`); otherwise the code goes
-        through :meth:`TOTPDevice.consume_code`.
+        Users :func:`common.permissions.requires_mfa` names must send a valid
+        ``totp`` code in the login body; everyone else is unaffected. The check runs
+        after the password is accepted, so a failure is audited as
+        AUTH_LOGIN_FAILED and mints no tokens. A required user with no confirmed
+        device is blocked, with the enrollment path in the message. A trusted device
+        (:func:`accounts.mfa_trust.is_trusted_device`) skips the challenge.
       properties:
         totp:
           type: string

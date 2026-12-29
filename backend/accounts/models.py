@@ -62,7 +62,7 @@ class TOTPDevice(models.Model):
         One conditional UPDATE, so concurrent callers cannot both succeed;
         returns True only for the caller that advanced it.
         """
-        # #61: no secret=self.secret — Fernet get_prep_value re-encrypts, so
+        # No secret=self.secret — Fernet get_prep_value re-encrypts, so
         # exact-secret lookup never matches; rotation resets the watermark.
         updated = (
             type(self)

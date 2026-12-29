@@ -364,7 +364,7 @@ class NotificationIntent(models.Model):
     )
     dedup_key = models.TextField(unique=True)
     # Persisted and forwarded to the outbox enqueue on every attempt, so two
-    # equal-value notifications for one order stay distinct (Devin #194).
+    # equal-value notifications for one order stay distinct.
     occurrence = models.TextField(null=True, blank=True)
     payload = models.JSONField(default=dict, blank=True)
     status = models.CharField(

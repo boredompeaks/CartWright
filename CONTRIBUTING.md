@@ -65,8 +65,7 @@ python scripts/changelog_figures.py check --base <base-sha>
 
 `doc_claims` is stdlib-only. The nightly `doc-claims-nightly` workflow repeats
 it over the whole corpus and also trends comment/doc volume. The ledgers live in
-`backend/docs/`: `spec-run-state.md` (status and certified-floor index), `run/`
-(per-section evidence files), `changes.md` (append-only, one row per task) and
+`backend/docs/`: `changes.md` (append-only, one row per task) and
 `conventions.md`.
 
 ## Branches and pull requests

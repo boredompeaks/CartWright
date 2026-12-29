@@ -114,9 +114,9 @@ Commercial licensing: Uzair Malkani, biochem1981@gmail.com.
 | [`backend/docs/runbook-incident-recovery.md`](backend/docs/runbook-incident-recovery.md) | incidents |
 | [`monitoring/README.md`](monitoring/README.md) | optional monitoring stack |
 | [`cli/README.md`](cli/README.md) | launcher for published images |
+| [`backend/docs/README.md`](backend/docs/README.md) | every other backend doc, by task |
 | [`SECURITY.md`](SECURITY.md) | reporting a vulnerability |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`RELEASING.md`](RELEASING.md) | working on Cartwright |
-| [`frontend/PLAN.md`](frontend/PLAN.md) | the reference storefront's design notes |
 
 ## Reference storefront
 

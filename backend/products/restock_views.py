@@ -255,7 +255,7 @@ def restock_notification(request, slug):
 # fragment (never sent to the server or logged), the same-origin static
 # script reads it and POSTs it back in the body only on an explicit click
 # — so mail scanners fetching the link cannot unsubscribe anyone, and the
-# script runs under the backend CSP's script-src 'self' (#241 Devin).
+# script runs under the backend CSP's script-src 'self'.
 def _unsubscribe_page():
     script_url = staticfiles_storage.url("products/restock-unsubscribe.js")
     return (

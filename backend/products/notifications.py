@@ -54,7 +54,7 @@ def _notify_back_in_stock(context):
     queued_cycle = context.get("restock_cycle")
     if queued_cycle is not None and int(queued_cycle) != product.restock_cycle:
         # A newer episode superseded this row before the drain (e.g. a
-        # prepaid sellout + restock): only the latest cycle mails (#241).
+        # prepaid sellout + restock): only the latest cycle mails.
         return []
     if not product.is_active:
         raise RuntimeError(
@@ -72,7 +72,7 @@ def _notify_back_in_stock(context):
     base = getattr(settings, "UNSUBSCRIBE_BASE_URL", None) or settings.FRONTEND_URL
     # Credential in the URL fragment: browsers never send fragments to the
     # server, so access logs and mail scanners never see (or fetch) it; the
-    # landing page reads it and POSTs it back in the body (#241 Devin).
+    # landing page reads it and POSTs it back in the body.
     # Path-style fragment (no '&', which template autoescaping would break).
     unsubscribe_url = (
         f"{base}/api/v1/store/products/restock-unsubscribe/"
