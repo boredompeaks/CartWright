@@ -9,6 +9,7 @@ from django.core.management import call_command
 from django.db.models import Q
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from ops.models import InvoiceSettings, SiteSettings
 from orders import documents
@@ -331,7 +332,7 @@ class InvoiceTests(TaxTestCase):
     def test_invoicing_starts_on_the_indian_date(self):
         InvoiceSettings.objects.update(issue_from=None)
         now = datetime(2026, 3, 31, 19, tzinfo=UTC)
-        with mock.patch("django.utils.timezone.now", return_value=now):
+        with mock.patch.object(timezone, "now", return_value=now):
             row = InvoiceSettings.load()
             row.save()
         self.assertEqual(row.issue_from, date(2026, 4, 1))
