@@ -1145,7 +1145,16 @@ def dockerfile_contract_problems(text, expected_bases, expected_installs):
 class ProdLockContractTests(SimpleTestCase):
     # The prod image runs Python 3.15, where mutmut's pony refuses to install;
     # every pinned invariant of the build layer stays untouched.
-    DEV_ONLY = ("pony", "mutmut", "mypy", "ruff", "coverage", "pre-commit", "pip-tools")
+    DEV_ONLY = (
+        "pony",
+        "mutmut",
+        "mypy",
+        "ruff",
+        "coverage",
+        "pre-commit",
+        "pip-tools",
+        "hypothesis",
+    )
 
     def test_dockerfile_installs_the_prod_lock_only(self):
         code = "\n".join(code_lines(read("backend/Dockerfile")))
@@ -1175,8 +1184,9 @@ class ProdLockContractTests(SimpleTestCase):
         )
         self.assertIn("-r requirements.lock", code)
 
-    # Counts derived by hand from the current tree: 28 in .in, 22 in
-    # prod.in, 89 in .lock, 59 in prod.lock, 832 prod.lock --hash= lines.
+    # Counts derived by hand from the current tree: 29 in .in, 22 in
+    # prod.in, 91 in .lock, 59 in prod.lock, 832 prod.lock --hash= lines.
+    # (hypothesis, dev only: +1 in .in, +2 in .lock with sortedcontainers.)
     # (S10: +1 direct pin in each .in -- drf-spectacular[sidecar] -- and its
     # transitive closure, +9 in the full lock / +10 in prod incl. PyYAML;
     # base PR234's packaging direct pin is counted on both sides.)
