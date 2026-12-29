@@ -110,11 +110,11 @@ root holds the guest session; delete it.
 - [ ] `SENTRY_DSN`; `release.sh` refuses a production install without it.
 - [ ] TLS in front, your hosts and origins, `FRONTEND_URL`, and `NUM_PROXIES`
       equal to the number of proxies:
-      [transport hardening](backend/docs/deploy-runbook.md#transport-hardening-in-the-deploy-artifact-spec-22-08-closes-v-06)
-      and [client IP](backend/docs/deploy-runbook.md#client-ip-behind-cloudflare-throttle-keys).
+      [HTTPS](backend/docs/deploy-runbook.md#https-and-the-front-proxy)
+      and [client IP](backend/docs/deploy-runbook.md#client-ip-behind-cloudflare).
 - [ ] Scheduled backups copied off the server, and a restore drill you have run:
       [Back up and check the backup](INSTALL.md#back-up-and-check-the-backup) and
-      [Backups](backend/docs/deploy-runbook.md#backups-spec-22-02-closes-r-229).
+      [Backups](backend/docs/deploy-runbook.md#backups).
 - [ ] Someone checks the [held-payments list](backend/docs/held-payments.md)
       **every day**.
 

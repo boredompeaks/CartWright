@@ -82,19 +82,33 @@ look them up in the payment events admin.
 Restore into a new database. Never drop the current one.
 
 1. Stop writes: `docker compose stop backend worker beat`
-2. Back up the current state (§0), so you can compare.
-3. Restore with the backend image. The `db` container's older `pg_restore`
-   may not read these dumps.
+2. Back up the current state (§0), so you can compare. Add
+   `BACKUP_RETENTION=1000` so this run prunes nothing you may need.
+3. Restore with the backend image (the `db` container's older `pg_restore` may
+   not read these dumps), as the owner of the backup directory: the dumps are
+   readable by that user only. Do not loosen their permissions.
 
    ```sh
-   docker compose run --rm -T -v /abs/backups:/backups backend sh -c \
-     'createdb --maintenance-db="$DATABASE_URL" restored &&
-      pg_restore --no-owner --no-privileges -d "${DATABASE_URL%/*}/restored" /backups/cartwright-<stamp>.dump'
+   db=restored_$(date -u +%Y%m%d%H%M%S); echo "$db"
+   docker compose run --rm -T --user "$(stat -c '%u:%g' /abs/backups)" \
+     -v /abs/backups:/backups -e RESTORE_DB="$db" backend sh -c \
+     'createdb --maintenance-db="$DATABASE_URL" "$RESTORE_DB" &&
+      pg_restore --no-owner --no-privileges -d "${DATABASE_URL%/*}/$RESTORE_DB" /backups/cartwright-<stamp>.dump'
    ```
 
-4. Set `POSTGRES_DB=restored` in `.env` (or edit `DATABASE_URL` if you set it).
-   If the dump predates a key rotation, also set the old `TOTP_ENCRYPTION_KEY`.
-5. `docker compose up -d`, then `dj check` and `/health/`.
+   Each attempt creates a new database, so after a failure rerun the whole
+   block. Drop the leftovers once the incident is closed.
+
+4. Set `POSTGRES_DB` in `.env` to the name step 3 printed (or edit the database
+   name in `DATABASE_URL` if you set it). If the dump predates a key rotation,
+   also set the old `TOTP_ENCRYPTION_KEY`.
+5. `docker compose up -d`, then `dj showmigrations`; if any are unapplied, run
+   `bash scripts/release.sh`. Then `dj check` and `/health/`.
+
+   UAT (`compose.uat.yml`): in step 3 use
+   `docker compose -f docker-compose.yml -f compose.uat.yml run --no-deps ...`;
+   in step 4 edit `DATABASE_URL`; in step 5 run `bash scripts/release-uat.sh`
+   instead of `up -d` and `release.sh`.
 6. Check the newest order, the customer count and the last audit event against
    what you expect, then reconcile (§3b).
 
@@ -110,6 +124,20 @@ Restore into a new database. Never drop the current one.
   coupon had a usage limit, raise it by one (`marketing` or `admin`).
 - Two payable orders for one cart: keep the one with the payment, refund the
   other.
+
+**Captures refused with no order.** `payment.captured` events with outcome
+`refused` and no order are never applied automatically, and are purged after
+30 days (`PAYMENT_EVENT_RETENTION_DAYS`). List them:
+
+```sh
+dj shell -c 'from orders.models import PaymentEvent as E; print(*E.objects.filter(event_type="payment.captured", outcome="refused", order=None).values_list("created_at", "gateway_payment_id", "amount"), sep="\n")'
+```
+
+If an order carries the payment id and is paid, do nothing. Otherwise, if the
+gateway dashboard shows it captured and it belongs to this store, cancel any
+unpaid order holding its gateway order id (`gateway_order_id` in the
+`payment.order_not_found` audit row), then refund it on the dashboard. Treat a
+`recorded` capture whose order never appears the same way; no alert is sent.
 
 Never edit order status or payment columns in SQL, and never delete status or
 audit events.

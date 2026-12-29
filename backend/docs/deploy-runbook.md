@@ -245,24 +245,47 @@ adjustment.
 
 ## Rolling back a bad release
 
-```sh
-cd /srv/cartwright-store
-git fetch --prune origin
-git checkout --detach <known-good-sha>
-./scripts/release.sh
-```
-
 Rolling back code does not roll back the database.
 
 | What the release did | Remedy |
 |---|---|
-| Broke code; its schema is fine | Roll back, then fix forward |
-| Added schema the old code cannot work with | Roll back, then `migrate <app> <previous>` after reading the migration |
+| Broke code; its schema is fine | Roll back the code, then fix forward |
+| Added schema the old code cannot work with | Reverse the migrations first, then roll back the code |
 | Damaged data | Restore a backup ([incident runbook](runbook-incident-recovery.md) §3a) |
 
-Reversing `AddField` or `CreateModel` drops the column or table and its data.
-`RunPython` without a reverse cannot be undone. Never reverse `accounts`
-migrations to undo something else: it also reverses catalogue migrations.
+**Do not reverse** (fix forward, or restore a backup) if the `--plan` output:
+
+- drops a column or table that has taken data since the release (reversing
+  `AddField` or `CreateModel` deletes it);
+- includes a `RunPython` or `RunSQL` with no reverse;
+- touches `accounts`, which also reverses catalogue migrations;
+- reaches migrations that were applied before this release.
+
+**Reverse migrations while the new release is still checked out and built.**
+The old code does not have the new migration files, so `migrate` there cannot
+undo them.
+
+```sh
+cd /srv/cartwright-store
+git fetch --prune origin
+git ls-tree --name-only <known-good-sha> backend/<app>/migrations/   # <previous> is the last one
+docker compose run --rm -T backend python manage.py migrate <app> <previous> --plan
+docker compose stop backend worker beat
+docker compose run --rm -T -e PGOPTIONS='-c statement_timeout=0' backend python manage.py migrate <app> <previous>
+```
+
+Repeat for each app the release added migrations to (`zero` if it had none
+before). If a reversal fails, fix the cause and rerun it; to stay on the new
+release instead, run `./scripts/release.sh` now, which migrates forward again.
+Then, and for a code-only rollback:
+
+```sh
+git checkout --detach <known-good-sha>
+./scripts/release.sh
+```
+
+On UAT, use `release-uat.sh`, and add
+`-f docker-compose.yml -f compose.uat.yml` and `run --no-deps` above.
 
 Afterwards check `/health/`, `docker compose ps`, the backend log and one real
 checkout.
@@ -279,8 +302,8 @@ old one.
 | `TOTP_ENCRYPTION_KEY` | On exposure | [Incident runbook](runbook-incident-recovery.md) §3d only |
 | Database password | Quarterly | `ALTER ROLE` in `db`, update `.env`, run `release.sh` |
 | Razorpay keys | Quarterly or on offboarding | New pair, release, one real checkout, revoke old |
-| SMTP password | Every 6 months | Update `.env`, then `email_send_probe --send` |
-| `SENTRY_DSN` | When needed | Update `.env`, restart |
+| SMTP password | Every 6 months | Update `.env`, `docker compose up -d`, then `email_send_probe --send` |
+| `SENTRY_DSN` | When needed | Update `.env`, `docker compose up -d` |
 | Deploy SSH key | On offboarding | Add new public key, replace `DEPLOY_SSH_KEY`, deploy once, remove old |
 
 If a secret reached a commit or a ticket, rotate it first. Rewriting history
