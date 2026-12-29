@@ -1459,13 +1459,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminOrderTransition'
           description: ''
-        '401':
+        '400':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
-        '400':
+        '401':
           content:
             application/json:
               schema:
