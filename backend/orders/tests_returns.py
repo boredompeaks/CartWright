@@ -3315,11 +3315,11 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
 
         self.assertEqual(res.status_code, 200)
         page = res.content.decode()
-        self.assertIn("to stop accepting returns", page)
-        self.assertIn("every return request is then declined", page)
+        self.assertIn("to close returns entirely", page)
+        self.assertIn("not available rather than that the window expired", page)
         self.assertIn("store default of 30 days", page)
         self.assertIn(f"{DEFAULT_RETURN_WINDOW_DAYS} days", page)
-        self.assertIn(f"{CLOSED_RETURN_WINDOW_DAYS} to stop", page)
+        self.assertIn(f"{CLOSED_RETURN_WINDOW_DAYS} to close", page)
 
     def test_a_45_day_old_order_delivered_5_days_ago_is_inside_the_window(self):
         """The window runs from delivery, and the delivery writer is real.

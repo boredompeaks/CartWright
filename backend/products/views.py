@@ -29,7 +29,11 @@ from drf_spectacular.utils import (
     inline_serializer,
 )
 from rest_framework import serializers, status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import (
+    api_view,
+    parser_classes,
+    permission_classes,
+)
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
@@ -42,6 +46,7 @@ from common.audit import (
 )
 from common.models import AuditEvent
 from common.money import quantize_money
+from common.parsers import ObjectJSONParser
 from common.permissions import (
     HasInventoryAdjust,
     HasProductsWrite,
@@ -473,6 +478,10 @@ def _catalogue_payload(request):
         responses={200: _PRODUCT_PAGE, 400: ERROR_ENVELOPE_REF},
     ),
     post=extend_schema(
+        description=(
+            "JSON only. To add a photo, create the product and then PATCH it "
+            "with multipart form data."
+        ),
         request=_ProductWriteSerializer,
         responses={
             201: ProductSerializer,
@@ -484,6 +493,8 @@ def _catalogue_payload(request):
 )
 @api_view(["GET", "POST"])
 @permission_classes([HasProductsWriteOrReadOnly])
+# Form bodies cannot carry `variants`, which create requires.
+@parser_classes([ObjectJSONParser])
 def product_list(request):
 
     if request.method == "GET":

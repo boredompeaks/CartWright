@@ -176,6 +176,7 @@ whose build is still running is named as such, and must not be dropped.
 Run `manage.py migrate` before the new code. Old code keeps working while it
 runs and after a code rollback: variant photos stay in the `image` column, and
 products keep their `price`/`stock` columns (frozen once a variant exists).
+After a rollback, old code cannot delete a gallery photo that a variant uses.
 0031 gives each product photo a gallery row; old code does not write one, so
 pause catalogue writes until its last instance stops. 0031, 0033 and 0034
 commit in small transactions, so after an interruption run `migrate` again.

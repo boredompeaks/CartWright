@@ -18,6 +18,7 @@ from django.db import (
 )
 from django.db.models import Sum
 from django.test import TransactionTestCase, override_settings, tag
+from django.test.client import BOUNDARY, MULTIPART_CONTENT, encode_multipart
 from django.urls import resolve
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
@@ -2058,17 +2059,28 @@ class ImageUploadSizeCapTests(ApiTestCase):
         )
 
     def test_product_image_field_is_rejected_400(self):
-        payload = {
-            "name": "Too Big",
-            "description": "d",
-            "category": "Floral",
-            "variants": [{"name": "Default", "price": "10.00", "stock": 1}],
-            "image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 + 1),
-        }
-        res = self.client.post("/api/v1/store/products/", payload, format="multipart")
+        product = self.make_product()
+        res = self.client.patch(
+            f"/api/v1/store/products/{product.slug}/",
+            {"image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 + 1)},
+            format="multipart",
+        )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("image", res.data["details"])
-        self.assertFalse(Product.objects.filter(name="Too Big").exists())
+        product.refresh_from_db()
+        self.assertFalse(product.image)
+
+    def test_create_refuses_form_bodies_with_415(self):
+        url = "/api/v1/store/products/"
+        fields = "name=Formed&description=d&category=Floral"
+        for body, content_type in (
+            (fields, "application/x-www-form-urlencoded"),
+            (encode_multipart(BOUNDARY, {"name": "Formed"}), MULTIPART_CONTENT),
+        ):
+            with self.subTest(content_type=content_type):
+                res = self.client.post(url, body, content_type=content_type)
+                self.assertEqual(res.status_code, 415, res.data)
+        self.assertFalse(Product.objects.filter(name="Formed").exists())
 
     def test_boundary_product_image_upload_validator_passes(self):
         from products.models import validate_image_size
