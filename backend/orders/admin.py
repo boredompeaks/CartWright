@@ -11,6 +11,7 @@ from django.http import Http404, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
+from django.utils.html import format_html, format_html_join
 
 from backoffice.export import EXPORT_CHUNK_SIZE, csv_stream_response
 from backoffice.timezones import format_export_datetime, fresh_site_timezone
@@ -43,12 +44,16 @@ from .events import notify_transition
 
 # The committed-uses count the coupon changelist displays (#236).
 from .inventory import coupon_committed_uses
+from .invoices import InvoiceUnavailable
 
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
 # the order dimensions only).
 from .models import (
     Coupon,
+    CreditNote,
+    DocumentRefusal,
+    Invoice,
     Order,
     OrderItem,
     OrderStatusEvent,
@@ -88,6 +93,7 @@ from .state import (
 # ``items``, so the staff decision cannot read the list by a drifting second
 # rule.
 from .tax import REQUEST_KEY_PREFIX
+from .views.invoice import credit_note_download, invoice_download
 from .views.refund import refund_request_amount
 
 logger = logging.getLogger(__name__)
@@ -319,6 +325,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         "coupon",
         "razorpay_order_id",
         "razorpay_payment_id",
+        "gst_invoice",
     )
     fieldsets = (
         (
@@ -328,6 +335,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             {"fields": ("user", "guest_email", "full_name", "phone")},
         ),
         ("Delivery address", {"fields": ("address", "city", "state", "pincode")}),
+        ("GST invoice", {"fields": ("gst_invoice",)}),
         (
             "Payment (server-computed — read only)",
             {
@@ -426,7 +434,63 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 name="orders_order_issue_refund",
             )
         ]
+        custom.extend(
+            path(
+                f"<path:object_id>/{slug}/",
+                self.admin_site.admin_view(self.gst_document_view),
+                {"download": download},
+                name="orders_order_" + slug.replace("-", "_"),
+            )
+            for slug, download in (
+                ("invoice", invoice_download),
+                ("credit-note", credit_note_download),
+            )
+        )
         return custom + urls
+
+    @admin.display(description="Invoice")
+    def gst_invoice(self, obj):
+        if obj.pk is None:
+            return "—"
+        notes = CreditNote.objects.filter(invoice__order=obj)
+        documents = [
+            ("invoice", "GST invoice", Invoice.objects.filter(order=obj).exists())
+        ]
+        if notes.exists():
+            documents.append(("credit_note", "credit notes", True))
+        elif obj.refunds.filter(status=Refund.Status.PROCESSED).exists():
+            documents.append(("credit_note", "credit notes", False))
+        buttons = []
+        for name, label, issued in documents:
+            url = reverse(f"admin:orders_order_{name}", args=[obj.pk])
+            # The button submits the change form, which carries the CSRF token.
+            template = (
+                '<a class="button" href="{}">Download {}</a>'
+                if issued
+                else '<button type="submit" class="button" formmethod="post"'
+                ' formaction="{}" formnovalidate>Issue {}</button>'
+            )
+            buttons.append((format_html(template, url, label),))
+        return format_html_join(" ", "{}", buttons)
+
+    def gst_document_view(self, request, object_id, download):
+        """POST issues what is due; GET only downloads what already exists."""
+        issuing = request.method == "POST"
+        if not (
+            self.has_change_permission(request)
+            or (not issuing and self.has_view_permission(request))
+        ):
+            raise PermissionDenied
+        order = self.get_object(request, object_id)
+        if order is None:
+            raise Http404
+        try:
+            return download(order, issue=issuing, early=True)
+        except InvoiceUnavailable as exc:
+            self.message_user(request, f"No document: {exc.message}.", messages.ERROR)
+            return HttpResponseRedirect(
+                reverse("admin:orders_order_change", args=[order.pk])
+            )
 
     def changelist_view(self, request, extra_context=None):
         """The grid a scoped viewer lands on IS the fulfilment queue.
@@ -1094,6 +1158,25 @@ class OrderTaxLineAdmin(RoleAwareModelAdmin):
         return False  # financial history is never deletable
 
 
+@admin.register(DocumentRefusal)
+class DocumentRefusalAdmin(RoleAwareModelAdmin):
+    """Orders the GST sweep could not document; rows clear once it can."""
+
+    capability_map = {"view": "orders.read"}
+    list_display = ("order", "kind", "reason", "attempted_at")
+    list_filter = ("kind",)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .exclude(kind=DocumentRefusal.Kind.INVOICE, order__invoice__isnull=False)
+        )
+
+    def has_add_permission(self, request):
+        return False
+
+
 @admin.register(Coupon)
 class CouponAdmin(RoleAwareModelAdmin):
     # Promotions are marketing's domain and the map has no read-only split, so
@@ -1444,7 +1527,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             # [6.12.6] The request's own half of the privileged-action
             # trail; issue_refund records the money's half against the
             # Refund row. The hook never raises to its caller: the settle
-            # path contains it in a SAVEPOINT (refunds._run_on_settled) and
+            # path contains it in a SAVEPOINT (settlement.run_on_settled) and
             # the replay path in its own transaction below, both logging a
             # failure. A log_change failure is therefore contained without
             # swallowing it inside an already-aborted transaction.
