@@ -1264,7 +1264,7 @@ class MutationPinRound2Tests(ApiTestCase):
         self.assertEqual(item.price, Decimal("10.00"))
 
     def test_order_lines_distinguish_variants_and_are_order_independent(self):
-        from orders.views.checkout import _order_lines
+        from orders.checkout.replay import _order_lines
 
         a = _line(1, 10, 1)
         b = _line(1, 20, 1)
@@ -1279,7 +1279,7 @@ class MutationPinRound2Tests(ApiTestCase):
         self.assertEqual(_order_lines([d, e]), _order_lines([e, d]))
 
     def test_snapshot_items_fallback_resolves_sole_variant(self):
-        from orders.views.checkout import _snapshot_order_items
+        from orders.checkout.writer import snapshot_order_items
 
         product = self.make_product(name="Fallback Rose", price="10.00", stock=5)
         sole = product.variants.get()
@@ -1296,7 +1296,7 @@ class MutationPinRound2Tests(ApiTestCase):
         )
         cart = Cart.objects.create(user=buyer)
         item = CartItem.objects.create(cart=cart, product=product, quantity=1)
-        _snapshot_order_items(order, [item], {item.id: Decimal("10.00")})
+        snapshot_order_items(order, [item], {item.id: Decimal("10.00")})
         snapped = order.items.get()
         self.assertEqual(snapped.variant_id, sole.id)
 
@@ -1852,7 +1852,7 @@ class DevinFixPinTests(ApiTestCase):
     def test_scan_charges_resolved_variant_not_newly_activated_sibling(self):
         from unittest.mock import patch as mock_patch
 
-        from orders.views import checkout as checkout_views
+        from orders.checkout import cart_lines as checkout_cart_lines
 
         self.make_user("buyer")
         self.api_login("buyer")
@@ -1863,14 +1863,14 @@ class DevinFixPinTests(ApiTestCase):
         self.seed_session_cart([])
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=product, quantity=1)
-        original = checkout_views._public_unit_price
+        original = checkout_cart_lines.public_unit_price
 
         def activating(product_arg, variant=None):
             sibling.is_active = True
             sibling.save(update_fields=["is_active"])
             return original(product_arg, variant)
 
-        with mock_patch.object(checkout_views, "_public_unit_price", activating):
+        with mock_patch.object(checkout_cart_lines, "public_unit_price", activating):
             placed = self.checkout()
         self.assertEqual(placed.status_code, 201, placed.data)
         item = OrderItem.objects.get(order_id=placed.data["id"])

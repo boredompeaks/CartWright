@@ -7,8 +7,8 @@ from django.utils import timezone
 from cart.models import Cart, CartItem
 from cart.services import _merge_items
 from common.testing import ApiTestCase
+from orders.checkout.writer import mint_order_reservations
 from orders.models import Order
-from orders.views.checkout import _mint_order_reservations
 from products.models import StockReservation
 
 
@@ -143,7 +143,7 @@ class MultiVariantLineTests(ApiTestCase):
         self.assertEqual(order.stock_reservations.count(), 2)
         self.assertEqual(self._holds(order), expected)
         buyer = order.user
-        _mint_order_reservations(
+        mint_order_reservations(
             order, order.items.select_related("product").all(), buyer
         )
         self.assertEqual(order.stock_reservations.count(), 2)
@@ -243,7 +243,7 @@ class MultiVariantLineTests(ApiTestCase):
             order=order, variant=self.variant_b, product=self.product
         ).update(quantity=99, status=StockReservation.Status.RELEASED)
 
-        _mint_order_reservations(
+        mint_order_reservations(
             order, order.items.select_related("product").all(), buyer
         )
 
