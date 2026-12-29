@@ -254,6 +254,7 @@ MIDDLEWARE = [
     # their CORS headers; before the CSRF/auth stack so shedding is cheap.
     "common.admission.AdmissionControlMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "accounts.api_key_auth.RefuseStrayApiKeyMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     # Staff preferences (timezone/language/theme) for /admin/, resolved from
@@ -1037,8 +1038,6 @@ MFA_TRUST_COOKIE_SAMESITE = os.getenv("MFA_TRUST_COOKIE_SAMESITE", "Strict")
 # plain Django view. An empty value disables the bound.
 ADMIN_LOGIN_THROTTLE_RATE = os.getenv("THROTTLE_ADMIN_LOGIN_RATE", "10/min")
 
-# Refused API keys per client IP. An empty value disables the bound.
-API_KEY_FAILURE_THROTTLE_RATE = os.getenv("THROTTLE_API_KEY_FAILURE_RATE", "10/min")
 
 # Per-account login backoff (#61): delay doubles per failed login past the
 # threshold, capped, and resets on success. Cache-only like every throttle.
@@ -1460,7 +1459,6 @@ REST_FRAMEWORK = {
         "accounts.api_key_throttle.ApiKeyThrottle",
     ),
     "DEFAULT_THROTTLE_RATES": {
-        "api_key": os.getenv("THROTTLE_API_KEY_RATE", "120/min"),
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
         "cart": os.getenv("THROTTLE_CART_RATE", "60/min"),
         # The guest checkout door gets its own budget, independent of the

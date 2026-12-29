@@ -6,10 +6,13 @@ class AccountsConfig(AppConfig):
 
     def ready(self):
         from django.contrib.auth.models import User
-        from django.db.models.signals import post_save, pre_save
+        from django.db.models.signals import post_save, pre_delete, pre_save
 
         # ``api_keys`` imports models, which do not exist at module import.
-        from .api_keys import revoke_keys_on_password_change
+        from . import api_keys
+        from .models import TOTPDevice
 
-        pre_save.connect(revoke_keys_on_password_change, sender=User)
-        post_save.connect(revoke_keys_on_password_change, sender=User)
+        pre_save.connect(api_keys.revoke_keys_before_user_save, sender=User)
+        post_save.connect(api_keys.revoke_keys_after_user_save, sender=User)
+        pre_save.connect(api_keys.revoke_keys_before_factor_save, sender=TOTPDevice)
+        pre_delete.connect(api_keys.revoke_keys_before_factor_delete, sender=TOTPDevice)

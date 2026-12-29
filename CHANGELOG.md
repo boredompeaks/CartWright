@@ -13,7 +13,7 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Added
 
-- feat(accounts): per-user staff API keys (`Authorization: Api-Key`) for the admin and catalogue API, created in the admin with MFA, with `Idempotency-Key` required for key callers on fulfil, stock adjustment and bulk stock/price. Run migrations before the new release serves traffic. See `backend/docs/api-keys.md`.
+- feat(accounts): per-user staff API keys (`Authorization: Api-Key`) for the admin and catalogue API, created in the admin with MFA, with `Idempotency-Key` required on every write made with a key. Run migrations before the new release serves traffic. See `backend/docs/api-keys.md`.
 - feat(ops): Prometheus metrics on an unpublished `:9808` listener (web and Celery worker), load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
 
 ### Changed

@@ -5,38 +5,59 @@ from contextlib import suppress
 from datetime import timedelta
 from decimal import Decimal
 from functools import partial
+from io import BytesIO
 from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth.models import Group, User
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.db import connection, transaction
 from django.db.models.signals import pre_save
 from django.test import TransactionTestCase, override_settings
 from django.urls import URLResolver, get_resolver
 from django.utils import timezone
 from django.utils.http import urlsafe_base64_encode
+from django.views.debug import SafeExceptionReporterFilter
+from PIL import Image
 from rest_framework.test import APIClient
 from rest_framework.throttling import SimpleRateThrottle
 
-from accounts.api_key_auth import ApiKeyAuthentication
+from accounts.api_key_auth import ApiKeyAuthentication, ApiKeyFailureThrottle
 from accounts.api_key_throttle import ApiKeyThrottle
 from accounts.api_keys import KeyRefused, create_key, revoke_key
 from accounts.models import ApiKey, TOTPDevice
 from accounts.services import erase_account
 from accounts.tokens import password_reset_token_generator
 from common import totp
+from common.idempotency import IDEMPOTENCY_RETENTION
 from common.models import AuditEvent, IdempotencyRecord
 from common.roles import ROLE_ADMIN, ROLE_INVENTORY, ROLE_SUPPORT
 from common.sentry import build_before_send
 from common.testing import TEST_TOTP_SECRET, ApiSettings, ApiTestCase
-from orders.models import Order, OrderStatusEvent
+from orders.models import Order, OrderStatusEvent, Refund
 from products.models import Product, ProductVariant, StockMovement
 
 ORDERS = "/api/v1/admin/orders/"
 ADJUST = "/api/v1/admin/inventory/adjustments/"
+IN_MEMORY_STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.InMemoryStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
 
 
-def staff_user(username="operator", role=ROLE_ADMIN, **flags):
+def enrol(user):
+    TOTPDevice.objects.update_or_create(
+        user=user,
+        defaults={
+            "secret": TEST_TOTP_SECRET,
+            "enabled": True,
+            "confirmed_at": timezone.now(),
+        },
+    )
+
+
+def staff_user(username="operator", role=ROLE_ADMIN, mfa=True, **flags):
     user = User.objects.create_user(
         username=username,
         email=f"{username}@example.com",
@@ -45,6 +66,8 @@ def staff_user(username="operator", role=ROLE_ADMIN, **flags):
         **flags,
     )
     user.groups.add(Group.objects.get_or_create(name=role)[0])
+    if mfa:
+        enrol(user)
     return user
 
 
@@ -127,13 +150,28 @@ class KeyAuthorityTests(ApiTestCase):
         ]:
             with self.subTest(path):
                 response = getattr(self.api, method)(path, {}, format="json")
-                self.assertIn(response.status_code, (401, 403))
+                self.assertEqual(response.status_code, 401)
 
-    def test_a_key_does_not_open_the_admin_pages_or_make_keys(self):
+    def test_a_route_that_has_not_opted_in_refuses_rather_than_ignores(self):
+        public = "/api/v1/store/cart/"
+        for client in (self.api, key_client("cwk_wrong")):
+            for path in (public, "/api/v1/schema/", "/admin/api-keys/"):
+                with self.subTest(path):
+                    response = client.get(path)
+                    self.assertEqual(response.status_code, 401)
+                    self.assertEqual(response.json()["code"], "not_authenticated")
+        self.assertNotEqual(self.client.get(public).status_code, 401)
+
+    def test_a_key_does_not_make_keys(self):
         response = self.api.post("/admin/api-keys/", {"name": "another"})
-        self.assertEqual(response.status_code, 302)
-        self.assertIn("/admin/login/", response["Location"])
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(ApiKey.objects.count(), 1)
+
+    def test_hostile_headers_are_refused_not_a_crash(self):
+        for header in ("Api-Key cwk_\x00", "Api-Key " + "x" * 100_000, "Api-Key"):
+            with self.subTest(header[:20]):
+                client = APIClient(HTTP_AUTHORIZATION=header)
+                self.assertEqual(client.get(ORDERS).status_code, 401)
 
     def test_use_is_recorded_coarsely(self):
         self.api.get(ORDERS)
@@ -188,20 +226,25 @@ class KeyLimitTests(ApiTestCase):
 
     def test_each_key_has_its_own_budget(self):
         _, other = create_key(self.user, "second")
-        with patch.dict(SimpleRateThrottle.THROTTLE_RATES, {"api_key": "2/min"}):
+        with patch.object(ApiKeyThrottle, "rate", "2/min"):
             codes = [key_client(self.secret).get(ORDERS).status_code for _ in range(3)]
             self.assertEqual(codes, [200, 200, 429])
             self.assertEqual(key_client(other).get(ORDERS).status_code, 200)
 
-    @override_settings(API_KEY_FAILURE_THROTTLE_RATE="2/min")
-    def test_refused_keys_spend_a_per_client_budget(self):
+    def test_no_rate_setting_can_break_a_request(self):
+        rates = {"api_key": "not-a-rate"}
+        with patch.dict(SimpleRateThrottle.THROTTLE_RATES, rates):
+            self.assertEqual(
+                self.client.get("/api/v1/store/products/").status_code, 200
+            )
+
+    @patch.object(ApiKeyFailureThrottle, "rate", "2/min")
+    def test_refused_keys_spend_a_budget_that_good_keys_never_feel(self):
         guesser = key_client("cwk_wrong", REMOTE_ADDR="203.0.113.7")
         codes = [guesser.get(ORDERS).status_code for _ in range(3)]
         self.assertEqual(codes, [401, 401, 429])
         same_ip = key_client(self.secret, REMOTE_ADDR="203.0.113.7")
-        self.assertEqual(same_ip.get(ORDERS).status_code, 429)
-        elsewhere = key_client(self.secret, REMOTE_ADDR="203.0.113.8")
-        self.assertEqual(elsewhere.get(ORDERS).status_code, 200)
+        self.assertEqual(same_ip.get(ORDERS).status_code, 200)
 
 
 class KeyLifecycleTests(ApiTestCase):
@@ -234,6 +277,90 @@ class KeyLifecycleTests(ApiTestCase):
         self.assertTrue(self.revoked())
         event = AuditEvent.objects.get(event_type="auth.api_key_revoked")
         self.assertEqual(event.detail["key_id"], self.key.pk)
+
+    def test_a_password_change_is_blocked_when_the_revoke_fails(self):
+        before = self.user.password
+        self.user.set_password("An0ther-Passphrase!")
+        with patch("accounts.api_keys._record", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.user.save()
+        self.assertEqual(User.objects.get(pk=self.user.pk).password, before)
+        self.assertFalse(self.revoked())
+
+    def test_losing_eligibility_revokes_for_good(self):
+        for field, value in [
+            ("is_active", False),
+            ("is_staff", False),
+            ("is_superuser", True),
+        ]:
+            for update_fields in (None, [field]):
+                with self.subTest(field, update_fields=update_fields):
+                    user = staff_user(f"{field}{update_fields is None}")
+                    key, secret = create_key(user, "plugin")
+                    setattr(user, field, value)
+                    user.save(update_fields=update_fields)
+                    setattr(user, field, not value)
+                    user.save()
+                    key.refresh_from_db()
+                    self.assertIsNotNone(key.revoked_at)
+                    self.assertEqual(key_client(secret).get(ORDERS).status_code, 401)
+
+    def test_an_unusable_password_revokes_once_not_on_every_save(self):
+        self.user.set_unusable_password()
+        self.user.save()
+        self.assertTrue(self.revoked())
+        key, _ = create_key(self.user, "sso")
+        self.user.first_name = "Asha"
+        self.user.save()
+        key.refresh_from_db()
+        self.assertIsNone(key.revoked_at)
+
+    def test_disabling_mfa_revokes(self):
+        self.api_login(self.user.username)
+        response = self.client.post(
+            "/api/v1/account/mfa/disable/",
+            {"code": totp.totp(TEST_TOTP_SECRET, totp.now() + 30)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.revoked())
+        with self.assertRaises(KeyRefused):
+            create_key(self.user, "without a factor")
+
+    def test_re_enrolling_or_removing_mfa_revokes(self):
+        def re_enrol():
+            device = TOTPDevice.objects.get(user=self.user)
+            device.secret = totp.generate_secret()
+            device.enabled = False
+            device.save(update_fields=["secret", "enabled"])
+
+        for reset in (re_enrol, TOTPDevice.objects.filter(user=self.user).delete):
+            with self.subTest(reset), transaction.atomic():
+                reset()
+                self.assertTrue(self.revoked())
+                transaction.set_rollback(True)
+
+    def test_revoking_twice_records_once(self):
+        revoke_key(self.key, self.user)
+        first = ApiKey.objects.get().revoked_at
+        revoke_key(self.key, self.user)
+        self.assertEqual(ApiKey.objects.get().revoked_at, first)
+        events = AuditEvent.objects.filter(event_type="auth.api_key_revoked")
+        self.assertEqual(events.count(), 1)
+
+    def test_error_reports_from_issuing_hide_the_key(self):
+        with patch("accounts.api_keys._record", side_effect=RuntimeError):
+            try:
+                create_key(self.user, "boom")
+            except RuntimeError as error:
+                trace = error.__traceback__
+        while trace.tb_frame.f_code.co_name != "create_key":
+            trace = trace.tb_next
+        with override_settings(DEBUG=False):
+            shown = SafeExceptionReporterFilter().get_traceback_frame_variables(
+                None, trace.tb_frame
+            )
+        self.assertNotIn("cwk_", str(dict(shown)["token"]))
 
     def test_resetting_the_password_revokes(self):
         response = self.client.post(
@@ -296,16 +423,8 @@ class KeyPageTests(ApiTestCase):
     URL = "/admin/api-keys/"
 
     def setUp(self):
-        self.user = staff_user("catalogue", role=ROLE_INVENTORY)
+        self.user = staff_user("catalogue", role=ROLE_INVENTORY, mfa=False)
         self.client.force_login(self.user)
-
-    def enrol(self):
-        TOTPDevice.objects.create(
-            user=self.user,
-            secret=TEST_TOTP_SECRET,
-            enabled=True,
-            confirmed_at=timezone.now(),
-        )
 
     def create(self, code=None, **fields):
         data = {"name": "laptop", "days": 30, **fields}
@@ -318,7 +437,7 @@ class KeyPageTests(ApiTestCase):
         self.assertFalse(ApiKey.objects.exists())
 
     def test_creating_needs_a_fresh_code_and_shows_the_key_once(self):
-        self.enrol()
+        enrol(self.user)
         self.assertContains(self.create(code="000000x"), "not valid")
         self.assertFalse(ApiKey.objects.exists())
 
@@ -340,7 +459,24 @@ class KeyPageTests(ApiTestCase):
         other.refresh_from_db()
         self.assertIsNone(other.revoked_at)
 
+    def test_revoking_needs_a_post(self):
+        enrol(self.user)
+        key, _ = create_key(self.user, "mine")
+        response = self.client.get(f"{self.URL}{key.pk}/revoke/")
+        self.assertEqual(response.status_code, 405)
+        key.refresh_from_db()
+        self.assertIsNone(key.revoked_at)
+
+    def test_the_code_and_the_new_key_stay_out_of_error_reports(self):
+        enrol(self.user)
+        response = self.create()
+        request = response.wsgi_request
+        with override_settings(DEBUG=False):
+            posted = SafeExceptionReporterFilter().get_post_parameters(request)
+        self.assertNotEqual(posted["code"], request.POST["code"])
+
     def test_staff_managers_may_list_and_revoke_others(self):
+        enrol(self.user)
         key, secret = create_key(self.user, "theirs")
         self.client.force_login(staff_user("boss"))
         page = self.client.get(self.URL)
@@ -415,17 +551,155 @@ class RetrySafetyTests(ApiTestCase):
         self.variant.refresh_from_db()
         return self.variant.stock
 
-    def test_a_key_must_name_the_action(self):
-        for path in (
-            ADJUST,
-            "/api/v1/admin/products/bulk-price/",
-            "/api/v1/admin/products/bulk-stock/",
-            "/api/v1/admin/orders/1/fulfill/",
-        ):
-            with self.subTest(path):
-                response = self.api.post(path, {}, format="json")
-                self.assertEqual(response.status_code, 400)
-                self.assertIn("Idempotency-Key", response.json()["error"])
+    def test_every_write_a_key_can_make_must_name_the_action(self):
+        writes = 0
+        for route, cls in _views(get_resolver()):
+            if not cls or ApiKeyAuthentication not in cls.authentication_classes:
+                continue
+            path = "/" + route.replace("<int:order_id>", "1").replace(
+                "<slug:slug>", self.product.slug
+            )
+            for method in ("post", "put", "patch", "delete"):
+                if method not in cls.http_method_names:
+                    continue
+                with self.subTest(method=method, path=path):
+                    response = getattr(self.api, method)(path, {}, format="json")
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("Idempotency-Key", response.json()["error"])
+                    writes += 1
+        self.assertEqual(writes, 11)
+
+    def test_an_unstorable_action_name_is_refused(self):
+        for name in ("a\x00b", "x" * 129):
+            with self.subTest(name[:5]):
+                self.assertEqual(self.adjust(name).status_code, 400)
+        self.assertEqual(self.stock(), 10)
+
+    def order(self):
+        order = Order.objects.create(
+            user=self.make_user(username=f"buyer{Order.objects.count()}"),
+            status="confirmed",
+            payment_status="captured",
+            total_amount=Decimal("10.00"),
+        )
+        order.items.create(
+            product=self.product,
+            variant=self.variant,
+            quantity=1,
+            price=Decimal("10.00"),
+        )
+        return order
+
+    def test_the_path_and_method_are_part_of_the_action(self):
+        first, second = self.order(), self.order()
+        for order, expected in ((first, 200), (second, 409)):
+            response = self.api.post(
+                f"/api/v1/admin/orders/{order.pk}/fulfill/",
+                HTTP_IDEMPOTENCY_KEY="ship",
+            )
+            self.assertEqual(response.status_code, expected)
+        second.refresh_from_db()
+        self.assertEqual(second.status, "confirmed")
+
+        detail = f"/api/v1/store/products/{self.product.slug}/"
+        for method, expected in (("patch", 200), ("put", 409)):
+            response = getattr(self.api, method)(
+                detail,
+                {
+                    "name": "Rose",
+                    "description": "d",
+                    "price": "10.00",
+                    "size": 50,
+                    "stock": 0,
+                    "category": "Floral",
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="edit",
+            )
+            self.assertEqual(response.status_code, expected, response.content)
+
+    def test_a_retried_create_lists_the_product_once(self):
+        def create(colour="red"):
+            image = BytesIO()
+            Image.new("RGB", (8, 8), colour).save(image, "PNG")
+            return self.api.post(
+                "/api/v1/store/products/",
+                {
+                    "name": "Oud",
+                    "description": "d",
+                    "price": "10.00",
+                    "size": 50,
+                    "stock": 5,
+                    "category": "Floral",
+                    "image": SimpleUploadedFile("a.png", image.getvalue()),
+                },
+                format="multipart",
+                HTTP_IDEMPOTENCY_KEY="create",
+            )
+
+        with override_settings(STORAGES=IN_MEMORY_STORAGES):
+            first, again = create(), create()
+            other_image = create("blue")
+        self.assertEqual(first.status_code, 201, first.content)
+        self.assertEqual(first.json(), again.json())
+        self.assertEqual(other_image.status_code, 409)
+        self.assertEqual(Product.objects.filter(name="Oud").count(), 1)
+
+    def test_a_retried_delete_replays_its_empty_answer(self):
+        product = Product.objects.create(
+            name="Gone",
+            description="d",
+            price=Decimal("1.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        path = f"/api/v1/store/products/{product.slug}/"
+        codes = [
+            self.api.delete(path, HTTP_IDEMPOTENCY_KEY="bin").status_code
+            for _ in range(2)
+        ]
+        self.assertEqual(codes, [204, 204])
+
+    def test_a_settled_refund_refuses_another_amount_from_a_key(self):
+        order = self.order()
+        order.razorpay_payment_id = "pay_1"
+        order.save(update_fields=["razorpay_payment_id"])
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("4.00"),
+            reason="damaged",
+            idempotency_key="r1",
+            status=Refund.Status.PROCESSED,
+        )
+        path = f"/api/v1/admin/orders/{order.pk}/refund/"
+
+        def refund(client, **body):
+            return client.post(
+                path,
+                {"reason": "damaged", **body},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="r1",
+            )
+
+        self.assertEqual(refund(self.api, amount="5.00").status_code, 409)
+        self.assertEqual(refund(self.api, amount="4.00").status_code, 200)
+        self.assertEqual(refund(self.api).status_code, 200)
+        self.api_login(self.user.username)
+        self.assertEqual(refund(self.client, amount="5.00").status_code, 200)
+
+    def test_old_action_names_are_purged_and_recent_ones_kept(self):
+        self.adjust("old")
+        self.adjust("new")
+        IdempotencyRecord.objects.filter(key="old").update(
+            created_at=timezone.now() - IDEMPOTENCY_RETENTION - timedelta(minutes=1)
+        )
+        call_command("purge_notification_outbox", dry_run=True, verbosity=0)
+        self.assertEqual(IdempotencyRecord.objects.count(), 2)
+        call_command("purge_notification_outbox", verbosity=0)
+        self.assertEqual(
+            list(IdempotencyRecord.objects.values_list("key", flat=True)), ["new"]
+        )
 
     def test_a_retry_replays_the_first_answer(self):
         first, again = self.adjust("a"), self.adjust("a")
@@ -535,6 +809,27 @@ class KeyConcurrencyTests(TransactionTestCase):
         self.assertEqual(variant.stock, 13)
         self.assertEqual(len(answers), 4)
         self.assertEqual([a for a in answers if a != answers[0]], [])
+
+    def test_no_key_survives_a_concurrent_mfa_disable(self):
+        for attempt in range(10):
+            user = staff_user(f"disabler{attempt}")
+            device = TOTPDevice.objects.get(user=user)
+
+            def disable(device=device):
+                with transaction.atomic():
+                    device.enabled = False
+                    device.save(update_fields=["enabled"])
+
+            jobs = iter([partial(create_key, user, "raced"), disable])
+
+            def one(jobs=jobs):
+                with suppress(KeyRefused):
+                    next(jobs)()
+
+            self.race(one)
+            self.assertFalse(
+                ApiKey.objects.filter(user=user, revoked_at__isnull=True).exists()
+            )
 
     def test_no_key_survives_a_concurrent_password_change(self):
         for attempt in range(10):

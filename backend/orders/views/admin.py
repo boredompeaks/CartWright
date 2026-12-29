@@ -266,6 +266,7 @@ def admin_order_fulfill(request, order_id):
 
 @extend_schema(
     request=None,
+    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
         401: ERROR_ENVELOPE_REF,
@@ -277,6 +278,7 @@ def admin_order_fulfill(request, order_id):
 @api_view(["POST"])
 @accepts_api_key
 @permission_classes([HasOrdersCancel])
+@idempotent_for_api_keys
 def admin_order_cancel(request, order_id):
     """POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only
     ``pending`` carries a cancel edge, so a paid order's money returns through

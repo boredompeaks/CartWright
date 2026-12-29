@@ -480,17 +480,20 @@ def _catalogue_payload(request):
     ),
     post=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             201: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
 )
 @api_view(["GET", "POST"])
 @accepts_api_key
 @permission_classes([HasProductsWriteOrReadOnly])
+@idempotent_for_api_keys
 def product_list(request):
 
     if request.method == "GET":
@@ -587,37 +590,43 @@ def _save_product_update(request, serializer):
     ),
     put=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
     patch=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
     delete=extend_schema(
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             204: None,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
             409: ERROR_ENVELOPE_REF,
-        }
+        },
     ),
 )
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
 @accepts_api_key
 @permission_classes([HasProductsWriteOrReadOnly])
+@idempotent_for_api_keys
 def product_detail(request, slug):
 
     try:

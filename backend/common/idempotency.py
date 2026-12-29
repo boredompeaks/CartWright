@@ -7,12 +7,16 @@ concurrent duplicate waits on the unique constraint until the first one ends.
 
 import hashlib
 import json
+from datetime import timedelta
 from functools import wraps
 
+from django.core.files import File
 from django.db import IntegrityError, transaction
 from django.http import QueryDict
+from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter
 from rest_framework import status
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
@@ -20,6 +24,8 @@ from .models import IdempotencyRecord
 
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_KEY_MAX_LENGTH = IdempotencyRecord._meta.get_field("key").max_length
+# How long a retry is recognised; the daily purge deletes older rows.
+IDEMPOTENCY_RETENTION = timedelta(days=30)
 
 API_KEY_IDEMPOTENCY_PARAMETER = OpenApiParameter(
     name=IDEMPOTENCY_KEY_HEADER,
@@ -32,12 +38,30 @@ API_KEY_IDEMPOTENCY_PARAMETER = OpenApiParameter(
 )
 
 
+def expired_records():
+    cutoff = timezone.now() - IDEMPOTENCY_RETENTION
+    return IdempotencyRecord.objects.filter(created_at__lt=cutoff)
+
+
+def _canonical(value):
+    if not isinstance(value, File):
+        return str(value)
+    # ``str`` of an upload is its name alone, so two images would look alike.
+    digest = hashlib.sha256()
+    for chunk in value.chunks():
+        digest.update(chunk)
+    value.seek(0)
+    return [value.name, digest.hexdigest()]
+
+
 def _fingerprint(request):
     data = request.data
     if isinstance(data, QueryDict):
         data = dict(data.lists())
     canonical = json.dumps(
-        [request.method, request.get_full_path(), data], sort_keys=True, default=str
+        [request.method, request.get_full_path(), data],
+        sort_keys=True,
+        default=_canonical,
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -47,7 +71,7 @@ def _error(message, code):
 
 
 def idempotent_for_api_keys(view):
-    """Require ``Idempotency-Key`` from credentials that ask for it.
+    """Require ``Idempotency-Key`` on writes from credentials that ask for it.
 
     Sits under ``@permission_classes`` so a replay is authorised like a first
     call. A refused write is not remembered: the retry is evaluated afresh.
@@ -55,7 +79,9 @@ def idempotent_for_api_keys(view):
 
     @wraps(view)
     def handler(request, *args, **kwargs):
-        if not getattr(request.auth, "requires_idempotency_key", False):
+        if request.method in SAFE_METHODS or not getattr(
+            request.auth, "requires_idempotency_key", False
+        ):
             return view(request, *args, **kwargs)
         key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
         if not key:
@@ -88,7 +114,8 @@ def idempotent_for_api_keys(view):
                 transaction.set_rollback(True)
                 return response
             record.status_code = response.status_code
-            record.body = json.loads(JSONRenderer().render(response.data))
+            if response.data is not None:
+                record.body = json.loads(JSONRenderer().render(response.data))
             record.save(update_fields=["status_code", "body"])
         return response
 

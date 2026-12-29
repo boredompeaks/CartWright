@@ -5,6 +5,8 @@ from rest_framework.throttling import SimpleRateThrottle
 
 class ApiKeyThrottle(SimpleRateThrottle):
     scope = "api_key"
+    # Fixed: a setting read on every request could break them all.
+    rate = "120/min"
 
     def get_cache_key(self, request, view):
         key = request.auth

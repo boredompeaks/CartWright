@@ -1,12 +1,12 @@
 """``Authorization: Api-Key <key>``, honoured only by views that opt in.
 
-Every other view does not run this authenticator, so a key is anonymous there:
-opting in is the only way to accept one.
+Every other view refuses a request that carries one, through
+``RefuseStrayApiKeyMiddleware``; it is never served as anonymous.
 """
 
 from functools import wraps
 
-from django.conf import settings
+from django.http import JsonResponse
 from django.utils import timezone
 from drf_spectacular.extensions import OpenApiAuthenticationExtension
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
@@ -26,8 +26,15 @@ HEADER_SCHEME = b"api-key"
 class ApiKeyFailureThrottle(FailureThrottle):
     scope = "api-key-failure"
 
-    def get_rate(self):
-        return settings.API_KEY_FAILURE_THROTTLE_RATE or None
+    rate = "10/min"
+
+
+def _key_header(request):
+    """The split ``Authorization`` header when it offers an API key, else None."""
+    parts = get_authorization_header(request).split()
+    if parts and parts[0].lower() == HEADER_SCHEME:
+        return parts
+    return None
 
 
 def _usable_key(parts):
@@ -57,19 +64,44 @@ def _touch(key):
 
 class ApiKeyAuthentication(BaseAuthentication):
     def authenticate(self, request):
-        parts = get_authorization_header(request).split()
-        if not parts or parts[0].lower() != HEADER_SCHEME:
+        parts = _key_header(request)
+        if parts is None:
             return None
-        failures = ApiKeyFailureThrottle()
-        if failures.blocked(request):
-            raise Throttled(failures.duration)
+        # The key is checked first, so other people's bad keys on a shared
+        # address cannot lock a good one out.
         key = _usable_key(parts)
         if key is None:
+            failures = ApiKeyFailureThrottle()
+            if failures.blocked(request):
+                raise Throttled(failures.duration)
             failures.record_failure(request)
             # One answer for unknown, expired, revoked and ineligible.
             raise AuthenticationFailed("Invalid API key.")
         _touch(key)
         return key.user, key
+
+
+class RefuseStrayApiKeyMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+    def process_view(self, request, view_func, view_args, view_kwargs):
+        if _key_header(request) is None:
+            return None
+        view = getattr(view_func, "cls", None)
+        if view and ApiKeyAuthentication in view.authentication_classes:
+            return None
+        return JsonResponse(
+            {
+                "error": "API keys are not accepted here.",
+                "code": "not_authenticated",
+                "details": {},
+            },
+            status=401,
+        )
 
 
 class ApiKeyScheme(OpenApiAuthenticationExtension):

@@ -14,7 +14,11 @@ Create and revoke keys under **API keys** in the admin (`/admin/api-keys/`).
   create keys.
 - The key is shown once. Only a hash and the first 12 characters are kept.
 - It expires after 90 days unless you choose otherwise (at most 365).
-- Changing or resetting your password revokes all your keys.
+- Changing, resetting or disabling your password revokes all your keys, and so
+  does disabling or re-enrolling MFA, or being deactivated or losing staff
+  status. Revoked keys never come back: create new ones. (A direct database or
+  bulk `update()` change sends no event: the key is refused while the account is
+  ineligible, but is not revoked.)
 - Superuser accounts cannot have keys.
 - `staff.manage` holders can list and revoke other people's keys, never read or
   create them.
@@ -26,7 +30,7 @@ Authorization: Api-Key cwk_...
 ```
 
 Keys work only on these routes under `/api/v1`. Everywhere else, including
-`account/`, the key is ignored and the request is anonymous.
+`account/` and the admin, a request that carries a key is refused with `401`.
 
 | Route | Methods |
 |---|---|
@@ -39,33 +43,32 @@ Keys work only on these routes under `/api/v1`. Everywhere else, including
 
 ### Retrying safely
 
-Stock adjustment, bulk stock, bulk price and fulfil require an
+Every write made with a key (product create, update and delete, stock
+adjustment, bulk stock and price, fulfil, cancel, refund) requires an
 `Idempotency-Key` header (at most 128 characters), one value per intended
-action. Refunds require it for every caller.
+action.
 
 - Retry with the same value and body: the first answer comes back and nothing
-  happens twice.
+  happens twice. Uploaded files are compared by content.
 - Same value, different request: `409`.
 - A refused request (4xx) is not remembered, so it can be corrected and resent.
 - Values are per staff member, so they survive rotating the key.
+- Values are remembered for 30 days; a daily purge
+  (`purge_notification_outbox`) then removes them and a reused value runs as a
+  new request.
 
 Answers are those of the original call; read the resource again for its current
 state.
 
-Two calls behave differently:
-
-- Creating a product takes no `Idempotency-Key`. After a lost response, list the
-  products before resending, or you may create it twice.
-- Once a refund is processed, its `Idempotency-Key` returns that refund even if
-  the new request names another amount. No money moves; use a new value for a new
-  refund.
+Refunds keep their own rule: the value belongs to the refund it produced, for as
+long as the refund exists. Resending it with another amount is refused (`409`).
 
 ### Errors and limits
 
 - `401 Invalid API key.` covers unknown, expired, revoked and ineligible keys.
-- `429`: more than `THROTTLE_API_KEY_RATE` (120/min) requests on one key, or more
-  than `THROTTLE_API_KEY_FAILURE_RATE` (10/min) refused keys from one client
-  address.
+- `429`: more than 120 requests a minute on one key, or more than 10 refused
+  keys a minute from one client address. A valid key is never held back by
+  other refused keys.
 
 ## Audit and leaks
 

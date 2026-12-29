@@ -67,6 +67,7 @@ def _issue(request, form, device):
 
 
 @sensitive_post_parameters("code")
+@sensitive_variables("secret")
 @never_cache
 @staff_only
 def api_keys(request):

@@ -4,15 +4,17 @@ import hashlib
 import secrets
 from datetime import timedelta
 
+from django.contrib.auth.hashers import is_password_usable
 from django.contrib.auth.models import User
 from django.db import transaction
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 from rest_framework.request import Request
 
 from common.models import AuditEvent
 from orders.locking import lock_user
 
-from .models import ApiKey
+from .models import ApiKey, TOTPDevice
 
 # Fixed marker so secret scanners (and our own error scrubber) can find a leak.
 KEY_MARKER = "cwk_"
@@ -35,15 +37,20 @@ def key_digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+@sensitive_variables("secret", "token")
 def create_key(user, name, days=DEFAULT_LIFETIME_DAYS):
     """``(row, secret)`` for ``user``; the secret exists nowhere else."""
     if not 1 <= days <= MAX_LIFETIME_DAYS:
         raise KeyRefused(f"Lifetime must be 1 to {MAX_LIFETIME_DAYS} days.")
     with transaction.atomic():
         current = lock_user(user)
-        # Re-read under the lock: a password change or demotion that committed
-        # since this request signed in must not be outlived by a new key.
-        if not may_hold_keys(current) or current.password != user.password:
+        # Re-read under the lock: a password change, demotion or MFA reset that
+        # committed since this request signed in must not be outlived by a new key.
+        if (
+            not may_hold_keys(current)
+            or current.password != user.password
+            or TOTPDevice.active_for(current) is None
+        ):
             raise KeyRefused("This account cannot create API keys.")
         token = KEY_MARKER + secrets.token_urlsafe(32)
         key = ApiKey.objects.create(
@@ -69,6 +76,8 @@ def revoke_key(key, actor):
 
 def revoke_user_keys(user):
     with transaction.atomic():
+        # Serialises with create_key, whose new row this query could not see.
+        lock_user(user)
         live = list(
             ApiKey.objects.select_for_update()
             .filter(user=user, revoked_at__isnull=True)
@@ -83,25 +92,74 @@ def revoke_user_keys(user):
             _record("auth.api_key_revoked", user, key)
 
 
-def revoke_keys_on_password_change(
+def _save_ends_keys(user: User, update_fields: frozenset[str] | None) -> bool:
+    def written(field):
+        return update_fields is None or field in update_fields
+
+    if (
+        (written("is_active") and not user.is_active)
+        or (written("is_staff") and not user.is_staff)
+        or (written("is_superuser") and user.is_superuser)
+    ):
+        return True
+    if not written("password"):
+        return False
+    # A rehash at login is not a change: Django clears ``_password`` for it.
+    if user._password is not None:
+        return True
+    if user.has_usable_password():
+        return False
+    # ``set_unusable_password`` leaves no ``_password``; only the switch counts.
+    stored = User.objects.filter(pk=user.pk).values_list("password", flat=True)
+    return bool(is_password_usable(stored.first()))
+
+
+def revoke_keys_before_user_save(
     sender: type[User],
     instance: User,
     update_fields: frozenset[str] | None = None,
     **kwargs: object,
 ) -> None:
-    """Runs before and after the user row is written.
+    """Before the write, so a failed revoke blocks the change.
 
-    Before, so a failed revoke blocks the change. After, to catch a key created
-    in between, which the row lock now rules out from here on. A rehash at
-    login is not a change: Django clears ``_password`` for it.
+    ``QuerySet.update()`` sends no signal; the live check still refuses the key.
     """
-    if instance.pk is None:
+    ends = not instance._state.adding and _save_ends_keys(instance, update_fields)
+    instance._ends_api_keys = ends
+    if ends:
+        revoke_user_keys(instance)
+
+
+def revoke_keys_after_user_save(
+    sender: type[User], instance: User, **kwargs: object
+) -> None:
+    """Again after it, for a key created before the row lock was held."""
+    if getattr(instance, "_ends_api_keys", False):
+        revoke_user_keys(instance)
+
+
+def revoke_keys_before_factor_save(
+    sender: type[TOTPDevice],
+    instance: TOTPDevice,
+    update_fields: frozenset[str] | None = None,
+    **kwargs: object,
+) -> None:
+    """Disabling or re-enrolling MFA ends the keys it vouched for.
+
+    Before the write, which keeps the ``User -> TOTPDevice`` lock order.
+    """
+    if instance._state.adding or instance.enabled:
         return
-    if update_fields is not None and "password" not in update_fields:
-        return
-    if instance._password is None and instance.has_usable_password():
-        return
-    revoke_user_keys(instance)
+    if update_fields is None or "enabled" in update_fields:
+        revoke_user_keys(instance.user)
+
+
+def revoke_keys_before_factor_delete(
+    sender: type[TOTPDevice], instance: TOTPDevice, origin: object, **kwargs: object
+) -> None:
+    # A deleted user takes its keys with it; only a removed factor revokes.
+    if getattr(origin, "model", type(origin)) is TOTPDevice:
+        revoke_user_keys(instance.user)
 
 
 def record_use(request: Request) -> None:
