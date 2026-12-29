@@ -24,7 +24,7 @@ code outside the package imports from the package itself.
 """
 
 from ..models import REFUND_ALLOWED_TRANSITIONS
-from .admission import reserve_refund
+from .admission import matching_amount, reserve_refund
 from .amounts import parse_amount
 from .attribution import ExpiredRowChanged, echo_candidate
 from .errors import (
@@ -63,6 +63,7 @@ __all__ = [
     "execute_reserved_refund",
     "gateway_refund_key",
     "issue_refund",
+    "matching_amount",
     "parse_amount",
     "recover_and_settle",
     "refund_payment",

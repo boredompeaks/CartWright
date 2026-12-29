@@ -35,12 +35,17 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
 from common.audit import (
     log_api_action,
     log_api_actions,
     log_api_mutations,
     log_mutation,
     model_field_changes,
+)
+from common.idempotency import (
+    API_KEY_IDEMPOTENCY_PARAMETER,
+    idempotent_for_api_keys,
 )
 from common.models import AuditEvent
 from common.money import quantize_money
@@ -475,16 +480,20 @@ def _catalogue_payload(request):
     ),
     post=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             201: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
 )
 @api_view(["GET", "POST"])
+@accepts_api_key
 @permission_classes([HasProductsWriteOrReadOnly])
+@idempotent_for_api_keys
 def product_list(request):
 
     if request.method == "GET":
@@ -581,36 +590,43 @@ def _save_product_update(request, serializer):
     ),
     put=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
     patch=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
     delete=extend_schema(
+        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
             204: None,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
             409: ERROR_ENVELOPE_REF,
-        }
+        },
     ),
 )
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
+@accepts_api_key
 @permission_classes([HasProductsWriteOrReadOnly])
+@idempotent_for_api_keys
 def product_detail(request, slug):
 
     try:
@@ -752,16 +768,20 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
 
 @extend_schema(
     request=_INVENTORY_ADJUST_REQUEST,
+    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
     responses={
         201: _INVENTORY_ADJUST_RESPONSE,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
         404: ERROR_ENVELOPE_REF,
     },
 )
 @api_view(["POST"])
+@accepts_api_key
 @permission_classes([HasInventoryAdjust])
+@idempotent_for_api_keys
 def inventory_adjust(request):
     """POST /admin/inventory/adjustments: thin REST wrapper over ``adjust_stock``.
 
@@ -916,15 +936,19 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
 
 @extend_schema(
     request=BulkPriceRequestSerializer,
+    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
     responses={
         200: BulkPriceResponseSerializer,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
     },
 )
 @api_view(["POST"])
+@accepts_api_key
 @permission_classes([HasProductsWrite])
+@idempotent_for_api_keys
 def bulk_price(request):
     """POST /admin/products/bulk-price: all-or-nothing price update.
 
@@ -1000,15 +1024,19 @@ def bulk_price(request):
 
 @extend_schema(
     request=BulkStockRequestSerializer,
+    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
     responses={
         201: BulkStockResponseSerializer,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
     },
 )
 @api_view(["POST"])
+@accepts_api_key
 @permission_classes([HasInventoryAdjust])
+@idempotent_for_api_keys
 def bulk_stock(request):
     """POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
 

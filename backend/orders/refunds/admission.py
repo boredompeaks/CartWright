@@ -81,7 +81,7 @@ def _refuse_cash_on_delivery(order):
         )
 
 
-def _matching_amount(order, reservation, amount):
+def matching_amount(order, reservation, amount):
     """A keyed retry's explicit amount must equal the stored one."""
     explicit_amount = parse_amount(amount, order.currency)
     if explicit_amount != quantize_money(reservation.amount):
@@ -114,7 +114,7 @@ def _resume_pending(order, reservation, *, amount, reason, claim_issued):
     claim to the worker.
     """
     if amount is not None:
-        _matching_amount(order, reservation, amount)
+        matching_amount(order, reservation, amount)
     if reservation.gateway_refund_id is not None:
         if _fingerprint_reason(reservation.reason) != _fingerprint_reason(reason):
             raise RefundRefused(
@@ -333,7 +333,7 @@ def reserve_refund(
                 # Retry in place: the unique index owns this key. A different amount is
                 # a different request, not a retry. An expired row only gets here after
                 # verify_expired_reopen checked the provider, outside this lock.
-                explicit_amount = _matching_amount(order, reservation, amount)
+                explicit_amount = matching_amount(order, reservation, amount)
 
         _refuse_unresolved_attempts(
             order,

@@ -962,7 +962,7 @@ class S12AnnotationContractTests(SimpleTestCase):
         )
         for code in (400, 404, 409, 502):
             self.assertEqual(_ref_schema(op["responses"], code), ERROR_REF, code)
-        self.assertEqual(op["security"], [{"jwtAuth": []}])
+        self.assertEqual(op["security"], [{"jwtAuth": []}, {"apiKeyAuth": []}])
 
     def test_payment_verify_requires_the_gateway_triple(self):
         op = self._op("/api/v1/store/orders/payment/verify/", "post")

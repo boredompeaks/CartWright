@@ -14,6 +14,7 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Added
 
+- feat(accounts): per-user staff API keys (`Authorization: Api-Key`) for the admin and catalogue API, created in the admin with MFA, with `Idempotency-Key` required on every write made with a key. Run migrations before the new release serves traffic. See `backend/docs/api-keys.md`.
 - feat(orders): GST tax invoice PDFs, created when an order ships (`issue_gst_documents`, every minute under Celery beat), for the order's owner, account or guest (`GET .../orders/<id>/invoice/`) and from the order admin. Set the address and GSTIN under Invoice settings; run migrations.
 - feat(orders): GST credit note PDFs, created when a refund settles, or when a cash on delivery parcel is refused, returned or cancelled (`GET .../orders/<id>/credit-note/` and the order admin); run migrations.
 - feat(ops): Prometheus metrics on an unpublished `:9808` listener (web and Celery worker), load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.

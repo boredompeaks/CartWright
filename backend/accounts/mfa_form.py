@@ -9,9 +9,9 @@ from django import forms
 from django.apps import apps
 from django.conf import settings
 from django.contrib.admin.forms import AdminAuthenticationForm
-from rest_framework.throttling import SimpleRateThrottle
 
 from common.permissions import requires_mfa
+from common.throttling import FailureThrottle
 
 from . import mfa_trust
 from .mfa_messages import (
@@ -27,51 +27,18 @@ ADMIN_LOGIN_THROTTLE_MESSAGE = (
 )
 
 
-class AdminLoginThrottle(SimpleRateThrottle):
+class AdminLoginThrottle(FailureThrottle):
     """Failed-attempt budget for the Django admin login form.
 
     DRF's throttles only see DRF views, so the API 'auth' budget never covered
-    this plain-Django door; this reuses the same cache-window primitive, keyed
-    per client ident and charged only on failed attempts. The rate is the
-    env-driven ``ADMIN_LOGIN_THROTTLE_RATE`` knob (empty disables it).
+    this plain-Django door. The rate is the env-driven
+    ``ADMIN_LOGIN_THROTTLE_RATE`` knob (empty disables it).
     """
 
     scope = "admin-login"
 
     def get_rate(self):
         return getattr(settings, "ADMIN_LOGIN_THROTTLE_RATE", None) or None
-
-    def get_cache_key(self, request, view):
-        # request is the plain HttpRequest the form carries; get_ident reads only
-        # headers/META. The view is unused but kept to match the base-class signature.
-        return self.cache_format % {
-            "scope": self.scope,
-            "ident": self.get_ident(request),
-        }
-
-    def _window(self, request):
-        """(key, now, history) for this ident, history pruned to the window."""
-        key = self.get_cache_key(request, None)
-        now = self.timer()
-        history = self.cache.get(key, [])
-        while history and history[-1] <= now - self.duration:
-            history.pop()
-        return key, now, history
-
-    def blocked(self, request):
-        """True when this ident has spent its failed-attempt budget."""
-        if self.rate is None:
-            return False
-        _, _, history = self._window(request)
-        return len(history) >= self.num_requests
-
-    def record_failure(self, request):
-        """Spend one unit of the budget (one failed admin login)."""
-        if self.rate is None:
-            return
-        key, now, history = self._window(request)
-        history.insert(0, now)
-        self.cache.set(key, history, self.duration)
 
 
 class MFAAdminAuthenticationForm(AdminAuthenticationForm):

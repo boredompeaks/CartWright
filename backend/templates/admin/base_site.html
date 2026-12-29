@@ -51,6 +51,7 @@ anonymous callers get no box, so the login page is unchanged.{% endcomment %}
     <a href="/admin/onboarding/">Guide</a>
     {% if backoffice_wizard_incomplete %}<a href="{% url 'backoffice:wizard' %}">Finish setup guide</a>{% endif %}
     <a href="{% url 'backoffice:preferences' %}">Preferences</a>
+    <a href="{% url 'backoffice:api_keys' %}">API keys</a>
     <form id="global-search" action="{% url 'admin-global-search' %}" method="get" role="search">
       <label for="global-search-q" class="visually-hidden">Search orders, products and customers</label>
       <input type="search" id="global-search-q" name="q" maxlength="200" autocomplete="off"

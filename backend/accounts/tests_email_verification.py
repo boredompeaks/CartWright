@@ -7,6 +7,7 @@ from importlib import import_module
 from unittest import mock
 
 from django.contrib.admin.models import CHANGE, LogEntry
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import Group, Permission, User
 from django.contrib.contenttypes.models import ContentType
 from django.core import mail
@@ -272,9 +273,10 @@ class PendingVerificationBackfillTests(TransactionTestCase):
             account("active", is_active=True)
             account("superuser", is_superuser=True)
             account("seen", last_login=timezone.now())
-            erased = account("erased")
-            erased.set_unusable_password()
-            erased.save()
+            # No save(): live signal handlers expect the schema at head.
+            User.objects.filter(pk=account("erased").pk).update(
+                password=make_password(None)
+            )
             account("permitted").user_permissions.add(Permission.objects.first())
             Address.objects.create(
                 user=account("has_address"),
