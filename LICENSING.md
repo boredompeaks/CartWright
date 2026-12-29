@@ -5,43 +5,41 @@ Cartwright is **source-available**, not open source. It is licensed under the
 the Change License.
 
 The short version: you can read, run, modify, and share the code freely for
-non-production work. Small single-brand stores can also run it in production
-for free. Agencies deploying it for clients, hosted/multi-tenant services,
-and production above the volume limits need a commercial license.
+non-production work, including client demos. You can also run one live store of
+your own for free, up to 500 orders a month. Client stores, hosted services and
+larger or additional stores need a commercial license.
 
 Full terms are in [`LICENSE`](LICENSE). This page is a plain-language summary,
 not a substitute for it.
 
 ## What is free
 
-**Non-production use** - local development, testing, security review, and
-internal proof-of-concept deployments.
+**Evaluation and demos** - development, testing, evaluation and demonstrations.
+This includes proofs of concept, and an agency, studio or freelancer building
+and showing a demo store to a client or prospective client. A demo must not take
+real payments or accept real customer orders.
 
-**Limited production use** - no charge, only if *all* of these hold:
+**Your own store** - one live store that sells your own goods or services, up to
+**500 orders per calendar month**, with no sales limit. If you pass the order
+limit, you have **60 days** to obtain a commercial license or return below it,
+and your store may keep running during that time.
 
-- you are an individual or single-brand merchant,
-- you run at most one live storefront instance,
-- you sell only your own physical or digital goods,
-- GMV through the Licensed Work is at most **INR 2,00,000 (or USD 2,500) per
-  calendar month**, and
-- you complete at most **100 orders per calendar month**.
-
-"Production Use" means any deployment that processes live customer traffic,
-real payments, or live order/inventory operations.
+"Production Use" means running the work, in whole or in part, to take real
+orders or real payments or to serve real customers.
 
 ## What needs a commercial license
 
-- **Agency / studio / client deployment** - using, modifying, white-labeling,
-  or deploying the work for a third-party client, or handing a forked instance
-  to one.
-- **Hosted or managed SaaS** - running it as a multi-tenant platform, hosted
-  storefront builder, or managed commerce service for third parties.
-- **Production above the limits** - more than one storefront, or GMV/order
-  volume above the thresholds above.
+Each of these needs a license before it goes live:
 
-For a Single-Brand Commercial License, an Agency/Studio Unlimited-Client
-License, or a Design Partner agreement, contact
-**Uzair Malkani - biochem1981@gmail.com**.
+- **Client stores** - Production Use for, or handed over to, a client or any
+  other third party, whether paid or unpaid.
+- **Hosted services** - offering the work to third parties as a hosted, managed
+  or multi-tenant commerce service.
+- **Larger or additional stores** - Production Use beyond the free limits for
+  your own store.
+
+Commercial licenses come in three sizes: single store, five stores and unlimited
+stores. Contact **Uzair Malkani - biochem1981@gmail.com**.
 
 ## Why BSL
 

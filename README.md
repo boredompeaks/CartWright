@@ -83,15 +83,14 @@ install: `docker compose up` does not migrate the database.
 [`LICENSE`](LICENSE) is the **Business Source License 1.1**. It is
 source-available, not an OSI open-source licence.
 
-- Non-production use (local development, testing, security evaluation, internal
-  proof of concept) needs no commercial licence.
-- Production use is free only if you are an individual or single-brand merchant
-  running at most one live storefront for your own goods, and stay within both
-  INR 2,00,000 (or USD 2,500) of gross merchandise volume and 100 completed
-  orders per calendar month.
-- **Deploying, modifying or white-labelling it for a client, or handing a client
-  a forked instance, needs a commercial licence.** So does hosting it as a
-  service for third parties, or production use above those limits.
+- Evaluation and demos (development, testing, proofs of concept, showing a demo
+  store to a client) need no commercial licence, as long as no real payments or
+  customer orders are taken.
+- One live store selling your own goods or services is free up to 500 completed
+  orders per calendar month, with no sales limit. Over that, you have 60 days to
+  get a commercial licence or return below it.
+- **A client store, paid or unpaid, needs a commercial licence.** So does hosting
+  it as a service for third parties, or a larger or additional store.
 - Each version changes to Apache 2.0 four years after it is first made publicly
   available under this licence.
 
