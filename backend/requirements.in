@@ -186,3 +186,6 @@ pip-tools==7.7.0
 #     does. With only simple_output set, mutmut dies on a cp1252 console with
 #     UnicodeEncodeError on the braille character it writes to stdout.
 mutmut==2.5.1
+
+# Property-based tests (test-only, so not in requirements-prod.in).
+hypothesis==6.179.0

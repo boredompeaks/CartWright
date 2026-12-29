@@ -13,8 +13,8 @@ from common.testing import (
     TEST_RAZORPAY_KEY_SECRET,
     ApiTestCase,
 )
+from orders.checkout import replay as checkout_replay
 from orders.models import Order
-from orders.views import checkout as checkout_views
 from products.models import Product
 
 
@@ -271,7 +271,7 @@ class NoSecretsInLogTests(ApiTestCase):
             guest_token="logs-baseline-guest-token",
         )
         with self.assertLogs("orders.views.checkout", level="INFO") as logs:
-            response = checkout_views._collapse_onto_duplicate(guest_order, None, user)
+            response = checkout_replay.collapse_onto_duplicate(guest_order, None, user)
 
         self.assertEqual(response.status_code, 200)
         output = "\n".join(logs.output)

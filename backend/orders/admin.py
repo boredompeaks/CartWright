@@ -1192,12 +1192,20 @@ class CouponAdmin(RoleAwareModelAdmin):
         by the time ``save_model`` runs.
         """
         if not change:
+            super().save_model(request, obj, form, change)
             return
         stored = (
             type(obj).objects.filter(pk=obj.pk).values_list(*self.list_editable).first()
         )
         before = dict(zip(self.list_editable, stored or (), strict=False))
-        super().save_model(request, obj, form, change)
+        # Checkout moves used_count while this form is open: never write it back.
+        obj.save(
+            update_fields=[
+                f.name
+                for f in obj._meta.concrete_fields
+                if not f.primary_key and f.name != "used_count"
+            ]
+        )
         changes = model_field_changes(obj, self.list_editable, before=before)
         if changes:
             log_mutation(
@@ -1497,7 +1505,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             # [6.12.6] The request's own half of the privileged-action
             # trail; issue_refund records the money's half against the
             # Refund row. The hook never raises to its caller: the settle
-            # path contains it in a SAVEPOINT (refunds._run_on_settled) and
+            # path contains it in a SAVEPOINT (settlement.run_on_settled) and
             # the replay path in its own transaction below, both logging a
             # failure. A log_change failure is therefore contained without
             # swallowing it inside an already-aborted transaction.

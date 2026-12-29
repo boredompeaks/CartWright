@@ -13,9 +13,9 @@ from rest_framework.test import APIClient
 from common.admin import RoleAwareModelAdmin
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import ApiTestCase
-from orders import refunds as refunds_module
 from orders.admin import RefundRequestAdmin
 from orders.models import Order, OrderItem, Refund, RefundRequest
+from orders.refunds import gateway as refund_gateway
 from orders.serializers import RefundRequestSerializer
 from orders.state import CAPTURED_MONEY_PAYMENT_STATUSES, PAYMENT_ALLOWED_TRANSITIONS
 from orders.views.refund import refund_request_amount
@@ -1022,7 +1022,7 @@ class ApprovalTransactionBoundaryTests(TransactionTestCase):
         request.user = self.finance
 
         with patch.object(
-            refunds_module, "refund_payment", side_effect=fake_refund_payment
+            refund_gateway, "refund_payment", side_effect=fake_refund_payment
         ):
             model_admin._approve_refund_request(
                 request, self.request_record, "Approved after inspection"
