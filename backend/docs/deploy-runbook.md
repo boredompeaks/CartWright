@@ -341,8 +341,8 @@ forward.
    import_module("accounts.migrations.0008_backfill_pending_verification").backfill(apps, None)'
    ```
 
-   It repeats the upgrade's own rule (signed up, never signed in, never edited by
-   staff, still inactive) and is safe to run again. Each person can then use the
+   It repeats the upgrade's own rule (signed up, never verified or signed in,
+   never edited by staff) and is safe to run again. Each person can then use the
    link already sent to them, or, once it has expired, ask for a new one:
    `POST /api/v1/account/resend-verification/` with `{"email": "..."}`.
 
