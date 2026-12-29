@@ -1,6 +1,7 @@
 import json
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from django.contrib.auth.models import AnonymousUser, User
@@ -54,9 +55,15 @@ def make_staff(username="live-staff"):
     )
 
 
+def viewer():
+    """A request context for someone allowed to read the audit stream."""
+    user = User(username="stream-viewer", is_superuser=True, is_active=True)
+    return {"request": SimpleNamespace(user=user)}
+
+
 def render_activity(**context):
     template = Template("{% load activity %}{% activity_stream limit=limit %}")
-    return template.render(Context(context))
+    return template.render(Context({**context, **viewer()}))
 
 
 class RevisionTokenTests(TestCase):
@@ -302,7 +309,7 @@ class ActivityStreamTests(TestCase):
         template = Template(
             "{% load activity %}{% activity_stream limit=10 order=order %}"
         )
-        html = template.render(Context({"order": first}))
+        html = template.render(Context({"order": first, **viewer()}))
         self.assertIn("First-Marker", html)
         self.assertNotIn("Second-Marker", html)
 

@@ -498,8 +498,9 @@ def _env_language_code(name, default):
 
 LANGUAGE_CODE = _env_language_code("LANGUAGE_CODE", "en-us")
 
-# Languages a staff member may pick for the admin.
-LANGUAGES = [
+# Languages a staff member may pick for the admin. Not Django's LANGUAGES, which
+# also feeds the published ``lang`` enum of the schema endpoint.
+ADMIN_LANGUAGES = [
     ("en-us", "English"),
     ("fr", "French"),
     ("sw", "Swahili"),

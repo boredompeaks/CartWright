@@ -12,7 +12,7 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
 
-from backoffice.export import EXPORT_CHUNK_SIZE, export_csv_response_or_offload
+from backoffice.export import EXPORT_CHUNK_SIZE, csv_stream_response
 from backoffice.timezones import format_export_datetime, fresh_site_timezone
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
@@ -988,7 +988,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     format_export_datetime(order.created_at, export_tz),
                 ]
 
-        return export_csv_response_or_offload(
+        return csv_stream_response(
             filename="orders.csv",
             header=[
                 "id",
@@ -999,8 +999,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 "coupon",
                 "created_at",
             ],
-            rows=rows,
-            row_count_hint=queryset.count(),
+            rows=rows(),
         )
 
 

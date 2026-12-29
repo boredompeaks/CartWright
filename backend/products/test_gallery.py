@@ -297,6 +297,9 @@ class ProductGalleryQueryCountTests(ApiTestCase):
             self.client.login(username="gallery-admin", password="S3cure-Passphrase!")
         )
         self._seed(2, "Admin Small")
+        # The first request also fills the content-type and store-timezone
+        # caches; count only warm requests.
+        self.client.get("/admin/products/product/")
         with CaptureQueriesContext(connection) as small_ctx:
             res = self.client.get("/admin/products/product/")
         self.assertEqual(res.status_code, 200)

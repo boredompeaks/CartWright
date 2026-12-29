@@ -2102,6 +2102,7 @@ class AccountAdminListQueryTests(ApiTestCase):
         self.client.force_login(self.root)
 
     def _count(self, url):
+        self.client.get(url)  # fill the store-timezone cache; count warm only
         with CaptureQueriesContext(connection) as queries:
             res = self.client.get(url)
         self.assertEqual(res.status_code, 200)

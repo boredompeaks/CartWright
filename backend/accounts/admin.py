@@ -274,6 +274,29 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             role for role in STAFF_ROLES if user_may_assign_role(request.user, role)
         )
 
+    def _holds_above_ceiling(self, request, obj):
+        """Whether ``obj`` holds a role the caller could not have granted.
+
+        Such an account may be reduced (deactivated), never reactivated or have
+        its sign-in identity rewritten: either would hand out that role.
+        """
+        if obj is None or self._is_self_edit(request, obj):
+            return False
+        return bool(
+            self._restricted_roles(request, obj.groups.filter(name__in=STAFF_ROLES))
+        )
+
+    def _desired_roles(self, request, held, submitted):
+        """The submitted roles, plus held ones the caller cannot move.
+
+        Those are never offered, so their absence from a POST means nothing.
+        """
+        return set(submitted) | {
+            group
+            for group in held
+            if not user_may_assign_role(request.user, group.name)
+        }
+
     def _restricted_roles(self, request, groups):
         return sorted(
             group.name
@@ -359,7 +382,9 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         before the form is validated or any password is written.
         """
         target = self.model._default_manager.filter(pk=unquote(str(id))).first()
-        if self._target_is_higher_tier(request.user, target):
+        if self._target_is_higher_tier(
+            request.user, target
+        ) or self._holds_above_ceiling(request, target):
             raise PermissionDenied(
                 "You do not have permission to change this account's password."
             )
@@ -380,7 +405,11 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         ):
             # Even a Django superuser may not rewrite its own flags: a self
             # lockout has no other door back in.
-            return readonly + self.PRIVILEGE_FLAGS
+            readonly += self.PRIVILEGE_FLAGS
+        if self._holds_above_ceiling(request, obj):
+            readonly += ("username", "email")
+            if not obj.is_active:
+                readonly += ("is_active",)
         return readonly
 
     @admin.display(description="Your own account")
@@ -453,8 +482,10 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         """
         if "staff_roles" not in form.cleaned_data:
             return
-        desired = set(form.cleaned_data["staff_roles"])
         held = {g for g in obj.groups.all() if g.name in STAFF_ROLES}
+        desired = set(form.cleaned_data["staff_roles"])
+        if not self._is_self_edit(request, obj):
+            desired = self._desired_roles(request, held, desired)
         if self._is_self_edit(request, obj):
             # Defense in depth: no one moves their own roles, whatever the path.
             if desired != held:
@@ -569,7 +600,11 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         # The interstitial reports the diff, it does not validate it: the form's
         # queryset stays the authority on the commit leg.
         submitted = {pk for pk in request.POST.getlist("staff_roles") if pk.isdigit()}
-        desired = set(Group.objects.filter(pk__in=submitted, name__in=STAFF_ROLES))
+        desired = self._desired_roles(
+            request,
+            held,
+            Group.objects.filter(pk__in=submitted, name__in=STAFF_ROLES),
+        )
         added = sorted(desired - held, key=lambda group: group.name)
         removed = sorted(held - desired, key=lambda group: group.name)
         # A change this caller may not commit gets the refusal now, not a

@@ -329,9 +329,9 @@ class ExportTimezoneTests(ApiTestCase):
             response = self.admin.export_csv(self.request, queryset)
             response_body(response)
 
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(2):
             export(small)
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(2):
             export(large)
 
     def test_fresh_site_timezone_reads_the_store_zone(self):

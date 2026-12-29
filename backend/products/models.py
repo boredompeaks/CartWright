@@ -32,7 +32,9 @@ def validate_image_size(image):
     enforcement point; size is read via seek/tell because upload wrappers do
     not all expose .size.
     """
-    if not image or not image.file:
+    # A stored file passed this when uploaded; reopening it would fail every
+    # later save of a row whose file has gone missing.
+    if not image or getattr(image, "_committed", False) or not image.file:
         return
     handle = image.file
     size = getattr(handle, "size", None)
@@ -418,6 +420,29 @@ class Product(models.Model):
                     for name in self._VARIANT_AGGREGATE_FIELDS:
                         setattr(self, name, getattr(persisted, name))
             self._save_with_generated_slug(*args, **kwargs)
+
+    def adopt_image_into_gallery(self):
+        """Give a gallery-less ``image`` its row: an empty gallery clears it."""
+        if not self.image or ProductImage.objects.filter(product=self).exists():
+            return
+        ProductImage.objects.create(
+            product=self, image=self.image.name, is_primary=True
+        )
+
+    def mirror_image_into_gallery(self):
+        """After a direct ``image`` write, the primary gallery row follows it."""
+        if not self.image:
+            return
+        primary = (
+            ProductImage.objects.filter(product=self)
+            .order_by("-is_primary", "position", "id")
+            .first()
+        )
+        if primary is None:
+            primary = ProductImage(product=self)
+        primary.image = self.image.name
+        primary.is_primary = True
+        primary.save()
 
     def delete(self, *args, **kwargs):
         with transaction.atomic():

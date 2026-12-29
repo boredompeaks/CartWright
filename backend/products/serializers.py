@@ -364,6 +364,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         variants = validated_data.pop("variants", None)
         product = super().create(validated_data)
+        product.mirror_image_into_gallery()
         if variants is None:
             ProductVariant.objects.create(
                 product=product,
@@ -391,6 +392,8 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         if price is not None and not has_variants:
             validated_data["price"] = price
         instance = super().update(instance, validated_data)
+        if validated_data.get("image"):
+            instance.mirror_image_into_gallery()
         if variants is not None:
             self._replace_variants(instance, variants)
         elif has_variants and price is not None:
