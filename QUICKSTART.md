@@ -19,9 +19,14 @@ store; follow the commands it prints to create the superuser and enrol MFA. See
 
 ## 2. Add a product
 
-Sign in at `http://localhost:8000/admin/`, add a product (leave variants alone),
-then select it in the product list and run "Adjust stock". Note its ID, which is
-in the address bar on its edit page.
+1. Sign in at `http://localhost:8000/admin/` and add a product: fill in its
+   name, category and description.
+2. Under "Variants", fill in one row: a name (for example `50 ml`) and a price.
+   Save. A product cannot be saved without a variant.
+3. In the product list, tick the product, choose "Adjust stock of selected
+   products…" and press "Go". Keep "Add or remove", enter a quantity (for
+   example 10), pick a reason and press "Apply adjustment".
+4. Note the product's ID, which is in the address bar on its edit page.
 
 ## 3. Set the gateway test keys
 

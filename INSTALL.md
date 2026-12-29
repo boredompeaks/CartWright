@@ -71,8 +71,9 @@ docker compose exec backend python manage.py seed_shipping_methods
 ```
 
 Sign in at `http://localhost:8000/admin/` with the password and the current
-code. The catalogue starts empty: add a product, then give it stock by selecting
-it in the product list and running "Adjust stock". A product with two or more
+code. The catalogue starts empty: add a product with at least one variant (a name
+and a price), save it, then give it stock by selecting it in the product list and
+running "Adjust stock of selected products…". A product with two or more
 variants is stocked
 [through the API](INTEGRATION.md#staff-roles-and-variant-stock), by an account
 with the `inventory` or `admin` staff role.

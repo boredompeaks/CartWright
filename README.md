@@ -25,6 +25,7 @@ No throughput, latency or memory figures are published here.
   returns, refunds, customer accounts.
 - **Admin** (`/admin/`): catalogue, stock, orders, refunds, staff roles, audit
   log. Staff sign in with a second factor.
+- **GST documents**: PDF invoices and credit notes for orders taxed under GST.
 - **Workers**: a Celery worker and scheduler for email, reservation expiry and
   payment recovery, on Redis.
 - **Integrations**: a Razorpay payment adapter (others plug into the same
