@@ -100,7 +100,7 @@ class ProductImageForm(forms.ModelForm):
 
 
 class ProductImageInlineFormSet(BaseInlineFormSet):
-    MAX_IMAGES = 10
+    MAX_IMAGES = ProductImage.MAX_PER_PRODUCT
 
     def clean(self):
         super().clean()
@@ -139,7 +139,7 @@ class ProductImageInline(admin.TabularInline):
     verbose_name = "Images"
     verbose_name_plural = "Images"
     extra = 0
-    max_num = 10
+    max_num = ProductImage.MAX_PER_PRODUCT
     fields = ("preview", "image", "alt_text", "position", "is_primary")
     readonly_fields = ("preview",)
     ordering = ("position", "id")

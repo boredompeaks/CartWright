@@ -296,17 +296,19 @@ class ProductSerializer(serializers.ModelSerializer):
 
 
 class _ProductWriteSerializer(serializers.ModelSerializer):
-    """Staff write surface: product identity/tax-agnostic metadata + variants.
+    """Staff write surface: product identity, photo and variants.
 
-    Strict cutover: product-level price/stock/size/weight/image/tax keys and
-    any unknown key are rejected with 400. Variants are required on create and
+    Strict cutover: product-level price/stock/size/weight/tax keys and any
+    unknown key are rejected with 400. Variants are required on create and
     may be replaced on update; a create without them is never minted a default.
     """
 
     _REJECTED_KEYS = frozenset(
-        {"price", "stock", "size", "weight_grams", "image", "tax_code", "hsn_code"}
+        {"price", "stock", "size", "weight_grams", "tax_code", "hsn_code"}
     )
-    _ALLOWED_KEYS = frozenset({"name", "slug", "description", "category", "variants"})
+    _ALLOWED_KEYS = frozenset(
+        {"name", "slug", "description", "category", "image", "variants"}
+    )
 
     variants = _ProductVariantWriteSerializer(
         many=True, required=False, allow_empty=False
@@ -320,6 +322,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             "slug",
             "description",
             "category",
+            "image",
             "created_at",
             "variants",
         ]
@@ -471,6 +474,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                 {"variants": ["At least one variant is required."]}
             )
         product = super().create(validated_data)
+        product.mirror_image_into_gallery()
         self._replace_variants(product, variants, opening=True)
         return product
 
@@ -480,10 +484,41 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             # Before the product row lock taken by Product.save(): the nested
             # variant writes below re-enter this same transaction-scoped lock.
             lock_catalogue_aggregates()
+        writes_image = "image" in validated_data
+        if writes_image:
+            replaced = self._lock_replaced_image(instance, validated_data["image"])
         instance = super().update(instance, validated_data)
         if variants is not None:
             self._replace_variants(instance, variants)
+        if writes_image:
+            # After the variants: dropping a row nulls the variant photos on it.
+            instance.mirror_image_into_gallery(replaced)
         return instance
+
+    @staticmethod
+    def _lock_replaced_image(product, upload):
+        """The stored ``image`` this write replaces, read under the product row
+        lock: ``product`` was loaded before it and may name an older file."""
+        replaced = (
+            Product.objects.select_for_update(no_key=True)
+            .values_list("image", flat=True)
+            .get(pk=product.pk)
+        )
+        rows = ProductImage.objects.filter(product=product)
+        if (
+            upload
+            and not rows.filter(is_primary=True).exists()
+            and rows.count() >= ProductImage.MAX_PER_PRODUCT
+        ):
+            raise serializers.ValidationError(
+                {
+                    "image": [
+                        "A product can have at most "
+                        f"{ProductImage.MAX_PER_PRODUCT} images."
+                    ]
+                }
+            )
+        return replaced
 
     def _mint_movement(self, product, *, variant, delta, stock_after):
         request = self.context.get("request")

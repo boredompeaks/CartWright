@@ -4513,10 +4513,10 @@ components:
     Patched_ProductWrite:
       type: object
       description: |-
-        Staff write surface: product identity/tax-agnostic metadata + variants.
+        Staff write surface: product identity, photo and variants.
 
-        Strict cutover: product-level price/stock/size/weight/image/tax keys and
-        any unknown key are rejected with 400. Variants are required on create and
+        Strict cutover: product-level price/stock/size/weight/tax keys and any
+        unknown key are rejected with 400. Variants are required on create and
         may be replaced on update; a create without them is never minted a default.
       properties:
         id:
@@ -4539,6 +4539,10 @@ components:
         category:
           type: string
           maxLength: 50
+        image:
+          type: string
+          format: uri
+          nullable: true
         created_at:
           type: string
           format: date-time
@@ -5511,10 +5515,10 @@ components:
     _ProductWrite:
       type: object
       description: |-
-        Staff write surface: product identity/tax-agnostic metadata + variants.
+        Staff write surface: product identity, photo and variants.
 
-        Strict cutover: product-level price/stock/size/weight/image/tax keys and
-        any unknown key are rejected with 400. Variants are required on create and
+        Strict cutover: product-level price/stock/size/weight/tax keys and any
+        unknown key are rejected with 400. Variants are required on create and
         may be replaced on update; a create without them is never minted a default.
       properties:
         id:
@@ -5537,6 +5541,10 @@ components:
         category:
           type: string
           maxLength: 50
+        image:
+          type: string
+          format: uri
+          nullable: true
         created_at:
           type: string
           format: date-time

@@ -442,6 +442,20 @@ class Product(models.Model):
             product=self, image=self.image.name, is_primary=True
         )
 
+    def mirror_image_into_gallery(self, replaced=""):
+        """After a direct ``image`` write, the primary gallery row follows it;
+        clearing ``image`` drops the row that held ``replaced``."""
+        if not self.image:
+            if replaced:
+                ProductImage.objects.filter(product=self, image=replaced).delete()
+            return
+        primary = ProductImage.objects.filter(product=self, is_primary=True).first()
+        if primary is None:
+            primary = ProductImage(product=self)
+        primary.image = self.image.name
+        primary.is_primary = True
+        primary.save()
+
     def delete(self, *args, **kwargs):
         with transaction.atomic():
             lock_products_for_delete([self.pk])
@@ -762,6 +776,8 @@ class Product(models.Model):
 
 
 class ProductImage(models.Model):
+    MAX_PER_PRODUCT = 10
+
     product = models.ForeignKey(
         Product,
         on_delete=models.CASCADE,

@@ -1588,12 +1588,12 @@ class ProductSerializerFieldsTests(ApiTestCase):
         )
 
     def test_legacy_product_write_fields_are_not_declared(self):
-        """Strict cutover: price/stock/size/weight/image are variant fields; the
-        product write serializer only exposes identity metadata plus variants."""
+        """Strict cutover: price/stock/size/weight are variant fields; the product
+        write serializer exposes identity metadata, the photo and variants."""
         from products.serializers import _ProductWriteSerializer
 
         fields = _ProductWriteSerializer().fields
-        for forbidden in ("price", "stock", "size", "weight_grams", "image"):
+        for forbidden in ("price", "stock", "size", "weight_grams"):
             with self.subTest(field=forbidden):
                 self.assertNotIn(forbidden, fields)
         self.assertIn("variants", fields)
