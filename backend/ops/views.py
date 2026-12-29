@@ -12,6 +12,7 @@ from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
 from backoffice.audit_format import format_audit_entry
 from common import pressure
 from common.admission import admission_snapshot
@@ -158,6 +159,7 @@ _HEALTH_DETAIL_SCHEMA = {
     },
 )
 @api_view(["GET"])
+@accepts_api_key
 @permission_classes([HasReportsRead])
 def health_detail(request):
     """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""

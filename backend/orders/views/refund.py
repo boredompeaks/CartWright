@@ -12,6 +12,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
 from common.money import quantize_money
 from common.permissions import HasRefundsCreate
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
@@ -131,6 +132,7 @@ _REFUND_RECEIPT = inline_serializer(
     },
 )
 @api_view(["POST"])
+@accepts_api_key
 @permission_classes([HasRefundsCreate])
 def admin_order_refund(request, order_id):
     """[R-1.14] POST /api/v1/admin/orders/:id/refund — refund a captured payment.

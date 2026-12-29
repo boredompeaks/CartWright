@@ -13,7 +13,12 @@ from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
 from common.audit import log_api_action
+from common.idempotency import (
+    API_KEY_IDEMPOTENCY_PARAMETER,
+    idempotent_for_api_keys,
+)
 from common.models import AuditEvent
 from common.permissions import (
     HasOrdersCancel,
@@ -90,6 +95,7 @@ _PAGE_PARAMS = [
     responses={200: _ORDER_PAGE, 401: ERROR_ENVELOPE_REF, 403: ERROR_ENVELOPE_REF},
 )
 @api_view(["GET"])
+@accepts_api_key
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
     """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
@@ -124,6 +130,7 @@ def admin_order_list(request):
     },
 )
 @api_view(["GET"])
+@accepts_api_key
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
     """GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
@@ -150,19 +157,24 @@ def _may_fulfil(user, order):
 
 @extend_schema(
     request=None,
+    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
         401: ERROR_ENVELOPE_REF,
+        400: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
         404: ERROR_ENVELOPE_REF,
         409: ERROR_ENVELOPE_REF,
     },
 )
 @api_view(["POST"])
+@accepts_api_key
 @permission_classes([HasOrdersFulfill])
+@idempotent_for_api_keys
 def admin_order_fulfill(request, order_id):
     """POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
-    lock, so concurrent calls cannot skip a step; deliberately not idempotent.
+    lock, so concurrent calls cannot skip a step. Not idempotent unless the
+    caller is an API key, which must send ``Idempotency-Key``.
     Callers holding only ``orders.fulfill`` are scoped to the fulfilment
     queue, and an out-of-queue order gets the same 404 as an unknown id."""
     with transaction.atomic():
@@ -263,6 +275,7 @@ def admin_order_fulfill(request, order_id):
     },
 )
 @api_view(["POST"])
+@accepts_api_key
 @permission_classes([HasOrdersCancel])
 def admin_order_cancel(request, order_id):
     """POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only

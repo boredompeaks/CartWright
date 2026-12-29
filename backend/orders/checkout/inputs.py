@@ -8,6 +8,8 @@ from django.core.validators import validate_email
 from rest_framework import status
 from rest_framework.response import Response
 
+from common.idempotency import IDEMPOTENCY_KEY_HEADER  # noqa: F401 -- re-export
+
 from ..models import Order
 from ..state import PAYMENT_METHOD_COD, PAYMENT_METHOD_PREPAID
 
@@ -45,9 +47,6 @@ def requested_payment_method(body):
             status=status.HTTP_400_BAD_REQUEST,
         )
     return normalized, None
-
-
-IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 
 
 # Mirrors the Order.idempotency_key width: a 400 here, not a database error.

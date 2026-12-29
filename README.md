@@ -107,6 +107,7 @@ Commercial licensing: Uzair Malkani, biochem1981@gmail.com.
 | [`INTEGRATION.md`](INTEGRATION.md) | API use without a storefront, payment webhook, extension points |
 | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml) | API schema (staff-only live UI at `/api/v1/schema/swagger-ui/`) |
 | [`backend/docs/api-contract.md`](backend/docs/api-contract.md) | permissions and idempotency, which the schema does not show |
+| [`backend/docs/api-keys.md`](backend/docs/api-keys.md) | staff API keys for scripts and integrations |
 | [`backend/docs/architecture.md`](backend/docs/architecture.md) | how the pieces fit |
 | [`backend/docs/deploy-runbook.md`](backend/docs/deploy-runbook.md) | operating a deployment |
 | [`backend/docs/runbook-incident-recovery.md`](backend/docs/runbook-incident-recovery.md) | incidents |

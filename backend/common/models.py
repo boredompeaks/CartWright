@@ -40,6 +40,29 @@ def default_notification_outbox_expiry():
     )
 
 
+class IdempotencyRecord(models.Model):
+    """One completed keyed write and the answer it got (common.idempotency)."""
+
+    user = models.ForeignKey(
+        "auth.User", on_delete=models.CASCADE, related_name="idempotency_records"
+    )
+    key = models.CharField(max_length=128)
+    fingerprint = models.CharField(max_length=64)
+    status_code = models.PositiveSmallIntegerField(null=True)
+    body = models.JSONField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "key"], name="uniq_idempotency_user_key"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.user_id}:{self.key}"
+
+
 class AuditEvent(models.Model):
     """One immutable business event: what happened, to what, by whom, when.
 

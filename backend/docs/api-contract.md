@@ -58,6 +58,9 @@ the status-family label (`validation_error`, `not_authenticated`,
   endpoint, but its `{"error": ...}` bodies go through the same middleware,
   so the envelope is uniform there too.
 
+Admin and catalogue routes that accept a staff API key, and the
+`Idempotency-Key` rules for key callers, are in [`api-keys.md`](api-keys.md).
+
 Catalogue search (`GET /api/v1/store/products/?search=`) accepts at most
 100 characters (Unicode code points). A longer term is a 400 with the message
 under `details.search`. On PostgreSQL, names are also matched word by word (so
