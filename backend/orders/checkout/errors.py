@@ -1,9 +1,11 @@
 """Refusals raised to roll a whole placement back."""
 
+COUPON_LIMIT_MESSAGE = "This coupon has reached its usage limit"
+
 
 class CouponUsageUnavailable(Exception):
     def __init__(self):
-        super().__init__("This coupon has reached its usage limit")
+        super().__init__(COUPON_LIMIT_MESSAGE)
 
 
 class CodDisabled(Exception):

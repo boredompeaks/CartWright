@@ -42,6 +42,7 @@ from .cart_lines import (
 )
 from .coupons import reserve_coupon, resolve_checkout_coupon
 from .errors import (
+    COUPON_LIMIT_MESSAGE,
     CodDisabled,
     CodTotalOverCap,
     CouponUsageUnavailable,
@@ -540,7 +541,9 @@ def _refusal_response(exc):
         )
     # A 400 with the reason: never a 500, never silent free shipping.
     if isinstance(exc, ShippingUnavailable):
-        return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            {"error": exc.public_message}, status=status.HTTP_400_BAD_REQUEST
+        )
     if isinstance(exc, UnknownRegion):
         message = "Enter a recognised state or union territory."
         return Response(
@@ -559,7 +562,9 @@ def _refusal_response(exc):
             status=status.HTTP_409_CONFLICT,
         )
     if isinstance(exc, CouponUsageUnavailable):
-        return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            {"error": COUPON_LIMIT_MESSAGE}, status=status.HTTP_400_BAD_REQUEST
+        )
     # Tax: refuse, never charge zero.
     logger.warning("Checkout refused: tax could not be priced: %s", exc)
     return Response(

@@ -12,7 +12,7 @@ from ..inventory import coupon_committed_uses, valid_coupon_hold_count
 from ..models import Coupon, Order
 from ..serializers import money_string
 from .cart_lines import public_unit_price
-from .errors import CouponUsageUnavailable
+from .errors import COUPON_LIMIT_MESSAGE, CouponUsageUnavailable
 from .inputs import is_coupon_code
 
 
@@ -77,7 +77,7 @@ def _load_checkout_coupon(coupon_code, subtotal_amount):
             None,
             Decimal("0.00"),
             Response(
-                {"error": "This coupon has reached its usage limit"},
+                {"error": COUPON_LIMIT_MESSAGE},
                 status=status.HTTP_400_BAD_REQUEST,
             ),
         )
