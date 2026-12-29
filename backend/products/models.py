@@ -429,15 +429,14 @@ class Product(models.Model):
             product=self, image=self.image.name, is_primary=True
         )
 
-    def mirror_image_into_gallery(self):
-        """After a direct ``image`` write, the primary gallery row follows it."""
+    def mirror_image_into_gallery(self, replaced=""):
+        """After a direct ``image`` write, the primary gallery row follows it;
+        clearing ``image`` drops the row that held ``replaced``."""
         if not self.image:
+            if replaced:
+                ProductImage.objects.filter(product=self, image=replaced).delete()
             return
-        primary = (
-            ProductImage.objects.filter(product=self)
-            .order_by("-is_primary", "position", "id")
-            .first()
-        )
+        primary = ProductImage.objects.filter(product=self, is_primary=True).first()
         if primary is None:
             primary = ProductImage(product=self)
         primary.image = self.image.name

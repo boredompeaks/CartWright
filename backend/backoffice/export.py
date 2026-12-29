@@ -10,7 +10,7 @@ EXPORT_CHUNK_SIZE = 500
 CSV_CONTENT_TYPE = "text/csv"
 _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]")
 # Spreadsheets evaluate a cell that opens with one of these.
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 class CsvStreamingResponse(StreamingHttpResponse):

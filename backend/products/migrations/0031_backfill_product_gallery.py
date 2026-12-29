@@ -5,12 +5,11 @@ products that already have a gallery, so an interrupted or repeated apply
 converges. Old code writes ``image`` without a gallery row: pause catalogue
 writes during a rolling deploy.
 
-Reverse removes only rows still identical to what this wrote; the file stays
-referenced by ``Product.image``.
+Reverse keeps the rows, which cannot be told apart from ones staff made;
+reversing 0030 drops the table.
 """
 
 from django.db import migrations, transaction
-from django.db.models import F
 
 CHUNK = 500
 
@@ -44,16 +43,9 @@ def backfill(apps, schema_editor):
         last = chunk[-1][0]
 
 
-def remove_backfilled(apps, schema_editor):
-    ProductImage = apps.get_model("products", "ProductImage")
-    ProductImage.objects.using(schema_editor.connection.alias).filter(
-        image=F("product__image"), alt_text="", position=0, is_primary=True
-    ).delete()
-
-
 class Migration(migrations.Migration):
     atomic = False
 
     dependencies = [("products", "0030_productvariant_image_productimage")]
 
-    operations = [migrations.RunPython(backfill, remove_backfilled)]
+    operations = [migrations.RunPython(backfill, migrations.RunPython.noop)]

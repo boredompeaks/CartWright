@@ -391,9 +391,10 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         has_variants = instance.variants.exists()
         if price is not None and not has_variants:
             validated_data["price"] = price
+        replaced = instance.image.name
         instance = super().update(instance, validated_data)
-        if validated_data.get("image"):
-            instance.mirror_image_into_gallery()
+        if "image" in validated_data:
+            instance.mirror_image_into_gallery(replaced)
         if variants is not None:
             self._replace_variants(instance, variants)
         elif has_variants and price is not None:

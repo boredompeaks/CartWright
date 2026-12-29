@@ -236,6 +236,38 @@ class GalleryTests(ApiTestCase):
         self.assertEqual(old.image.name, self.stored_image())
         self.assertIn("api", old.image.name)
 
+    def patch_image(self, image, format):
+        self.client.force_authenticate(make_staff("api", ROLE_CATALOGUE))
+        response = self.client.patch(
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"image": image},
+            format=format,
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_an_api_upload_overwrites_no_picture_when_none_is_primary(self):
+        first = self.row("one.png")
+        name = first.image.name
+
+        self.patch_image(png("new.png"), "multipart")
+
+        first.refresh_from_db()
+        self.assertEqual(first.image.name, name)
+        self.assertEqual(
+            self.product.images.get(is_primary=True).image.name, self.stored_image()
+        )
+
+    def test_an_image_cleared_through_the_api_stays_cleared(self):
+        image = self.row("only.png", primary=True)
+        Product.objects.filter(pk=self.product.pk).update(image=image.image.name)
+
+        self.patch_image(None, "json")
+        self.client.force_login(User.objects.get(username="root"))
+        self.assertEqual(self.post().status_code, 302)
+
+        self.assertFalse(self.stored_image())
+        self.assertFalse(self.product.images.exists())
+
     def test_a_gallery_edit_reaches_the_cached_catalogue(self):
         image = self.row("a.png", primary=True)
         listing = "/api/v1/store/products/"
@@ -248,7 +280,7 @@ class GalleryTests(ApiTestCase):
 
         self.assertIn("Fresh", self.client.get(listing).content.decode())
 
-    def test_backfill_is_chunked_rerunnable_and_reversible(self):
+    def test_backfill_is_chunked_rerunnable_and_reverses_without_loss(self):
         migration = import_module("products.migrations.0031_backfill_product_gallery")
         legacy = self.legacy_image()
         second = self.make_product(name="Second")
@@ -273,11 +305,10 @@ class GalleryTests(ApiTestCase):
                 ]
             ),
         )
-        migration.remove_backfilled(apps, editor)
-        self.assertEqual(
-            list(ProductImage.objects.values_list("image", flat=True)),
-            ["products/gallery/k.png"],
-        )
+        rows = list(ProductImage.objects.values_list("pk", flat=True))
+        reverse = migration.Migration.operations[0].reverse_code
+        reverse(apps, editor)
+        self.assertEqual(list(ProductImage.objects.values_list("pk", flat=True)), rows)
 
 
 class AuditStreamGateTests(ApiTestCase):
@@ -378,13 +409,35 @@ class SuperadminCeilingTests(ApiTestCase):
 
 class ExportTests(ApiTestCase):
     def test_formula_openers_are_quoted_and_numbers_stay_numbers(self):
-        cells = ["=1", "+1", "-1", "@a", "\tx", "\rx", "safe", Decimal("-2.50"), -3]
+        cells = [
+            "=1",
+            "+1",
+            "-1",
+            "@a",
+            "\tx",
+            "\rx",
+            "\n=1",
+            "safe",
+            Decimal("-2.50"),
+            -3,
+        ]
 
         parsed = list(csv.reader(iter_csv(["h"], [cells])))[1:]
 
         self.assertEqual(
             parsed[0],
-            ["'=1", "'+1", "'-1", "'@a", "'\tx", "'\rx", "safe", "-2.50", "-3"],
+            [
+                "'=1",
+                "'+1",
+                "'-1",
+                "'@a",
+                "'\tx",
+                "'\rx",
+                "'\n=1",
+                "safe",
+                "-2.50",
+                "-3",
+            ],
         )
 
     def export(self, model_path, objects, **extra):
