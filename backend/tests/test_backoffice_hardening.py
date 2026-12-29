@@ -238,6 +238,30 @@ class GalleryTests(ApiTestCase):
             [(old.pk, old.image.name)],
         )
 
+    def test_saving_never_drops_a_photo_the_gallery_does_not_hold(self):
+        # The variant migration pools variant photos, so a gallery can be
+        # non-empty and still miss the product's own photo.
+        Product.objects.filter(pk=self.product.pk).update(image="products/front.png")
+        self.row("variant.png")
+
+        self.assertEqual(self.post().status_code, 302)
+
+        self.assertEqual(self.stored_image(), "products/front.png")
+        self.assertEqual(
+            list(self.product.images.filter(is_primary=True).values_list("image")),
+            [("products/front.png",)],
+        )
+
+    def test_more_pooled_photos_than_the_cap_can_be_saved_but_not_grown(self):
+        for index in range(11):
+            self.row(f"{index}.png", position=index, primary=index == 0)
+
+        self.assertEqual(self.post().status_code, 302)
+        response = self.post({11: {"image": png("new.png")}})
+
+        self.assertContains(response, "at most 10 images")
+        self.assertEqual(self.product.images.count(), 11)
+
     def test_a_gallery_edit_reaches_the_cached_catalogue(self):
         image = self.row("a.png", primary=True)
         listing = "/api/v1/store/products/"

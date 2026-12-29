@@ -774,6 +774,11 @@ class VariantCutoverMigrationTests(TransactionTestCase):
             restored = Variant0After.objects.get(pk=moved.pk)
             self.assertEqual(restored.image.name, "products/variants/old-photo.png")
             self.assertTrue(Product0.objects.filter(pk=legacy.pk).exists())
+
+            # The variant photo stayed pooled, so the gallery is not empty;
+            # applying again must still restore the product's own photo.
+            self._migrate(self._leaves())
+            assert_both_photos_once()
         finally:
             self._migrate(self._leaves())
 

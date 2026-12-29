@@ -427,8 +427,15 @@ class Product(models.Model):
             self._save_with_generated_slug(*args, **kwargs)
 
     def adopt_image_into_gallery(self):
-        """Give a gallery-less ``image`` its row: an empty gallery clears it."""
-        if not self.image or ProductImage.objects.filter(product=self).exists():
+        """Give an ``image`` the gallery does not hold its primary row, before
+        the admin writes the gallery back to ``image``. A gallery of pooled
+        variant photos alone does not hold it."""
+        if not self.image:
+            return
+        rows = ProductImage.objects.filter(product=self)
+        if rows.filter(
+            models.Q(is_primary=True) | models.Q(image=self.image.name)
+        ).exists():
             return
         ProductImage.objects.create(
             product=self, image=self.image.name, is_primary=True

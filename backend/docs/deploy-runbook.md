@@ -185,7 +185,7 @@ until its last instance stops. The new code will not sell a product with no
 variant. Once the old instances are gone, and after every roll forward
 following a code rollback, run `manage.py backfill_variants` (safe to repeat).
 It gives each such product a `Default` variant from its legacy price and stock,
-pools new variant photos and refreshes the catalogue price columns. A variant
+gives new product photos their gallery row, pools new variant photos and refreshes the catalogue price columns. A variant
 whose legacy price is zero or negative is left unpriced and logged: set a price
 to sell it.
 

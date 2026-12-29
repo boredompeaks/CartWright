@@ -1,8 +1,8 @@
 """Give every product ``image`` its primary gallery row.
 
 Chunked, one transaction per chunk under the product row locks, and skips
-products that already have a gallery, so an interrupted or repeated apply
-converges. Old code writes ``image`` without a gallery row: pause catalogue
+products with a primary row or a row for that file, so an interrupted or
+repeated apply converges, also over pooled variant photos. Old code writes ``image`` without a gallery row: pause catalogue
 writes during a rolling deploy.
 
 Reverse removes only rows still identical to what this wrote; the file stays
@@ -10,7 +10,7 @@ referenced by ``Product.image``.
 """
 
 from django.db import migrations, transaction
-from django.db.models import F
+from django.db.models import F, Q
 
 CHUNK = 500
 
@@ -34,6 +34,7 @@ def backfill(apps, schema_editor):
             filled = set(
                 ProductImage.objects.using(alias)
                 .filter(product_id__in=[pk for pk, _ in chunk])
+                .filter(Q(is_primary=True) | Q(image=F("product__image")))
                 .values_list("product_id", flat=True)
             )
             ProductImage.objects.using(alias).bulk_create(

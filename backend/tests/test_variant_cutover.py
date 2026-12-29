@@ -140,6 +140,16 @@ class BackfillCommandTests(ApiTestCase):
         self.assertEqual((variant.price, variant.stock), (Decimal("100.00"), 5))
         self.assertEqual(product.variant_min_price, Decimal("100.00"))
 
+    def test_a_photo_old_code_uploaded_gets_its_gallery_row_once(self):
+        product = legacy_product(Product, "late-photo", image="products/late.png")
+        self.run_command()
+        self.run_command()
+
+        self.assertEqual(
+            list(product.images.values_list("image", "is_primary")),
+            [("products/late.png", True)],
+        )
+
     def test_does_not_bring_back_a_photo_staff_removed(self):
         variant = self.make_variant(price=Decimal("5.00"))
         ProductVariant.objects.filter(pk=variant.pk).update(

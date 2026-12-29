@@ -18,6 +18,7 @@ class Command(BaseCommand):
             ProductVariant, Product, ProductImage, alias=alias, relink=False
         )
         variant_backfill.create_default_variants(ProductVariant, Product, alias=alias)
+        variant_backfill.adopt_product_images(Product, alias=alias)
         variant_backfill.refresh_aggregates(ProductVariant, Product, alias=alias)
         invalidate_catalogue()
         self.stdout.write("variant backfill complete")

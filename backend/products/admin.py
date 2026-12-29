@@ -107,7 +107,9 @@ class ProductImageInlineFormSet(BaseInlineFormSet):
         submitted = self.total_form_count()
         if self.management_form.is_valid():
             submitted = self.management_form.cleaned_data.get("TOTAL_FORMS", submitted)
-        if submitted - len(self.deleted_forms) > self.MAX_IMAGES:
+        # The variant migration can pool past the cap: keep those saveable.
+        limit = max(self.MAX_IMAGES, self.initial_form_count())
+        if submitted - len(self.deleted_forms) > limit:
             raise ValidationError(
                 f"A product can have at most {self.MAX_IMAGES} images."
             )

@@ -148,6 +148,21 @@ def create_default_variants(Variant, Product, *, alias):
             _create_default_variant(Variant, product, alias)
 
 
+def adopt_product_images(Product, *, alias):
+    """Give photos uploaded by pre-gallery code their row. Live models only."""
+    uncovered = (
+        Product.objects.using(alias)
+        .exclude(image="")
+        .exclude(image=None)
+        .exclude(images__is_primary=True)
+    )
+    for pk in list(uncovered.order_by("pk").values_list("pk", flat=True)):
+        with transaction.atomic(using=alias):
+            product = _locked_product(Product, pk, alias)
+            if product is not None:
+                product.adopt_image_into_gallery()
+
+
 def refresh_aggregates(Variant, Product, *, alias):
     """Recompute the catalogue columns of every product from its variants."""
     ids = list(Product.objects.using(alias).order_by("pk").values_list("pk", flat=True))
