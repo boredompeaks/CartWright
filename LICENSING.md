@@ -22,7 +22,9 @@ real payments or accept real customer orders.
 **Your own store** - one live store that sells your own goods or services, up to
 **500 orders per calendar month**, with no sales limit. If you pass the order
 limit, you have **60 days** to obtain a commercial license or return below it,
-and your store may keep running during that time.
+and your store may keep running during that time. That 60-day period is
+available once in any 12 months; pass the limit again within them and you need a
+commercial license to keep running above it.
 
 "Production Use" means running the work, in whole or in part, to take real
 orders or real payments or to serve real customers.
@@ -35,8 +37,8 @@ Each of these needs a license before it goes live:
   other third party, whether paid or unpaid.
 - **Hosted services** - offering the work to third parties as a hosted, managed
   or multi-tenant commerce service.
-- **Larger or additional stores** - Production Use beyond the free limits for
-  your own store.
+- **Larger or additional stores** - Production Use beyond what the free terms
+  for your own store allow, including the 60-day period.
 
 Commercial licenses come in three sizes: single store, five stores and unlimited
 stores. Contact **Uzair Malkani - biochem1981@gmail.com**.

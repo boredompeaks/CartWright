@@ -294,7 +294,8 @@ once variant stock becomes enforceable end to end.
 - **Free:** evaluation and demos, including client demos with no real payments
   or orders; one live store selling your own goods or services, up to 500
   completed orders per calendar month, with no sales limit and 60 days to
-  license or return below it.
+  license or return below it, available once in any 12 months (a second overage
+  within them needs a Commercial License to keep running above the limit).
 - **Needs a Commercial License:** client stores (paid or unpaid), hosted or
   multi-tenant services, and larger or additional stores. Sizes: single store,
   five stores, unlimited stores.

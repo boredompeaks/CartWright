@@ -88,7 +88,9 @@ source-available, not an OSI open-source licence.
   customer orders are taken.
 - One live store selling your own goods or services is free up to 500 completed
   orders per calendar month, with no sales limit. Over that, you have 60 days to
-  get a commercial licence or return below it.
+  get a commercial licence or return below it. That period is available once in
+  any 12 months; pass the limit again within them and you need a commercial
+  licence to keep running above it.
 - **A client store, paid or unpaid, needs a commercial licence.** So does hosting
   it as a service for third parties, or a larger or additional store.
 - Each version changes to Apache 2.0 four years after it is first made publicly
