@@ -84,6 +84,19 @@ Restore into a new database. Never drop the current one.
 1. Stop writes: `docker compose stop backend worker beat`
 2. Back up the current state (§0), so you can compare. Add
    `BACKUP_RETENTION=1000` so this run prunes nothing you may need.
+
+   **If the database itself is gone** (dropped, or the `db` volume lost), there
+   is nothing to back up. Create an empty one instead, owned by the store's
+   database user, because step 3 connects through it:
+
+   ```sh
+   docker compose up -d --wait db
+   docker compose exec -T db sh -c 'createdb -U "$POSTGRES_USER" -O "$POSTGRES_USER" "$POSTGRES_DB"'
+   ```
+
+   "already exists" means `db` made it itself on an empty volume: carry on.
+   This is for the bundled `db` service. On UAT, create the database named in
+   `DATABASE_URL` on `cartwright-pg`.
 3. Restore with the backend image (the `db` container's older `pg_restore` may
    not read these dumps), as the owner of the backup directory: the dumps are
    readable by that user only. Do not loosen their permissions.
@@ -96,8 +109,8 @@ Restore into a new database. Never drop the current one.
       pg_restore --no-owner --no-privileges -d "${DATABASE_URL%/*}/$RESTORE_DB" /backups/cartwright-<stamp>.dump'
    ```
 
-   Pick the `<stamp>` from before the incident: step 2's dump is now the
-   newest. Each attempt creates a new database, so after a failure rerun the whole
+   Pick the `<stamp>` from before the incident: step 2's dump, if you took one,
+   is now the newest. Each attempt creates a new database, so after a failure rerun the whole
    block. Drop the leftovers once the incident is closed.
 
 4. Set `POSTGRES_DB` in `.env` to the name step 3 printed (or edit the database
