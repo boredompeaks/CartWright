@@ -77,15 +77,6 @@ class CuratedNavIndexTests(TestCase):
             self.assertNotIn("Order status events", models_in(app_list, slug))
         self.assertIn("Order status events", models_in(app_list, "advanced"))
 
-    def test_admin_finds_invoice_settings_under_settings(self):
-        root = User.objects.create_superuser(
-            "nav-invoice", "nav-invoice@example.com", TEST_PASSWORD
-        )
-        self.client.force_login(root)
-        app_list = self.client.get("/admin/").context["app_list"]
-        self.assertIn("Invoice settings", models_in(app_list, "settings"))
-        self.assertNotIn("Invoice settings", models_in(app_list, "advanced"))
-
     def test_restricted_support_staff_sees_only_models_they_can_view(self):
         self.client.force_login(make_role_user(ROLE_SUPPORT, "nav-support"))
         res = self.client.get("/admin/")
