@@ -139,6 +139,8 @@ From a source checkout, as a normal user:
 3. Back up (above), with the new version's script. The old containers keep running.
 4. `bash scripts/release.sh` - migrates before the new web code starts.
 5. `curl http://localhost:8000/health/`
+6. Coming from a build older than 1.0.0:
+   `docker compose exec backend python manage.py backfill_variants`
 
 `docker compose up -d --build` skips the migrations. `release.sh` always builds
 from the checkout, even when `CARTWRIGHT_IMAGE` names a published image, so
@@ -148,6 +150,7 @@ with a published image use the CLI (`pip install ./cli`) instead:
 cartwright pull --tag <version>
 cartwright up --tag <version> --migrate
 docker compose exec backend python manage.py backfill_totp_encryption
+docker compose exec backend python manage.py backfill_variants  # from before 1.0.0
 ```
 
 ### Replacing a placeholder secret key

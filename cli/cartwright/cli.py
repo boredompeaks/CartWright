@@ -102,7 +102,7 @@ def build_parser():
 
     p = sub.add_parser("image", help="print the image reference")
     p.add_argument("--image", help="full image reference (wins over --tag)")
-    p.add_argument("--tag", dest="version", help="image tag, e.g. v0.1.0")
+    p.add_argument("--tag", dest="version", help="image tag, e.g. v1.0.0")
 
     p = sub.add_parser("pull", help="pull the image")
     p.add_argument("--image")

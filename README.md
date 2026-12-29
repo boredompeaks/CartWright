@@ -5,15 +5,15 @@ background workers and a PostgreSQL database, built on Django. **The core is wha
 you deploy.** The Next.js storefront in `frontend/` is a reference client to
 read, copy or replace; the core runs without it.
 
-Version: `0.1.0` ([`VERSION`](VERSION)).
+Version: `1.0.0` ([`VERSION`](VERSION)).
 
 ## Measured facts
 
 | Fact | Figure | Source and conditions |
 |---|---|---|
-| Backend tests on PostgreSQL 17 | 5,982 ran; passed, with 1 skipped and 2 expected failures | [CI run 51933776031](https://github.com/boredompeaks/CartWright/actions/runs/51933776031), commit `2c5a2f9b` merged with `main`, 26 December 2026; the payment gateway is faked |
-| Backend coverage, statements and branches | 97.47% (CI fails under 90%) | same run |
-| API surface | 62 paths, 77 operations | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml); CI fails when it differs from the code |
+| Backend tests on PostgreSQL 17 | 6,521 ran; passed, with 1 skipped and 2 expected failures | [CI run 52547094985](https://github.com/boredompeaks/CartWright/actions/runs/52547094985), commit `4a3873e3` on `main`, 29 December 2026; the payment gateway is faked |
+| Backend coverage, statements and branches | 97.38% (CI fails under 90%) | same run |
+| API surface | 64 paths, 79 operations | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml); CI fails when it differs from the code |
 | Two buyers, one unit left | one checkout answers 201 and the other 409; of two payment verifications, one captures and one is refused | [`backend/tests/test_e2e_concurrency.py`](backend/tests/test_e2e_concurrency.py), in the same run; two concurrent requests, not a load test |
 
 No throughput, latency or memory figures are published here.
@@ -60,8 +60,6 @@ install: `docker compose up` does not migrate the database.
 
 ## Limits
 
-- **No GST invoices.** The tax engine can record tax lines on an order; the core
-  does not produce invoice documents.
 - **Tax is off** until you set `TAX_POLICY_ENABLED` and enter your own rates
   ([`backend/docs/tax.md`](backend/docs/tax.md)).
 - **Automatic refunds are off.** When money is captured for an order the store

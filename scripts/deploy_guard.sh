@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Health-gated deploy with automatic rollback to the recorded-good image.
 #
-#   CARTWRIGHT_IMAGE=ghcr.io/...:v0.2.0@sha256:<digest> \
-#   PREVIOUS_IMAGE=ghcr.io/...:v0.1.0@sha256:<digest> \
+#   CARTWRIGHT_IMAGE=ghcr.io/...:v1.0.1@sha256:<digest> \
+#   PREVIOUS_IMAGE=ghcr.io/...:v1.0.0@sha256:<digest> \
 #     scripts/deploy_guard.sh [--dry-run]
 #
 # Images must be immutable: a @sha256: digest, or an explicit recorded tag

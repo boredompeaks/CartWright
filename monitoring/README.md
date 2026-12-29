@@ -182,8 +182,8 @@ a loud `DEPLOY_GUARD_ROLLBACK_COMPLETE` / `_UNHEALTHY` / `_FAILED` log line.
 `--dry-run` validates and prints the plan without touching anything.
 
 ```bash
-CARTWRIGHT_IMAGE=ghcr.io/...:v0.2.0@sha256:<digest> \
-PREVIOUS_IMAGE=ghcr.io/...:v0.1.0@sha256:<digest> \
+CARTWRIGHT_IMAGE=ghcr.io/...:v1.0.1@sha256:<digest> \
+PREVIOUS_IMAGE=ghcr.io/...:v1.0.0@sha256:<digest> \
   scripts/deploy_guard.sh            # add --dry-run to rehearse
 ```
 
