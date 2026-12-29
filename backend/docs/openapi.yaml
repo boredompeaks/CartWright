@@ -4027,9 +4027,8 @@ components:
           nullable: true
         quantity:
           type: integer
-          maximum: 9223372036854775807
+          maximum: 2147483647
           minimum: 0
-          format: int64
         created_at:
           type: string
           format: date-time
@@ -4624,9 +4623,8 @@ components:
           readOnly: true
         quantity:
           type: integer
-          maximum: 9223372036854775807
+          maximum: 2147483647
           minimum: 0
-          format: int64
         subtotal:
           type: string
           format: decimal
@@ -5677,9 +5675,8 @@ components:
           type: boolean
         position:
           type: integer
-          maximum: 9223372036854775807
+          maximum: 32767
           minimum: 0
-          format: int64
         size_value:
           type: string
           format: decimal
