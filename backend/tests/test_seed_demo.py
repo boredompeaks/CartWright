@@ -26,7 +26,7 @@ from rest_framework.test import APIClient
 
 from common.roles import ROLE_SUPPORT, STAFF_ROLES
 from orders.management.commands import seed_demo
-from orders.models import Coupon, Order, OrderItem
+from orders.models import Coupon, Invoice, Order, OrderItem
 from products.models import Product, StockMovement
 
 # Hand-written literals pinning the exact demo set: a change to STAFF_ROLES or the
@@ -318,6 +318,23 @@ class SeedDemoCleanupTests(TestCase):
             ),
             set(STAFF_ROLES),
         )
+
+    def test_cleanup_removes_an_invoiced_demo_order(self):
+        _run()
+        for number, order in enumerate(
+            Order.objects.filter(user__username__startswith="demo-"), start=1
+        ):
+            Invoice.objects.create(
+                order=order,
+                financial_year="26-27",
+                sequence=number,
+                number=f"INV/26-27/{number:06d}",
+                issued_on=timezone.localdate(),
+                data={},
+            )
+        self.assertTrue(Invoice.objects.exists())
+        _run("--cleanup")
+        self.assertFalse(Invoice.objects.exists())
 
     def test_cleanup_is_idempotent(self):
         foreign = self._make_foreign_rows()

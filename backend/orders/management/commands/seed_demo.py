@@ -49,7 +49,7 @@ from django.utils import timezone
 
 from common.roles import STAFF_ROLES
 from orders.management.commands.seed_e2e import _database_is_a_test_db
-from orders.models import Coupon, Order, OrderItem
+from orders.models import Coupon, Invoice, Order, OrderItem
 from products.models import Product, StockMovement
 
 DEMO_TAG = "demo-"
@@ -109,6 +109,7 @@ def _demo_orders():
 
 def clean():
     """Delete every demo-tagged row. Order matters for FK constraints."""
+    Invoice.objects.filter(order__in=_demo_orders()).delete()
     _demo_orders().delete()
     StockMovement.objects.filter(product__name__startswith=DEMO_TAG).delete()
     _demo_products().delete()

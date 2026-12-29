@@ -36,6 +36,7 @@ EXPECTED_BASE_KEYS = {
     "expire_reservations",
     "drain_notification_outbox",
     "purge_notification_outbox",
+    "issue_gst_documents",
 }
 EXPECTED_EXTRA_KEYS = {
     "drain_recorded_captures",

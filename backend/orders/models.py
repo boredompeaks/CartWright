@@ -2204,3 +2204,53 @@ class GuestClaimCode(models.Model):
     def __str__(self):
         # No digest and no code: this label lands in admin grids and logs.
         return f"Guest claim code #{self.pk} for order {self.order_id}"
+
+
+class Invoice(models.Model):
+    """A numbered GST invoice and the frozen content it was issued with."""
+
+    order = models.OneToOneField(
+        Order, on_delete=models.PROTECT, related_name="invoice"
+    )
+    financial_year = models.CharField(max_length=5)
+    sequence = models.PositiveIntegerField()
+    number = models.CharField(max_length=16, unique=True)
+    issued_on = models.DateField()
+    data = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("financial_year", "sequence"), name="invoice_year_sequence"
+            )
+        ]
+
+    def __str__(self):
+        return self.number
+
+
+class DocumentRefusal(models.Model):
+    """Why the sweep could not yet issue a GST document for an order."""
+
+    class Kind(models.TextChoices):
+        INVOICE = "invoice", "Invoice"
+        CREDIT_NOTE = "credit_note", "Credit note"
+
+    order = models.ForeignKey(
+        Order, on_delete=models.CASCADE, related_name="document_refusals"
+    )
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    reason = models.CharField(max_length=200)
+    attempted_at = models.DateTimeField()
+
+    class Meta:
+        verbose_name = "GST document problem"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("order", "kind"), name="documentrefusal_order_kind"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} for order {self.order_id}"

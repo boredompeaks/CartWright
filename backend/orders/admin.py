@@ -12,6 +12,7 @@ from django.http import Http404, HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
+from django.utils.html import format_html
 
 from common.admin import (
     CONFIRMATION_NOTE_FIELD,
@@ -42,12 +43,16 @@ from .events import notify_transition
 
 # The committed-uses count the coupon changelist displays (#236).
 from .inventory import coupon_committed_uses
+from .invoice_pdf import invoice_response
+from .invoices import InvoiceUnavailable, issue_invoice
 
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
 # the order dimensions only).
 from .models import (
     Coupon,
+    DocumentRefusal,
+    Invoice,
     Order,
     OrderItem,
     OrderStatusEvent,
@@ -318,6 +323,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         "coupon",
         "razorpay_order_id",
         "razorpay_payment_id",
+        "gst_invoice",
     )
     fieldsets = (
         (
@@ -327,6 +333,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             {"fields": ("user", "guest_email", "full_name", "phone")},
         ),
         ("Delivery address", {"fields": ("address", "city", "state", "pincode")}),
+        ("GST invoice", {"fields": ("gst_invoice",)}),
         (
             "Payment (server-computed — read only)",
             {
@@ -425,7 +432,55 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 name="orders_order_issue_refund",
             )
         ]
+        custom.append(
+            path(
+                "<path:object_id>/invoice/",
+                self.admin_site.admin_view(self.invoice_view),
+                name="orders_order_invoice",
+            )
+        )
         return custom + urls
+
+    @admin.display(description="Invoice")
+    def gst_invoice(self, obj):
+        if obj.pk is None:
+            return "—"
+        url = reverse("admin:orders_order_invoice", args=[obj.pk])
+        if Invoice.objects.filter(order=obj).exists():
+            return format_html(
+                '<a class="button" href="{}">Download GST invoice</a>', url
+            )
+        # Submits the surrounding change form, which carries the CSRF token.
+        return format_html(
+            '<button type="submit" class="button" formmethod="post"'
+            ' formaction="{}" formnovalidate>Issue GST invoice</button>',
+            url,
+        )
+
+    def invoice_view(self, request, object_id):
+        """POST issues the invoice if need be; GET only downloads one."""
+        issuing = request.method == "POST"
+        if not (
+            self.has_change_permission(request)
+            or (not issuing and self.has_view_permission(request))
+        ):
+            raise PermissionDenied
+        order = self.get_object(request, object_id)
+        if order is None:
+            raise Http404
+        try:
+            if issuing:
+                invoice = issue_invoice(order, early=True)
+            else:
+                invoice = Invoice.objects.filter(order=order).first()
+                if invoice is None:
+                    raise InvoiceUnavailable("none has been issued yet")
+            return invoice_response(invoice)
+        except InvoiceUnavailable as exc:
+            self.message_user(request, f"No invoice: {exc.message}.", messages.ERROR)
+            return HttpResponseRedirect(
+                reverse("admin:orders_order_change", args=[order.pk])
+            )
 
     def changelist_view(self, request, extra_context=None):
         """The grid a scoped viewer lands on IS the fulfilment queue.
@@ -1079,6 +1134,25 @@ class OrderTaxLineAdmin(RoleAwareModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False  # financial history is never deletable
+
+
+@admin.register(DocumentRefusal)
+class DocumentRefusalAdmin(RoleAwareModelAdmin):
+    """Orders the GST sweep could not document; rows clear once it can."""
+
+    capability_map = {"view": "orders.read"}
+    list_display = ("order", "kind", "reason", "attempted_at")
+    list_filter = ("kind",)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .exclude(kind=DocumentRefusal.Kind.INVOICE, order__invoice__isnull=False)
+        )
+
+    def has_add_permission(self, request):
+        return False
 
 
 @admin.register(Coupon)
