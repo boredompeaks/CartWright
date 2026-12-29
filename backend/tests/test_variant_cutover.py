@@ -13,6 +13,7 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase
 
+from cart.models import Cart, CartItem
 from common.testing import ApiTestCase
 from orders.checkout.cart_lines import public_unit_price
 from orders.models import Order, OrderItem
@@ -179,7 +180,11 @@ class UnpricedNeverSellsTests(ApiTestCase):
         self.make_user("buyer")
         _, token = self.api_login("buyer")
         self.auth(token)
-        self.seed_session_cart([(legacy_product(Product, "bare"), 1)])
+        # Cart add refuses such a product, so the line predates that gate.
+        self.seed_session_cart([])
+        CartItem.objects.create(
+            cart=Cart.objects.get(), product=legacy_product(Product, "bare")
+        )
 
         response = self.checkout()
 

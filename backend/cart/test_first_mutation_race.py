@@ -61,6 +61,7 @@ class ConcurrentFirstMutationTests(TransactionTestCase):
             stock=5,
             category="Floral",
         )
+        self.product.variants.create(name="Default", price="10.00", stock=5)
 
     def test_concurrent_first_mutations_share_one_session_and_cart(self):
         if connection.vendor != "postgresql":
@@ -150,6 +151,7 @@ class GuestIdentityCookieTests(TransactionTestCase):
             stock=5,
             category="Floral",
         )
+        product.variants.create(name="Default", price="10.00", stock=5)
 
         response = client.post(
             "/api/v1/store/cart/",
@@ -252,6 +254,7 @@ class GuestIdentityCookieTests(TransactionTestCase):
             stock=5,
             category="Floral",
         )
+        product.variants.create(name="Default", price="10.00", stock=5)
 
         response = client.post(
             "/api/v1/store/cart/",

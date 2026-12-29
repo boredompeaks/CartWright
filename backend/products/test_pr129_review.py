@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.contrib.auth.models import User
 from django.test import tag
 
+from cart.models import Cart, CartItem
 from common.roles import ROLE_CATALOGUE, sync_role_groups
 from common.testing import ApiTestCase
 from orders.models import Order
@@ -95,7 +96,11 @@ class VariantlessLegacyReadTests(ApiTestCase):
         self.make_user("legacy-buyer")
         self.api_login("legacy-buyer")
 
-        self.seed_session_cart([(self.product, 2)])
+        # Cart add refuses such a product, so the line predates that gate.
+        self.seed_session_cart([])
+        CartItem.objects.create(
+            cart=Cart.objects.get(), product=self.product, quantity=2
+        )
         cart = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(cart.status_code, 200, cart.data)
