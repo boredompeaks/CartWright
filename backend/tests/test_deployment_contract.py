@@ -1145,7 +1145,16 @@ def dockerfile_contract_problems(text, expected_bases, expected_installs):
 class ProdLockContractTests(SimpleTestCase):
     # The prod image runs Python 3.15, where mutmut's pony refuses to install;
     # every pinned invariant of the build layer stays untouched.
-    DEV_ONLY = ("pony", "mutmut", "mypy", "ruff", "coverage", "pre-commit", "pip-tools")
+    DEV_ONLY = (
+        "pony",
+        "mutmut",
+        "mypy",
+        "ruff",
+        "coverage",
+        "pre-commit",
+        "pip-tools",
+        "hypothesis",
+    )
 
     def test_dockerfile_installs_the_prod_lock_only(self):
         code = "\n".join(code_lines(read("backend/Dockerfile")))
