@@ -7,6 +7,10 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- fix(orders): adding a coupon in Django admin saves it; editing one no longer overwrites a redemption committed during the save.
+
 ### Added
 
 - feat(orders): GST tax invoice PDFs, created when an order ships (`issue_gst_documents`, every minute under Celery beat), for the order's owner, account or guest (`GET .../orders/<id>/invoice/`) and from the order admin. Set the address and GSTIN under Invoice settings; run migrations.
