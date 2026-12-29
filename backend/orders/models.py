@@ -1408,7 +1408,7 @@ class Refund(models.Model):
 
     def save(self, *args, **kwargs):
         # Instance-write guard mirroring ReturnRequest.save(): create and
-        # self-transitions pass; legal writers use _transition_refund.
+        # self-transitions pass; legal writers use transition_refund.
         update_fields = kwargs.get("update_fields")
         if (
             self.pk is not None
@@ -1434,7 +1434,7 @@ class Refund(models.Model):
         return super().save(*args, **kwargs)
 
 
-# The refund FSM table (asserted by orders.refunds._transition_refund and
+# The refund FSM table (asserted by orders.refunds.transition_refund and
 # by Refund.save above); lives beside the model like RETURN_ALLOWED_TRANSITIONS.
 REFUND_ALLOWED_TRANSITIONS = {
     Refund.Status.PENDING: {Refund.Status.PROCESSED, Refund.Status.FAILED},
