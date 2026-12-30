@@ -286,7 +286,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
                         self.request_by(),
                         order_id=order.pk,
                         amount=Decimal("300.00"),
-                        reason="retry",
+                        reason=row.reason,
                         idempotency_key="keep-1",
                         source="test",
                     )
@@ -560,7 +560,7 @@ class ReconcileCommandTests(RefundInFlightBase):
                 self.request_by(),
                 order_id=order.pk,
                 amount=Decimal("300.00"),
-                reason="retry after verified absence",
+                reason=row.reason,
                 idempotency_key="inflight-retry",
                 source="test",
             )
@@ -633,7 +633,7 @@ class ReconcileCommandTests(RefundInFlightBase):
                 self.request_by(),
                 order_id=order.pk,
                 amount=Decimal("100.00"),
-                reason="retry after verified absence",
+                reason=attempt.reason,
                 idempotency_key="a-key",
                 source="test",
             )
