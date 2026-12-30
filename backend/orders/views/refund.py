@@ -17,6 +17,7 @@ from accounts.models import ApiKey
 from common.money import quantize_money
 from common.permissions import HasRefundsCreate
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from orders import api_docs
 
 # The idempotency header contract is defined once, in checkout.
 from ..checkout.inputs import IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_MAX_LENGTH
@@ -110,6 +111,7 @@ _REFUND_RECEIPT = inline_serializer(
 )
 
 
+@api_docs.admin_refund
 @extend_schema(
     request=_REFUND_REQUEST,
     parameters=[
@@ -137,34 +139,10 @@ _REFUND_RECEIPT = inline_serializer(
 @accepts_api_key
 @permission_classes([HasRefundsCreate])
 def admin_order_refund(request, order_id):
-    """[R-1.14] POST /api/v1/admin/orders/:id/refund — refund a captured payment.
-
-    Spec 1.14 makes a paid order refundable in full or in part, and the
-    finance operator the one who reconciles payments and refunds ([1.31]), so
-    authority is the ``refunds.create`` capability (finance/admin). That is
-    the split spec 1.1 spells out: a catalogue manager must not be able to
-    issue refunds, and neither can a support agent who may read and fulfil
-    orders.
-
-    Two-phase and serialized: the reservation transaction locks the Order row
-    (this order's refund rows beside it, since they are the other half of the
-    balance being spent), recomputes the balance, and commits the PENDING row
-    before the gateway is called; the gateway call then runs outside every
-    transaction and outside the lock. Settlement writes PROCESSED and the
-    payment-dimension move in a short atomic block of its own, a definitive
-    gateway refusal leaves the attempt as a committed FAILED row with its
-    reservation released, and an ambiguous gateway outcome leaves it PENDING
-    with its reservation held (never silently released).
-
-    ``Idempotency-Key`` is REQUIRED: a missing/blank header is a 400 before
-    any core call, because every refund attempt must name the operator action
-    it belongs to. A keyed retry then collapses onto the refund it already
-    produced (no second gateway call).
-
-    The payment dimension moves to the choices orders.state already declares
-    (``partially_refunded`` / ``refunded``) — this writer is their first
-    writer, and no new choice was added for them.
-    """
+    # Two-phase: the PENDING row is committed under the Order lock, then the gateway
+    # is called outside any transaction. A definitive refusal commits FAILED and
+    # releases the reservation; an ambiguous outcome stays PENDING and holds it.
+    # The key is required so a retry never makes a second gateway call.
     body = _object_body(request.data)
 
     idempotency_key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
@@ -283,6 +261,7 @@ def refund_request_amount(order, item_ids):
     return quantize_money(total)
 
 
+@api_docs.refund_request
 @extend_schema(
     request=RefundRequestSerializer,
     responses={
@@ -296,10 +275,8 @@ def refund_request_amount(order, item_ids):
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def refund_request(request, order_id):
-    """POST /api/v1/store/orders/:id/refund-request/ — the customer's ask, not the
-    refund: no gateway call and no ``Refund`` row, so it never touches
-    ``payment_status``. The lookup is ownership-scoped and locked, and a
-    partial unique index bounds filings to one pending request per order."""
+    # A request only: no gateway call, no Refund row, payment_status untouched. A
+    # partial unique index allows one pending request per order.
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(

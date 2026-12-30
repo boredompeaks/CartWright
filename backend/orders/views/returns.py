@@ -25,6 +25,7 @@ from config.openapi import ERROR_ENVELOPE_REF
 # The merchant-configurable window lives in ops.SiteSettings (a leaf module, so
 # no cycle); CLOSED_RETURN_WINDOW_DAYS means returns are off (0).
 from ops.models import CLOSED_RETURN_WINDOW_DAYS, SiteSettings
+from orders import api_docs
 
 # The return-request row and the open-status tuple its duplicate guard reads.
 from ..models import (
@@ -292,6 +293,10 @@ _RETURN_CREATE_REQUEST = inline_serializer(
 
 
 @extend_schema_view(
+    get=api_docs.list_returns,
+    post=api_docs.create_return,
+)
+@extend_schema_view(
     get=extend_schema(
         parameters=[
             OpenApiParameter(
@@ -324,9 +329,8 @@ _RETURN_CREATE_REQUEST = inline_serializer(
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def return_requests(request):
-    """The customer's returns family root: GET lists the caller's own and POST
-    creates one. One url pattern dispatches both, since Django would otherwise
-    leave the second pattern unreachable behind the first."""
+    # One view for both methods: a second pattern on this path would be
+    # unreachable.
     if request.method == "POST":
         return _create_return_request(request)
     return _list_return_requests(request)
@@ -361,6 +365,7 @@ def _list_return_requests(request):
     )
 
 
+@api_docs.return_detail
 @extend_schema(
     responses={
         200: ReturnRequestSerializer,
@@ -371,9 +376,7 @@ def _list_return_requests(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def return_request_detail(request, return_request_id):
-    """GET .../returns/<pk>/ — ONE of the caller's returns. The lookup is
-    ownership-scoped, and the miss is one uniform 404 (never a 403 that confirms
-    the pk is real)."""
+    # Ownership-scoped; every miss is the same 404.
     try:
         return_row = ReturnRequest.objects.select_related("order").get(
             pk=return_request_id,

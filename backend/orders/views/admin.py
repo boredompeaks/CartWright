@@ -27,6 +27,7 @@ from common.permissions import (
     user_has_capability,
 )
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from orders import api_docs
 
 # A cancelled checkout releases its holds in the same transaction.
 from products.models import StockReservation
@@ -90,6 +91,7 @@ _PAGE_PARAMS = [
 ]
 
 
+@api_docs.admin_order_list
 @extend_schema(
     parameters=_PAGE_PARAMS,
     responses={200: _ORDER_PAGE, 401: ERROR_ENVELOPE_REF, 403: ERROR_ENVELOPE_REF},
@@ -98,8 +100,7 @@ _PAGE_PARAMS = [
 @accepts_api_key
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
-    """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
-    is the gate, so the queryset is unscoped unlike the customer list."""
+    # Unscoped on purpose: orders.read is the gate.
     orders = with_order_read_relations(Order.objects).order_by("-created_at", "-id")
 
     paginator = Paginator(
@@ -121,6 +122,7 @@ def admin_order_list(request):
     )
 
 
+@api_docs.admin_order_detail
 @extend_schema(
     responses={
         200: OrderSerializer,
@@ -133,9 +135,6 @@ def admin_order_list(request):
 @accepts_api_key
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
-    """GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
-    customer detail there is no ownership scoping, so an unknown id is a
-    plain uniform 404."""
     try:
         order = with_order_read_relations(Order.objects).get(id=order_id)
     except Order.DoesNotExist:
@@ -155,6 +154,7 @@ def _may_fulfil(user, order):
     )
 
 
+@api_docs.admin_fulfil
 @extend_schema(
     request=None,
     parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
@@ -172,11 +172,8 @@ def _may_fulfil(user, order):
 @permission_classes([HasOrdersFulfill])
 @idempotent_for_api_keys
 def admin_order_fulfill(request, order_id):
-    """POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
-    lock, so concurrent calls cannot skip a step. Not idempotent unless the
-    caller is an API key, which must send ``Idempotency-Key``.
-    Callers holding only ``orders.fulfill`` are scoped to the fulfilment
-    queue, and an out-of-queue order gets the same 404 as an unknown id."""
+    # Callers holding only orders.fulfill are scoped to the fulfilment queue; an
+    # order outside it gets the same 404 as an unknown id.
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)
@@ -264,6 +261,7 @@ def admin_order_fulfill(request, order_id):
     )
 
 
+@api_docs.admin_cancel
 @extend_schema(
     request=None,
     parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
@@ -280,10 +278,8 @@ def admin_order_fulfill(request, order_id):
 @permission_classes([HasOrdersCancel])
 @idempotent_for_api_keys
 def admin_order_cancel(request, order_id):
-    """POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only
-    ``pending`` carries a cancel edge, so a paid order's money returns through
-    the refund seam instead. Idempotent: a re-cancel is a no-op 200 with no
-    second audit row, and ``cancelled_at`` is written once."""
+    # Only unpaid orders cancel; paid money returns through the refund seam. A
+    # re-cancel writes no second audit row.
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)

@@ -37,6 +37,7 @@ from common.money import currency_exponent, is_supported_currency, quantize_mone
 # a model either; the SDK import stays inside init_sentry, so an unconfigured
 # process still never loads it.
 from common.sentry import init_sentry
+from config.api_tags import TAGS
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -1708,12 +1709,21 @@ def _repo_version():
 SPECTACULAR_SETTINGS = {
     "TITLE": "Cartwright API",
     "DESCRIPTION": (
-        "Cartwright headless commerce core -- storefront, accounts, admin "
-        "operations and the payment/carrier webhooks, under /api/v1/. "
-        "Money travels as decimal JSON values (minor units exist only at "
-        "the payment gateway). Every error response uses one envelope: "
-        "{error, code, details}."
+        "Store and staff API for Cartwright. All paths start with `/api/v1/` "
+        "on your store's host.\n\n"
+        "**Sign in**\n\n"
+        "- Shoppers: `account/storefront/login/`. Staff: `account/login/`. "
+        "Send the token as `Authorization: Bearer <access>`.\n"
+        "- Integrations: `Authorization: Api-Key <key>`, on operations that "
+        "list it.\n"
+        "- Guests: carts use cookies, so send `X-CSRFToken` on writes; guest "
+        "orders use `X-Guest-Order-Token`.\n\n"
+        "**Idempotency-Key**: send a new value for each action, and reuse it "
+        "only to retry that action.\n\n"
+        "**Errors** are always `{error, code, details}`. Money is a decimal "
+        "string; only the payment gateway uses minor units."
     ),
+    "TAGS": TAGS,
     "VERSION": _repo_version(),
     "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
     # The schema/UIs are browser pages, so staff reach them with the Django
@@ -1731,6 +1741,8 @@ SPECTACULAR_SETTINGS = {
     "POSTPROCESSING_HOOKS": [
         "drf_spectacular.hooks.postprocess_schema_enums",
         "config.openapi.type_blank_string_alternatives",
+        "config.openapi.deprecate_aliases",
+        "config.openapi.apply_response_notes",
     ],
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",

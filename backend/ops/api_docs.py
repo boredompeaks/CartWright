@@ -1,0 +1,15 @@
+"""Published text for the operations endpoints."""
+
+from config.api_docs import operation
+from config.api_tags import ADMIN_OPERATIONS
+
+health_detail = operation(
+    ADMIN_OPERATIONS,
+    "Check service health",
+    "Returns detailed health of the store's services; needs the reports "
+    "permission. Use the public `/health/` for uptime probes.",
+    errors={
+        401: "Send a staff token or API key.",
+        403: "Your role or key lacks the reports permission.",
+    },
+)

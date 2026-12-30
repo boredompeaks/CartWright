@@ -11,6 +11,7 @@ from rest_framework.response import Response
 
 from cart.services import resolve_cart
 from config.openapi import ERROR_ENVELOPE_REF
+from orders import api_docs
 
 from .._deadlock import map_deadlock_exhaustion
 from ..access import (
@@ -109,6 +110,7 @@ _APPLY_COUPON_REQUEST = inline_serializer(
 )
 
 
+@api_docs.checkout
 @extend_schema(
     request=_CHECKOUT_REQUEST,
     parameters=[
@@ -172,6 +174,7 @@ def create_order(request):
     return with_deadlock_retries(place_order, request, idempotency_key, attempts=3)
 
 
+@api_docs.guest_order
 @extend_schema(
     auth=[],
     parameters=[
@@ -190,7 +193,6 @@ def create_order(request):
 # AllowAny is deliberate: guests use this endpoint.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own order."""
     token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
         return _guest_lookup_miss()
@@ -210,6 +212,7 @@ def guest_order_detail(request, order_number=None):
     return Response(OrderSerializer(resolved).data)
 
 
+@api_docs.apply_coupon
 @extend_schema(
     request=_APPLY_COUPON_REQUEST,
     responses={

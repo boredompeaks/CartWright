@@ -59,6 +59,7 @@ from common.permissions import (
     user_has_capability,
 )
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from products import api_docs
 
 from . import lookups  # noqa: F401  (registers __substring)
 from .catalogue import catalogue_get
@@ -461,6 +462,10 @@ def _catalogue_payload(request):
 
 
 @extend_schema_view(
+    get=api_docs.list_products,
+    post=api_docs.create_product,
+)
+@extend_schema_view(
     get=extend_schema(
         parameters=[
             _qparam(
@@ -483,10 +488,6 @@ def _catalogue_payload(request):
         responses={200: _PRODUCT_PAGE, 400: ERROR_ENVELOPE_REF},
     ),
     post=extend_schema(
-        description=(
-            "JSON only. To add a photo, create the product and then PATCH it "
-            "with multipart form data."
-        ),
         request=_ProductWriteSerializer,
         parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
         responses={
@@ -639,6 +640,12 @@ def _save_product_update(request, serializer):
     return product
 
 
+@extend_schema_view(
+    get=api_docs.retrieve_product,
+    put=api_docs.replace_product,
+    patch=api_docs.update_product,
+    delete=api_docs.delete_product,
+)
 @extend_schema_view(
     get=extend_schema(
         responses={
@@ -824,6 +831,7 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
 )
 
 
+@api_docs.inventory_adjust
 @extend_schema(
     request=_INVENTORY_ADJUST_REQUEST,
     parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
@@ -841,12 +849,8 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
 @permission_classes([HasInventoryAdjust])
 @idempotent_for_api_keys
 def inventory_adjust(request):
-    """POST /admin/inventory/adjustments: thin REST wrapper over ``adjust_stock``.
-
-    The service owns the contract (atomic + select_for_update, below-zero
-    guard, ledger row); this only maps HTTP onto it, and the movement row is
-    the audit record.
-    """
+    # adjust_stock owns the locking, the below-zero guard and the ledger row, which
+    # is also the audit record.
     body = _object_body(request.data)
 
     product_id = body.get("product_id")
@@ -987,6 +991,7 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
     ]
 
 
+@api_docs.bulk_price
 @extend_schema(
     request=BulkPriceRequestSerializer,
     parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
@@ -1003,11 +1008,6 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
 @permission_classes([HasProductsWrite])
 @idempotent_for_api_keys
 def bulk_price(request):
-    """POST /admin/products/bulk-price: all-or-nothing price update.
-
-    Targets are locked and validated as a set and written in bulk; an invalid
-    item refuses the whole batch.
-    """
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
         return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
@@ -1088,6 +1088,7 @@ def bulk_price(request):
     return Response({"updated": updated}, status=status.HTTP_200_OK)
 
 
+@api_docs.bulk_stock
 @extend_schema(
     request=BulkStockRequestSerializer,
     parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
@@ -1104,13 +1105,8 @@ def bulk_price(request):
 @permission_classes([HasInventoryAdjust])
 @idempotent_for_api_keys
 def bulk_stock(request):
-    """POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
-
-    Locks the catalogue aggregate advisory lock, then every selected product row
-    ascending and every variant row ascending; targets and new levels are
-    validated in memory and written in bulk, so a refusal writes nothing and a
-    failure rolls the whole batch back.
-    """
+    # Locks the catalogue aggregate advisory lock, then product rows ascending, then
+    # variant rows ascending; validation is in memory, so a refusal writes nothing.
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
         return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)

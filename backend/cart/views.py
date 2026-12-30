@@ -17,6 +17,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
+from cart import api_docs
 from config.openapi import ERROR_ENVELOPE_REF
 from orders._deadlock import map_deadlock_exhaustion, with_deadlock_retries
 from orders.checkout.coupons import validate_redeemable_coupon
@@ -321,6 +322,10 @@ def _apply_coupon(cart, coupon):
 
 
 @extend_schema_view(
+    get=api_docs.retrieve,
+    post=api_docs.add_item,
+)
+@extend_schema_view(
     get=extend_schema(responses={200: CartSerializer}),
     post=extend_schema(
         request=_CART_ADD_REQUEST,
@@ -487,6 +492,10 @@ def cart_detail(request):
 
 
 @extend_schema_view(
+    patch=api_docs.update_item,
+    delete=api_docs.remove_item,
+)
+@extend_schema_view(
     patch=extend_schema(
         request=_CART_ITEM_PATCH_REQUEST,
         responses={
@@ -573,6 +582,10 @@ def cart_item_detail(request, item_id):
 
 
 @extend_schema_view(
+    post=api_docs.apply_coupon,
+    delete=api_docs.remove_coupon,
+)
+@extend_schema_view(
     post=extend_schema(
         request=_CART_COUPON_REQUEST,
         responses={
@@ -589,12 +602,8 @@ def cart_item_detail(request, item_id):
 @throttle_scope("cart")
 @map_deadlock_exhaustion
 def cart_coupon(request):
-    """Apply/remove a coupon as persistent cart state.
-
-    The coupon rides the Cart as a FK, so it survives across requests; checkout
-    re-validates it, so a coupon invalidated between apply and checkout can never
-    reach an order.
-    """
+    # Checkout re-validates the coupon, so one invalidated after apply never
+    # reaches an order.
 
     cart = resolve_cart(request, create=False)
 

@@ -38,6 +38,7 @@ from common.money import (
     to_minor_units,
 )
 from config.openapi import ERROR_ENVELOPE_REF
+from orders import api_docs
 
 from ._deadlock import map_deadlock_exhaustion
 from .inventory import (
@@ -1088,6 +1089,7 @@ _RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
 )
 
 
+@api_docs.razorpay_webhook
 @extend_schema(
     request=_RAZORPAY_WEBHOOK_REQUEST,
     auth=[],
@@ -1123,13 +1125,8 @@ _RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
 @throttle_scope("webhook")
 @map_deadlock_exhaustion
 def razorpay_webhook(request):
-    """POST /api/v1/webhooks/razorpay/ - a signed payment event delivery.
-
-    Answers 200 for every delivery recorded (applied, refused, recorded only or
-    a replay) so the provider stops retrying; 400 for one it will never accept;
-    503 while no webhook secret is configured, or (with Retry-After) for a
-    recent capture whose order is not yet known.
-    """
+    # 200 for anything recorded so the provider stops retrying; 503 for a recent
+    # capture whose order is not yet known, so it retries.
     # The RAW body, before anything parses it: DRF marks request.data access as
     # having consumed the stream, and the signature covers the exact bytes.
     raw_body = request.body

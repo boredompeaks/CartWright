@@ -9,6 +9,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 
 from config.openapi import ERROR_ENVELOPE_REF
+from orders import api_docs
 
 from ..access import order_not_found, resolve_owned_order
 from ..credit_notes import issue_credit_notes, issued_credit_notes
@@ -46,6 +47,7 @@ def credit_note_download(order, *, issue=True, early=False):
     return invoice_response(*notes, stem="credit-note")
 
 
+@api_docs.invoice
 @_PDF_SCHEMA
 @api_view(["GET"])
 @permission_classes([AllowAny])
@@ -54,6 +56,7 @@ def order_invoice(request: Request, order_id: int) -> HttpResponse:
     return _download(request, order_id, invoice_download)
 
 
+@api_docs.credit_note
 @_PDF_SCHEMA
 @api_view(["GET"])
 @permission_classes([AllowAny])
