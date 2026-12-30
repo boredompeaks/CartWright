@@ -13,6 +13,7 @@ from common.roles import ROLE_ADMIN, ROLE_MARKETING, ROLE_SUPPORT
 from common.saved_filters import APPLY_PARAM, NON_SPEC_PARAMS, SPEC_FIELD
 from common.testing import ApiTestCase
 from orders.models import Order
+from products.models import Product
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 ORDER_CHANGELIST = "/admin/orders/order/"
@@ -241,6 +242,31 @@ class SavedFilterApplyTests(ApiTestCase):
                 body = self._listing(f"{ORDER_CHANGELIST}?{APPLY_PARAM}={raw}")
                 self.assertIn("Open One", body)
                 self.assertIn("Closed One", body)
+
+    def test_a_view_that_is_gone_says_so(self):
+        url = f"{ORDER_CHANGELIST}?{APPLY_PARAM}={self.saved.pk}"
+        self.assertNotIn("was not applied", self._listing(url))
+        self.assertNotIn("was not applied", self._listing())
+        self.saved.delete()
+        self.assertIn("was not applied", self._listing(url))
+
+    def test_a_bulk_action_under_a_deleted_view_changes_nothing(self):
+        self.client.force_login(make_role_user(ROLE_ADMIN, "apply-chief"))
+        self.make_product(name="Kept Rose")
+        url = f"{PRODUCT_CHANGELIST}?{APPLY_PARAM}=99999"
+        res = self.client.post(
+            url,
+            {
+                "action": "delete_selected",
+                "select_across": "1",
+                "_selected_action": [str(Product.objects.get().pk)],
+                "post": "yes",
+            },
+            follow=True,
+        )
+        self.assertRedirects(res, PRODUCT_CHANGELIST)
+        self.assertContains(res, "Nothing was changed.")
+        self.assertEqual(Product.objects.count(), 1)
 
     def test_a_saved_filter_cannot_reach_rows_the_user_cannot_list(self):
         self.client.force_login(make_role_user(ROLE_MARKETING, "apply-marketing"))

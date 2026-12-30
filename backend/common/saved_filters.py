@@ -144,10 +144,8 @@ def _owned_filter(model_admin, request, raw):
     ).first()
 
 
-def saved_filter_context(model_admin, request):
-    """Apply the requested filter and build the bar's context; called before
-    delegating so the merge reaches ``request.GET``."""
-    active = apply_saved_filter(model_admin, request)
+def saved_filter_context(model_admin, request, active):
+    """The bar's context; ``request.GET`` already holds the applied selection."""
     return {
         "saved_filters": SavedFilter.objects.filter(
             user=request.user, content_type=content_type_for(model_admin)
@@ -279,5 +277,18 @@ class SavedFilterMixin:
         context = dict(extra_context or {})
         # Gated on the changelist's own permission, which Django re-checks below.
         if self.has_view_or_change_permission(request):
-            context.update(saved_filter_context(self, request))
+            asked_for_view = bool(request.GET.get(APPLY_PARAM))
+            active = apply_saved_filter(self, request)
+            if asked_for_view and active is None:
+                # A bulk action must not run on a wider list than was chosen.
+                refused = request.method == "POST"
+                messages.warning(
+                    request,
+                    "That saved view does not exist or is not yours, so it was not "
+                    "applied. Choose your filters again."
+                    + (" Nothing was changed." if refused else ""),
+                )
+                if refused:
+                    return redirect(changelist_url(self))
+            context.update(saved_filter_context(self, request, active))
         return super().changelist_view(request, context)

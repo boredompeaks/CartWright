@@ -1552,10 +1552,17 @@ ADMISSION_MIN_SLOTS = _env_positive_int(
     "ADMISSION_MIN_SLOTS",
     # An explicit initial limit below four lowers the floor with it.
     max(
-        2, ADMISSION_CPU_CORES, min(4, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4))
+        2,
+        int(ADMISSION_CPU_CORES),
+        min(4, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4)),
     ),
 )
-_default_max_slots = max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 16)
+_default_max_slots = max(
+    ADMISSION_MIN_SLOTS,
+    int(ADMISSION_CPU_CORES * 16),
+    # Below one CPU, an explicit initial limit of up to 16 must still boot.
+    min(16, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4)),
+)
 if ADMISSION_ENABLED and GUNICORN_THREADS > 1:
     _default_max_slots = min(_default_max_slots, GUNICORN_THREADS - 1)
 ADMISSION_MAX_SLOTS = _env_positive_int("ADMISSION_MAX_SLOTS", _default_max_slots)
@@ -1563,7 +1570,7 @@ if ADMISSION_MIN_SLOTS > ADMISSION_MAX_SLOTS:
     ADMISSION_MIN_SLOTS = ADMISSION_MAX_SLOTS
 ADMISSION_INITIAL_SLOTS = _env_positive_int(
     "ADMISSION_INITIAL_SLOTS",
-    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 4)),
+    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, int(ADMISSION_CPU_CORES * 4))),
 )
 if not ADMISSION_MIN_SLOTS <= ADMISSION_INITIAL_SLOTS <= ADMISSION_MAX_SLOTS:
     raise ImproperlyConfigured(

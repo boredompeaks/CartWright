@@ -28,14 +28,19 @@ def read_cgroup_cpu_limit():
 
 
 def detect_cpu_cores(host_cores=None, cgroup_limit=None):
-    """Effective cores: the cgroup quota when it binds, else the host count."""
+    """Effective cores: the cgroup quota when it binds, else the host count.
+
+    A fractional quota is returned as such; callers round their own counts.
+    """
     if host_cores is None:
         host_cores = os.cpu_count() or 1
     if cgroup_limit is None:
         cgroup_limit = read_cgroup_cpu_limit()
-    if not cgroup_limit or cgroup_limit <= 0:
-        return max(1, int(host_cores))
-    return max(1, min(int(host_cores), int(cgroup_limit)))
+    host_cores = max(1, int(host_cores))
+    if not cgroup_limit or cgroup_limit <= 0 or cgroup_limit >= host_cores:
+        return host_cores
+    cores = float(cgroup_limit)
+    return int(cores) if cores.is_integer() else cores
 
 
 CGROUP_V2_MEMORY_MAX = Path("/sys/fs/cgroup/memory.max")

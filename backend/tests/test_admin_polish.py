@@ -167,6 +167,21 @@ class ActiveFilterTests(TestCase):
         self.assertNotContains(res, "Active Rose")
         self.assertContains(res, "Active?")
 
+    def test_an_unusable_filter_says_the_list_is_unfiltered(self):
+        url = reverse("admin:products_product_changelist")
+        for query in ("is_active__exact=2", "no_such_field=1"):
+            with self.subTest(query=query):
+                res = self.client.get(f"{url}?{query}", follow=True)
+                self.assertEqual(res.redirect_chain, [(f"{url}?e=1", 302)])
+                self.assertContains(res, "this is the full list")
+
+    def test_a_filter_chosen_after_the_redirect_carries_no_warning(self):
+        url = reverse("admin:products_product_changelist")
+        for query in ("", "?e=1&is_active__exact=0"):
+            with self.subTest(query=query):
+                res = self.client.get(url + query)
+                self.assertNotContains(res, "this is the full list")
+
 
 class ChangeListPolishTests(TestCase):
     def setUp(self):
