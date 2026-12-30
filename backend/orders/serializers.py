@@ -138,16 +138,10 @@ class _OrderListSerializer(serializers.ListSerializer):
 
 
 class OrderSerializer(serializers.ModelSerializer):
-    """The order read projection: the sequential ``id`` stays the internal key
-    while ``order_number`` is the customer-facing reference.
+    """An order. Show customers `order_number`, not `id`."""
 
-    The guest token is a field only so the checkout 201 and the claim-code
-    claim response (#82) can opt in through ``context["include_guest_token"]``
-    — the two enumerated disclosure sites; a keyed replay never discloses it
-    (SC-3.6 recovers a lost 201 through the emailed claim code instead), and
-    every default-context read pops it, so a list, detail or admin
-    representation never discloses the credential.
-    """
+    # guest_token is projected only when context include_guest_token is set: the
+    # checkout 201 and the claim-code response. A keyed replay never discloses it.
 
     # task: T-20261120-006
     guest_token = serializers.CharField(read_only=True)
@@ -245,6 +239,12 @@ class OrderSerializer(serializers.ModelSerializer):
             "cancelled_at",
             "refunded_at",
         ]
+        # The model's help_text is internal; an empty one leaves the choice list.
+        extra_kwargs = {
+            "payment_status": {"help_text": ""},
+            "fulfilment_status": {"help_text": ""},
+            "payment_method": {"help_text": ""},
+        }
 
     # task: T-20261120-006
     def to_representation(self, instance):
@@ -264,11 +264,9 @@ def with_order_read_relations(orders):
 
 
 class CouponPreviewSerializer(serializers.Serializer):
-    """The public coupon preview body.
+    """What the cart would cost with a coupon."""
 
-    Projects the view's ``Decimal`` figures to the wire's 2-dp strings, so the
-    preview and the checkout order cannot spell money differently.
-    """
+    # Renders Decimals as 2-dp strings so preview and order cannot differ.
 
     coupon = serializers.CharField(read_only=True)
     subtotal = MoneyField()
@@ -277,7 +275,7 @@ class CouponPreviewSerializer(serializers.Serializer):
 
 
 class ReturnRequestLineSerializer(serializers.ModelSerializer):
-    """One returned line: which order item, and how many of it came back."""
+    """One returned item and its quantity."""
 
     class Meta:
         model = ReturnRequestLine
@@ -291,16 +289,9 @@ class ReturnRequestLineSerializer(serializers.ModelSerializer):
 
 
 class ReturnRequestSerializer(serializers.ModelSerializer):
-    """The single customer-facing projection of a return request (list, detail,
-    and create confirmation).
+    """A return request. An empty `lines` does not mean everything was returned."""
 
-    The order FK and money fields are deliberately omitted, and every field
-    is read-only, so ownership stays server-side and a client can never
-    write a status or reason. ``refund`` is the one link the customer needs
-    after approval: the refund row the lifecycle issued, if any. ``lines``
-    is empty for a legacy return filed before quantities were recorded -
-    an explicit empty list, never an implied full return.
-    """
+    # Every field is read-only, so a client can never write a status or reason.
 
     order_number = serializers.CharField(source="order.order_number", read_only=True)
     lines = ReturnRequestLineSerializer(many=True, read_only=True)
@@ -324,13 +315,9 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
 
 
 class RefundRequestSerializer(serializers.ModelSerializer):
-    """The customer-facing refund-request projection, used both to validate the
-    POST body and to render the 201.
+    """A shopper's request for a refund."""
 
-    Explicit fields, never ``'__all__'``, with ``order``/``requester``/``status``
-    read-only server-side facts; ``items`` is a ListField so a malformed body is
-    a 400 rather than unvalidated JSON.
-    """
+    # items is a ListField so a malformed body is a 400, not unvalidated JSON.
 
     order_number = serializers.CharField(source="order.order_number", read_only=True)
     reason = serializers.CharField(trim_whitespace=True, allow_blank=False)

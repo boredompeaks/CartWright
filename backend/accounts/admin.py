@@ -70,13 +70,15 @@ MFA_ACTIONS = {
     "enrollment-token": (
         issue_token,
         "Issue enrollment token",
-        "Any earlier token for this account stops working.",
+        "Any earlier token for this account stops working, and they are signed out "
+        "of older admin sessions.",
     ),
     "reset": (
         reset_mfa,
         "Reset MFA",
-        "Removes their device and recovery codes, signs them out, revokes their "
-        "API keys and issues a new enrollment token.",
+        "Removes their device and recovery codes, revokes their API keys, ends "
+        "their sign-ins and issues a new enrollment token. Access tokens already "
+        "issued work until they expire.",
     ),
 }
 

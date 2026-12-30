@@ -16,6 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
+from accounts import api_docs
 from accounts.api_keys import (
     DEFAULT_LIFETIME_DAYS,
     MAX_LIFETIME_DAYS,
@@ -107,6 +108,7 @@ class _StaffKeyView(APIView):
 
 @method_decorator(never_cache, name="dispatch")
 class ApiKeyListView(_StaffKeyView):
+    @api_docs.api_key_list
     @extend_schema(
         responses={
             200: ApiKeySerializer(many=True),
@@ -115,9 +117,9 @@ class ApiKeyListView(_StaffKeyView):
         }
     )
     def get(self, request):
-        """Your keys; everyone's with ``staff.manage``. Never their secrets."""
         return Response(ApiKeySerializer(visible_keys(request.user), many=True).data)
 
+    @api_docs.api_key_create
     @extend_schema(
         request=ApiKeyCreateSerializer,
         responses={
@@ -129,7 +131,6 @@ class ApiKeyListView(_StaffKeyView):
     )
     @method_decorator(sensitive_variables("fields", "secret"))
     def post(self, request):
-        """Create a key for yourself, with scopes your own roles allow."""
         body = ApiKeyCreateSerializer(data=request.data)
         body.is_valid(raise_exception=True)
         fields = body.validated_data
@@ -147,6 +148,7 @@ class ApiKeyListView(_StaffKeyView):
 
 @method_decorator(never_cache, name="dispatch")
 class ApiKeyRevokeView(_StaffKeyView):
+    @api_docs.api_key_revoke
     @extend_schema(
         request=None,
         responses={
@@ -157,7 +159,6 @@ class ApiKeyRevokeView(_StaffKeyView):
         },
     )
     def post(self, request, pk):
-        """Revoke a key at once and for good. Safe to repeat."""
         key = get_object_or_404(visible_keys(request.user), pk=pk)
         revoke_key(key, request.user)
         key.refresh_from_db()

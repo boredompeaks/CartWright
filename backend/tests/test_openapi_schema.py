@@ -59,6 +59,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock, skipUnless
@@ -68,8 +69,11 @@ from django.conf import settings
 from django.db import connection
 from django.test import RequestFactory, SimpleTestCase
 from drf_spectacular.generators import SchemaGenerator
+from jsonschema import Draft202012Validator
 
 import config.settings as config_settings
+from accounts.api_key_auth import PUBLIC, KeyScopePermission
+from accounts.api_keys import PREFIX_LENGTH
 from common.testing import ApiTestCase
 from config.openapi import only_v1_endpoints, type_blank_string_alternatives
 from config.schema_views import CachedSchemaAPIView
@@ -988,10 +992,17 @@ class S12AnnotationContractTests(SimpleTestCase):
     def test_create_payment_amount_is_minor_units_int(self):
         response = self.schemas["CreatePaymentResponse"]
         self.assertEqual(response["properties"]["amount"]["type"], "integer")
-        self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "string")
-        self.assertEqual(
-            response["properties"]["amount_in_rupees"]["format"], "decimal"
-        )
+        self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "number")
+
+    def test_refund_receipt_money_is_published_as_numbers(self):
+        receipt = self.schemas["AdminRefundReceipt"]["properties"]
+        row = self.schemas["AdminRefundRow"]["properties"]
+        for field in (
+            receipt["refunded_total"],
+            receipt["refundable_remaining"],
+            row["amount"],
+        ):
+            self.assertEqual(field["type"], "number")
 
     def test_checkout_requires_the_six_shipping_fields(self):
         op = self._op("/api/v1/store/orders/checkout/", "post")
@@ -1300,3 +1311,218 @@ class S12ReleaseAssetTests(SimpleTestCase):
         create_at = workflow.index('gh release create "$GITHUB_REF_NAME"')
         asset_at = workflow.index("backend/docs/openapi.yaml")
         self.assertGreater(asset_at, create_at)
+
+
+# Ids that only mean something inside this repository.
+INTERNAL_ID = re.compile(
+    r"\bR-\d|\bSPEC-|\bPR-?\d|\bT-20\d\d|#\d|\btask:|\[\d+\.\d+\]|\bspec \d|``|:func:"
+    r"|\b[A-Z]-?\d{1,3}\b|\b(?:AUD|SC)-\d|\bPRISTINE-"
+)
+DESCRIPTION_WORDS = 60
+# Operations an integrator meets first: each shows what a success looks like.
+RESPONSE_EXAMPLE_REQUIRED = {
+    "account_login_create",
+    "account_mfa_confirm_create",
+    "account_mfa_recovery_codes_create",
+    "account_storefront_login_create",
+    "store_products_retrieve",
+    "store_products_retrieve_2",
+    "store_cart_retrieve",
+    "store_cart_create",
+    "store_cart_partial_update",
+    "store_cart_destroy",
+    "store_orders_checkout_create",
+    "store_orders_payment_create",
+    "store_orders_payment_verify_create",
+    "store_orders_guest_retrieve",
+    "store_orders_guest_retrieve_2",
+    "store_orders_retrieve",
+    "store_orders_retrieve_2",
+    "admin_orders_retrieve",
+    "admin_orders_retrieve_2",
+    "admin_orders_fulfill_create",
+    "admin_orders_cancel_create",
+    "admin_orders_refund_create",
+    "admin_inventory_adjustments_create",
+    "admin_products_bulk_price_create",
+    "admin_products_bulk_stock_create",
+    "admin_keys_list",
+    "admin_keys_create",
+    "admin_keys_revoke_create",
+}
+# Where the published schema is narrower than the wire (a shape fix, not a text
+# one): login answers `access`/`cart_id`; `guest_token` and `refresh` are listed
+# as required although most order responses and every cookie refresh omit them.
+UNDECLARED_RESPONSE_KEYS = {
+    "account_login_create",
+    "account_storefront_login_create",
+}
+OPTIONAL_DESPITE_REQUIRED = {"guest_token", "refresh"}
+
+
+def _as_json_schema(node, components, *, direction, strict):
+    """One OpenAPI 3.0 schema as JSON Schema, for a request or a response."""
+    if "$ref" in node:
+        node = components[node["$ref"].rsplit("/", 1)[-1]]
+
+    def convert(child):
+        return _as_json_schema(child, components, direction=direction, strict=strict)
+
+    out = {
+        key: value
+        for key, value in node.items()
+        if key in ("type", "enum", "pattern", "maxLength", "minimum", "maximum")
+    }
+    for key in ("allOf", "oneOf", "anyOf"):
+        if key in node:
+            out[key] = [convert(child) for child in node[key]]
+    if "items" in node:
+        out["items"] = convert(node["items"])
+    if "properties" in node:
+        properties = node["properties"]
+        out["properties"] = {name: convert(value) for name, value in properties.items()}
+        ignored = "readOnly" if direction == "request" else "writeOnly"
+        out["required"] = [
+            name
+            for name in node.get("required", [])
+            if not properties[name].get(ignored)
+            and name not in OPTIONAL_DESPITE_REQUIRED
+        ]
+        out["additionalProperties"] = not strict
+    if node.get("nullable"):
+        return {"anyOf": [out, {"type": "null"}]}
+    return out
+
+
+class OpenApiReadabilityTests(SimpleTestCase):
+    """The published text is for a developer who has never seen this repo."""
+
+    def setUp(self):
+        self.document = yaml.safe_load(COMMITTED_OPENAPI.read_text(encoding="utf-8"))
+
+    def _operations(self):
+        for path, methods in self.document["paths"].items():
+            for method, operation in methods.items():
+                yield f"{method.upper()} {path}", operation
+
+    def _texts(self, node, where="#"):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("summary", "description") and isinstance(value, str):
+                    yield f"{where}/{key}", value
+                else:
+                    yield from self._texts(value, f"{where}/{key}")
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                yield from self._texts(value, f"{where}/{index}")
+
+    def test_every_operation_has_a_summary_description_and_one_described_tag(self):
+        tags = {tag["name"] for tag in self.document["tags"] if tag["description"]}
+        for name, operation in self._operations():
+            with self.subTest(name):
+                self.assertTrue(operation.get("summary"), "no summary")
+                self.assertTrue(operation.get("description"), "no description")
+                self.assertEqual(len(operation.get("tags", [])), 1)
+                self.assertIn(operation["tags"][0], tags)
+
+    def test_key_operations_name_the_scope_the_view_enforces(self):
+        generator = SchemaGenerator()
+        generator.get_schema(request=None, public=True)
+        scoped = 0
+        for path, _, method, view in generator.endpoints:
+            gates = [
+                gate
+                for gate in view.cls.permission_classes
+                if isinstance(gate, type) and issubclass(gate, KeyScopePermission)
+            ]
+            if not gates:
+                continue
+            scope = gates[0].scopes.get(method)
+            text = self.document["paths"][path][method.lower()]["description"]
+            with self.subTest(f"{method} {path}"):
+                if scope is None:
+                    self.assertIn("API keys cannot", text)
+                elif scope != PUBLIC:
+                    self.assertTrue(text.endswith(f"API key scope: `{scope}`."), text)
+                    scoped += 1
+        self.assertGreater(scoped, 0)
+
+    def test_internal_id_pattern_spares_ordinary_text(self):
+        for text in ("AUD-025", "see F8.", "B04", "(S10)", "SC-3.6", "Q-S3"):
+            with self.subTest(text):
+                self.assertIsNotNone(INTERNAL_ID.search(text))
+        for text in ("/api/v1/", "HMAC-SHA256", "UTF-8", "AUD 25", "a 503", "50 ml"):
+            with self.subTest(text):
+                self.assertIsNone(INTERNAL_ID.search(text))
+
+    def test_text_is_short_and_free_of_internal_ids(self):
+        for where, text in self._texts(self.document):
+            with self.subTest(where):
+                self.assertIsNone(INTERNAL_ID.search(text), text)
+                # info.description is the start-here page, not one operation.
+                if where != "#/info/description":
+                    self.assertLessEqual(len(text.split()), DESCRIPTION_WORDS, text)
+
+    def test_bodies_and_first_contact_responses_have_examples(self):
+        published = {operation["operationId"] for _, operation in self._operations()}
+        self.assertEqual(RESPONSE_EXAMPLE_REQUIRED - published, set())
+        for name, operation in self._operations():
+            with self.subTest(name):
+                body = operation.get("requestBody", {}).get("content", {})
+                if body:
+                    self.assertIn("examples", body["application/json"])
+                if operation["operationId"] in RESPONSE_EXAMPLE_REQUIRED:
+                    self.assertTrue(
+                        any(
+                            "examples" in media
+                            for code, response in operation["responses"].items()
+                            if code.startswith("2")
+                            for media in response.get("content", {}).values()
+                        ),
+                        "no success example",
+                    )
+
+    def _example(self, path, method, status):
+        responses = self.document["paths"][path][method]["responses"]
+        content = responses[status]["content"]["application/json"]
+        return content["examples"]["Response"]["value"]
+
+    def test_the_key_examples_agree_with_each_other(self):
+        created = self._example("/api/v1/admin/keys/", "post", "201")
+        self.assertEqual(created["api_key"]["prefix"], created["key"][:PREFIX_LENGTH])
+        refund = self._example("/api/v1/admin/orders/{order_id}/refund/", "post", "201")
+        self.assertLessEqual(
+            Decimal(str(refund["refund"]["amount"])),
+            Decimal(created["api_key"]["refund_limit"]),
+        )
+
+    def test_every_example_validates_against_its_own_schema(self):
+        components = self.document["components"]["schemas"]
+        checked = 0
+        for name, operation in self._operations():
+            bodies = [("request", operation.get("requestBody", {}))] + [
+                ("response", response) for response in operation["responses"].values()
+            ]
+            for direction, body in bodies:
+                for media in body.get("content", {}).values():
+                    strict = not (
+                        direction == "response"
+                        and operation["operationId"] in UNDECLARED_RESPONSE_KEYS
+                    )
+                    validator = Draft202012Validator(
+                        _as_json_schema(
+                            media["schema"],
+                            components,
+                            direction=direction,
+                            strict=strict,
+                        )
+                    )
+                    for label, example in media.get("examples", {}).items():
+                        with self.subTest(f"{name} {direction} {label}"):
+                            errors = [
+                                f"{list(error.path)}: {error.message}"
+                                for error in validator.iter_errors(example["value"])
+                            ]
+                            self.assertEqual(errors, [])
+                        checked += 1
+        self.assertGreater(checked, len(RESPONSE_EXAMPLE_REQUIRED))
