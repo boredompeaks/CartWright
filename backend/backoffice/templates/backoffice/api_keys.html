@@ -4,7 +4,7 @@
 <div id="content-main">
   <h1>API keys</h1>
 
-  <p>A key lets a script or plugin act as you, with whatever your roles allow at that moment.</p>
+  <p>A key lets a script or plugin act as you, with only what you tick here and only while your roles allow it.</p>
 
   {% if secret %}
   <div class="module">
@@ -27,13 +27,14 @@
 
   <table>
     <thead>
-      <tr><th>Name</th><th>Key</th><th>Owner</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th></tr>
+      <tr><th>Name</th><th>Key</th><th>May do</th><th>Owner</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th></tr>
     </thead>
     <tbody>
     {% for key in keys %}
       <tr>
         <td>{{ key.name }}</td>
         <td><code>{{ key.prefix }}&hellip;</code></td>
+        <td>{% for label in key.labels %}{{ label }}{% if not forloop.last %}, {% endif %}{% endfor %}{% if key.refund_limit %} (up to {{ key.refund_limit }} {{ key.refund_currency }} each, {{ key.refund_daily_limit }} a day){% endif %}</td>
         <td>{{ key.user.get_username }}</td>
         <td>{{ key.created_at }}</td>
         <td>{{ key.last_used_at|default:"Never" }}</td>
@@ -50,7 +51,7 @@
         </td>
       </tr>
     {% empty %}
-      <tr><td colspan="7">No keys yet.</td></tr>
+      <tr><td colspan="8">No keys yet.</td></tr>
     {% endfor %}
     </tbody>
   </table>

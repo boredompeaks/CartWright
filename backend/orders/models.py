@@ -1302,6 +1302,15 @@ class Refund(models.Model):
         related_name="order_refunds",
     )
 
+    # The staff API key that issued it, whose daily limit it counts against.
+    api_key = models.ForeignKey(
+        "accounts.ApiKey",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="refunds",
+    )
+
     # Replay identity scoped to the order: a retry after a timeout collapses
     # onto the refund already produced rather than paying twice. NULLs stay
     # distinct, so keyless attempts are unaffected.

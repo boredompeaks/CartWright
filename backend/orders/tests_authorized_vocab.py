@@ -101,5 +101,5 @@ class AuthorizedVocabRemovalTests(SimpleTestCase):
         orders_leaves = [node for node in leaves if node[0] == "orders"]
         self.assertEqual(
             orders_leaves,
-            [("orders", "0043_creditnote")],
+            [("orders", "0044_refund_api_key")],
         )

@@ -21,6 +21,7 @@ from ._log import logger
 from .amounts import has_legacy_capture_scale, parse_amount
 from .errors import RefundRefused
 from .fsm import transition_refund
+from .key_limits import lock_acting_key, refuse_over_key_limits
 from .values import RESERVATION_TTL, Reservation
 
 
@@ -254,6 +255,7 @@ def _create_reservation(
     reason,
     idempotency_key,
     reserved_until,
+    api_key,
 ):
     """Insert the PENDING row for a new attempt."""
     reservation = Refund(
@@ -262,6 +264,7 @@ def _create_reservation(
         reason=reason,
         kind=(Refund.Kind.FULL if amount == remaining else Refund.Kind.PARTIAL),
         actor=request.user,
+        api_key=api_key,
         idempotency_key=idempotency_key,
     )
     transition_refund(
@@ -280,6 +283,7 @@ def _reopen_failed_row(
     reason,
     expired_reopen_verified,
     reserved_until,
+    api_key,
 ):
     """Flip a FAILED row back into an active reservation."""
     if reservation.failure_code in (
@@ -303,6 +307,8 @@ def _reopen_failed_row(
         reconciled_absent_at=None,
         reason=reason,
         actor=request.user,
+        # Counted against whoever moves the money now.
+        api_key=api_key,
         # task: PR193-delta2 -- clear any stuck worker claim.
         claim_token=None,
     )
@@ -331,6 +337,7 @@ def reserve_refund(
     lock. A lapsed PENDING row is never resurrected: its outcome is unknown.
     """
     with transaction.atomic():
+        api_key = lock_acting_key(request, amount)
         order = _lock_order(order_id)
         _refuse_cash_on_delivery(order)
 
@@ -387,6 +394,10 @@ def reserve_refund(
         )
         remaining = _refundable_balance_or_refuse(order)
         amount = _attempt_amount(order, reservation, amount, explicit_amount, remaining)
+        if api_key is not None:
+            refuse_over_key_limits(
+                api_key, order, amount, reused_pk=reservation and reservation.pk
+            )
 
         reserved_until = timezone.now() + RESERVATION_TTL
         if reservation is None:
@@ -398,6 +409,7 @@ def reserve_refund(
                 reason=reason,
                 idempotency_key=idempotency_key,
                 reserved_until=reserved_until,
+                api_key=api_key,
             )
         else:
             _reopen_failed_row(
@@ -406,6 +418,7 @@ def reserve_refund(
                 reason=reason,
                 expired_reopen_verified=expired_reopen_verified,
                 reserved_until=reserved_until,
+                api_key=api_key,
             )
 
         return Reservation(

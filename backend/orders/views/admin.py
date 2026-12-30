@@ -104,7 +104,7 @@ _PAGE_PARAMS = [
     responses={200: _ORDER_PAGE, 401: ERROR_ENVELOPE_REF, 403: ERROR_ENVELOPE_REF},
 )
 @api_view(["GET"])
-@accepts_api_key
+@accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
     """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
@@ -139,7 +139,7 @@ def admin_order_list(request):
     },
 )
 @api_view(["GET"])
-@accepts_api_key
+@accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
     """GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
@@ -196,7 +196,7 @@ def _requested_status(request):
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("orders.fulfill")
 @permission_classes([HasOrdersFulfill])
 @idempotent_write
 def admin_order_fulfill(request, order_id):
@@ -320,7 +320,7 @@ def admin_order_fulfill(request, order_id):
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("orders.cancel")
 @permission_classes([HasOrdersCancel])
 @idempotent_write
 def admin_order_cancel(request, order_id):

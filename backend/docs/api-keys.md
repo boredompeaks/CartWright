@@ -6,13 +6,22 @@ A key lets a script, integration or plugin call the REST API as one staff member
 
 Create and revoke keys under **API keys** in the admin (`/admin/api-keys/`).
 
-- A key can do what your roles allow **at the moment of each request**. A role
-  change, deactivation or losing staff status applies to the next request; one
-  already running finishes.
+- You choose what a key may do (its **scopes**), from what your own roles allow.
+  Nothing is chosen for you.
+- A key can do what its scopes **and** your roles allow **at the moment of each
+  request**. A role change, deactivation or losing staff status applies to the
+  next request; one already running finishes.
+- A key that issues refunds needs two limits, in the store's currency: the most
+  it may refund at once and in any 24 hours. Refunds in progress count, and so do
+  failed ones whose outcome at the gateway is still unknown. Refunds you issue
+  yourself do not.
+- A key belongs to the payment gateway mode it was made in. A `cw_test_` key
+  stops working when the store switches to live gateway keys, and a `cw_live_`
+  key never works beside test ones.
 - Creating a key needs multi-factor authentication on your account and a fresh
   code. Only roles that are subject to MFA can set it up, so other roles cannot
   create keys.
-- The key is shown once. Only a hash and the first 12 characters are kept.
+- The key is shown once. Only a hash and the first 16 characters are kept.
 - It expires after 90 days unless you choose otherwise (at most 365).
 - Changing, resetting or disabling your password revokes all your keys, and so
   does disabling or re-enrolling MFA, or being deactivated or losing staff
@@ -22,28 +31,51 @@ Create and revoke keys under **API keys** in the admin (`/admin/api-keys/`).
 - Superuser accounts cannot have keys.
 - `staff.manage` holders can list and revoke other people's keys, never read or
   create them.
+- Keys made in 1.0.0 (`cwk_...`) keep working until they expire, without refunds
+  or product deletion. Create a new key for refunds.
+
+The same can be done over the API, signed in as a person (never with a key):
+
+| Route under `/api/v1` | |
+|---|---|
+| `GET admin/keys/` | list |
+| `POST admin/keys/` | create: `name`, `scopes`, `code`, and optionally `days`, `refund_limit`, `refund_daily_limit` |
+| `POST admin/keys/{id}/revoke/` | revoke |
+
+Or from a shell on the server: `manage.py api_keys create`, `list` and `revoke`.
+`create` asks for the person's authenticator code too.
 
 ## Integrators
 
 ```
-Authorization: Api-Key cwk_...
+Authorization: ApiKey cw_live_...
 ```
+
+`Api-Key` works too.
 
 Keys work only on these routes under `/api/v1`. Everywhere else, including
 `account/` and the admin, a request that carries a key is refused with `401`.
 
-| Route | Methods |
-|---|---|
-| `store/products/`, `store/products/{slug}/` | read, create, update, delete |
-| `admin/inventory/adjustments/`, `store/products/inventory/adjustments/` | POST |
-| `admin/products/bulk-price/`, `admin/products/bulk-stock/` | POST |
-| `admin/orders/`, `admin/orders/{id}/` | GET |
-| `admin/orders/{id}/fulfill/`, `.../cancel/`, `.../refund/` | POST |
-| `admin/health/` | GET |
+| Route | Methods | Scope |
+|---|---|---|
+| `store/products/`, `store/products/{slug}/` | GET | any key; staff-only details need `products.write` |
+| `store/products/`, `store/products/{slug}/` | POST, PUT, PATCH | `products.write` |
+| `admin/products/bulk-price/` | POST | `products.write` |
+| `admin/products/bulk-stock/` | POST | `inventory.adjust` |
+| `admin/inventory/adjustments/`, `store/products/inventory/adjustments/` | POST | `inventory.adjust` |
+| `admin/orders/`, `admin/orders/{id}/` | GET | `orders.read` |
+| `admin/orders/{id}/fulfill/` | POST | `orders.fulfill` |
+| `admin/orders/{id}/cancel/` | POST | `orders.cancel` |
+| `admin/orders/{id}/refund/` | POST | `refunds.create` |
+| `admin/health/` | GET | `reports.read` |
+
+A key without the scope gets a `403` that names it. No key can delete a product,
+and no scope exists for customers, staff, settings or platform configuration.
+Changing a variant's stock through a product edit needs `inventory.adjust` too.
 
 ### Retrying safely
 
-Every write made with a key (product create, update and delete, stock
+Every write made with a key (product create and update, stock
 adjustment, bulk stock and price, fulfil, cancel, refund) requires an
 `Idempotency-Key` header, one value per intended action: at most 128 characters
 from `A-Z a-z 0-9 . _ : -` (a UUID works). Signed-in (JWT) callers may send it
@@ -75,6 +107,10 @@ the attempt failed or its outcome is unknown.
 - If a retry finds that the provider had already paid, the refund is recorded
   first, so a `409` can still leave it settled: read the order.
 
+A key must send `amount`: leaving it out, which refunds the whole balance for a
+person, is a `400`. Above the key's limit per refund is a `400`; above what is
+left of its 24 hours is a `409`. Neither reaches the gateway.
+
 Fulfil takes `{"to_status": "shipped"}`, the step you mean, and requires it from
 a key. Anything but the order's next step is a `409` that changes nothing, so a
 retry under a new value cannot ship and then deliver.
@@ -96,14 +132,19 @@ So that a preview can never turn into a write:
 
 ### Errors and limits
 
-- `401 Invalid API key.` covers unknown, expired, revoked and ineligible keys.
-- `429`: more than 120 requests a minute on one key, or more than 10 refused
-  keys a minute from one client address. A valid key is never held back by
+- `401 Invalid API key.` covers unknown, expired, revoked and ineligible keys,
+  and keys of the other gateway mode.
+- `429`: more than 120 reads or 60 writes a minute on one key, or more than 10
+  refused keys a minute from one client address. A valid key is never held back by
   other refused keys.
 
 ## Audit and leaks
 
-Every write made with a key adds an `auth.api_key_used` event naming the key's id
-and prefix; its request id matches the events the write itself recorded.
-Creation and revocation are recorded too. Reads only update "last used", to
-within ten minutes. Secret scanners can match `cwk_[A-Za-z0-9_-]{43}`.
+Every write made with a key adds an `auth.api_key_used` event naming the key. The
+events and admin log entries of the write itself name it too (`via_key`).
+Creation and revocation are recorded, and so is a known key being refused, at most
+once a minute for each reason. Reads only update "last used", to within ten
+minutes.
+
+Keys are masked in log lines and error reports. Secret scanners can match
+`cw(k|_live|_test)_[A-Za-z0-9_-]{43}`.

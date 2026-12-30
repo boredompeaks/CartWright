@@ -159,7 +159,7 @@ _HEALTH_DETAIL_SCHEMA = {
     },
 )
 @api_view(["GET"])
-@accepts_api_key
+@accepts_api_key("reports.read")
 @permission_classes([HasReportsRead])
 def health_detail(request):
     """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""

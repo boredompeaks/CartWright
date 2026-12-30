@@ -90,6 +90,27 @@ MFA_REQUIRED_CAPABILITIES = frozenset(
     }
 )
 
+# What a staff API key may be given. Everything else, above all customer data and
+# the staff, settings and platform capabilities, never reaches a key.
+KEY_SCOPES = frozenset(
+    {
+        "orders.read",
+        "orders.fulfill",
+        "orders.cancel",
+        "inventory.adjust",
+        "products.write",
+        "refunds.create",
+        "reports.read",
+    }
+)
+
+# Editing a product needs the staff view of it.
+KEY_SCOPE_IMPLIES = {"products.write": "products.read"}
+
+# Keys from 1.0.0 have no scopes. They keep what that release let them do, except
+# refunds, which now need limits such a key does not have.
+UNSCOPED_KEY_SCOPES = KEY_SCOPES - {"refunds.create"}
+
 # Roles whose own grant/revoke is a high-privilege access change, mapped to
 # the capability that authorises it. Minting or unminting the top tier is
 # spec 1.1 line 146 authority ("platform configuration"), so it needs a

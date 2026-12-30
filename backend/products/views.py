@@ -38,7 +38,7 @@ from rest_framework.decorators import (
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
-from accounts.api_key_auth import accepts_api_key
+from accounts.api_key_auth import PUBLIC, accepts_api_key
 from common.audit import (
     log_api_action,
     log_api_actions,
@@ -502,7 +502,7 @@ def _catalogue_payload(request):
     ),
 )
 @api_view(["GET", "POST"])
-@accepts_api_key
+@accepts_api_key(GET=PUBLIC, POST="products.write")
 @permission_classes([HasProductsWriteOrReadOnly])
 # Form bodies cannot carry `variants`, which create requires.
 @parser_classes([ObjectJSONParser])
@@ -685,7 +685,7 @@ def _save_product_update(request, serializer):
     ),
 )
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
-@accepts_api_key
+@accepts_api_key(GET=PUBLIC, PUT="products.write", PATCH="products.write")
 @permission_classes([HasProductsWriteOrReadOnly])
 @idempotent_write
 def product_detail(request, slug):
@@ -840,7 +840,7 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("inventory.adjust")
 @permission_classes([HasInventoryAdjust])
 @idempotent_write
 def inventory_adjust(request):
@@ -1027,7 +1027,7 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("products.write")
 @permission_classes([HasProductsWrite])
 @idempotent_write
 @supports_dry_run
@@ -1134,7 +1134,7 @@ def bulk_price(request):
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("inventory.adjust")
 @permission_classes([HasInventoryAdjust])
 @idempotent_write
 @supports_dry_run

@@ -2,29 +2,43 @@
 
 import hashlib
 import secrets
+from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal
 
+from django.conf import settings
 from django.contrib.auth.hashers import is_password_usable
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from rest_framework.request import Request
 
+from common.gateway_mode import api_key_mode
 from common.models import AuditEvent
+from common.money import quantize_money
+from common.permissions import user_has_capability
+from common.roles import KEY_SCOPES
 from orders.locking import lock_user
 
 from .models import ApiKey, TOTPDevice
 
-# Fixed marker so secret scanners (and our own error scrubber) can find a leak.
-KEY_MARKER = "cwk_"
-PREFIX_LENGTH = 12
+# The marker (``cw_live_`` or ``cw_test_``) and eight characters of the secret.
+# common.redact and .gitleaks.toml know the markers, and 1.0.0's ``cwk_``.
+PREFIX_LENGTH = 16
+MONEY_CEILING = Decimal(10) ** 8
+REFUSAL_RECORD_SECONDS = 60
 DEFAULT_LIFETIME_DAYS = 90
 MAX_LIFETIME_DAYS = 365
 LAST_USED_GRANULARITY = timedelta(minutes=10)
 
 
 class KeyRefused(Exception):
+    pass
+
+
+class CodeRefused(KeyRefused):
     pass
 
 
@@ -37,8 +51,61 @@ def key_digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+@dataclass(frozen=True)
+class Grant:
+    """What a new key may do, checked against the person asking."""
+
+    scopes: list[str]
+    refund_limit: Decimal | None = None
+    refund_daily_limit: Decimal | None = None
+
+
+def _refund_limits(refund_limit, refund_daily_limit):
+    limits = (refund_limit, refund_daily_limit)
+    if None in limits:
+        raise KeyRefused(
+            "A key that issues refunds needs a limit per refund and a daily limit."
+        )
+    for limit in limits:
+        if not limit.is_finite() or limit <= 0 or limit >= MONEY_CEILING:
+            raise KeyRefused("Refund limits must be positive amounts.")
+        if limit != quantize_money(limit):
+            raise KeyRefused("Refund limits have at most 2 decimal places.")
+    if refund_limit > refund_daily_limit:
+        raise KeyRefused("The limit per refund cannot be above the daily limit.")
+    return limits
+
+
+def check_grant(user, scopes, refund_limit=None, refund_daily_limit=None):
+    """The :class:`Grant` ``user`` may put on a key, or ``KeyRefused``."""
+    if not may_hold_keys(user):
+        raise KeyRefused("This account cannot create API keys.")
+    wanted = sorted(set(scopes))
+    if not wanted:
+        raise KeyRefused("Choose at least one scope.")
+    for scope in wanted:
+        if scope not in KEY_SCOPES:
+            raise KeyRefused(f"{scope} cannot be given to an API key.")
+        if not user_has_capability(user, scope):
+            raise KeyRefused(f"Your roles do not allow {scope}.")
+    if "refunds.create" in wanted:
+        limits = _refund_limits(refund_limit, refund_daily_limit)
+        return Grant(wanted, *limits)
+    if refund_limit is not None or refund_daily_limit is not None:
+        raise KeyRefused("Refund limits need the refunds.create scope.")
+    return Grant(wanted)
+
+
 @sensitive_variables("secret", "token")
-def create_key(user, name, days=DEFAULT_LIFETIME_DAYS):
+def create_key(
+    user,
+    name,
+    days=DEFAULT_LIFETIME_DAYS,
+    *,
+    scopes,
+    refund_limit=None,
+    refund_daily_limit=None,
+):
     """``(row, secret)`` for ``user``; the secret exists nowhere else."""
     if not 1 <= days <= MAX_LIFETIME_DAYS:
         raise KeyRefused(f"Lifetime must be 1 to {MAX_LIFETIME_DAYS} days.")
@@ -46,22 +113,55 @@ def create_key(user, name, days=DEFAULT_LIFETIME_DAYS):
         current = lock_user(user)
         # Re-read under the lock: a password change, demotion or MFA reset that
         # committed since this request signed in must not be outlived by a new key.
-        if (
-            not may_hold_keys(current)
-            or current.password != user.password
-            or TOTPDevice.active_for(current) is None
-        ):
+        if current.password != user.password or TOTPDevice.active_for(current) is None:
             raise KeyRefused("This account cannot create API keys.")
-        token = KEY_MARKER + secrets.token_urlsafe(32)
+        grant = check_grant(current, scopes, refund_limit, refund_daily_limit)
+        mode = api_key_mode()
+        token = f"cw_{mode}_{secrets.token_urlsafe(32)}"
+        refunds = grant.refund_limit is not None
         key = ApiKey.objects.create(
             user=current,
             name=name,
             prefix=token[:PREFIX_LENGTH],
             digest=key_digest(token.encode()),
             expires_at=timezone.now() + timedelta(days=days),
+            scopes=grant.scopes,
+            mode=mode,
+            refund_limit=grant.refund_limit,
+            refund_daily_limit=grant.refund_daily_limit,
+            refund_currency=settings.DEFAULT_CURRENCY if refunds else "",
         )
-        _record("auth.api_key_created", current, key)
+        _record(
+            "auth.api_key_created",
+            current,
+            key,
+            scopes=grant.scopes,
+            mode=mode,
+            refund_limit=grant.refund_limit,
+            refund_daily_limit=grant.refund_daily_limit,
+        )
     return key, token
+
+
+@sensitive_variables("code", "secret", "token")
+def create_key_with_code(user, code, name, days=DEFAULT_LIFETIME_DAYS, **grant):
+    """:func:`create_key` behind a fresh authenticator code, for every surface."""
+    # First, so a mistake in the form does not spend the code.
+    check_grant(user, **grant)
+    device = TOTPDevice.active_for(user)
+    if device is None:
+        raise KeyRefused("Set up multi-factor authentication first.")
+    if device.consume_code(code) is None:
+        raise CodeRefused("That code is not valid. Wait for the next one.")
+    return create_key(user, name, days, **grant)
+
+
+def visible_keys(user):
+    """Your own; everyone's for a superuser or ``staff.manage`` holder."""
+    keys = ApiKey.objects.select_related("user")
+    if user.is_superuser or user_has_capability(user, "staff.manage"):
+        return keys
+    return keys.filter(user=user)
 
 
 def revoke_key(key, actor):
@@ -172,10 +272,29 @@ def record_use(request: Request) -> None:
     )
 
 
-def _record(event_type: str, actor: User, key: ApiKey, **extra: object) -> None:
+def record_refusal(key: ApiKey, reason: str, request: Request) -> None:
+    """Record a known key being turned away, at most once a minute per reason."""
+    marker = f"api-key-refused:{key.pk}:{reason}"
+    if cache.add(marker, 1, REFUSAL_RECORD_SECONDS):
+        _record(
+            "auth.api_key_refused",
+            key.user,
+            key,
+            reason=reason,
+            method=request.method,
+            path=request.path,
+        )
+
+
+def _record(event_type: str, actor: User | None, key: ApiKey, **extra: object) -> None:
     AuditEvent.record(
         event_type,
         actor=actor,
-        detail={"key_id": key.pk, "key_prefix": key.prefix, **extra},
+        detail={
+            "key_id": key.pk,
+            "key_prefix": key.prefix,
+            "key_name": key.name,
+            **extra,
+        },
         source=AuditEvent.Source.API,
     )

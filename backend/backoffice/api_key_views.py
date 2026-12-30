@@ -14,17 +14,32 @@ from django.views.decorators.http import require_POST
 from accounts.api_keys import (
     DEFAULT_LIFETIME_DAYS,
     MAX_LIFETIME_DAYS,
+    CodeRefused,
     KeyRefused,
-    create_key,
+    create_key_with_code,
     may_hold_keys,
     revoke_key,
+    visible_keys,
 )
 from accounts.models import ApiKey, TOTPDevice
 from common.onboarding import staff_only
 from common.permissions import user_has_capability
+from common.roles import KEY_SCOPES
+
+from .capability_labels import capability_label
 
 
 class ApiKeyForm(forms.Form):
+    """Offers only the scopes ``user``'s own roles allow, none of them chosen."""
+
+    def __init__(self, user, data=None):
+        super().__init__(data)
+        self.fields["scopes"].choices = [
+            (scope, capability_label(scope))
+            for scope in sorted(KEY_SCOPES)
+            if user_has_capability(user, scope)
+        ]
+
     name = forms.CharField(
         max_length=ApiKey._meta.get_field("name").max_length,
         help_text="What will use this key, e.g. the machine or plugin.",
@@ -35,6 +50,24 @@ class ApiKeyForm(forms.Form):
         max_value=MAX_LIFETIME_DAYS,
         initial=DEFAULT_LIFETIME_DAYS,
     )
+    scopes = forms.MultipleChoiceField(
+        label="What this key may do",
+        widget=forms.CheckboxSelectMultiple,
+        help_text="Choose the least it needs.",
+    )
+    refund_limit = forms.DecimalField(
+        label="Most it may refund at once",
+        required=False,
+        max_digits=10,
+        decimal_places=2,
+        help_text="Only for a key that issues refunds, in the store's currency.",
+    )
+    refund_daily_limit = forms.DecimalField(
+        label="Most it may refund in 24 hours",
+        required=False,
+        max_digits=10,
+        decimal_places=2,
+    )
     code = forms.CharField(
         label="Authentication code",
         widget=forms.TextInput(
@@ -43,25 +76,16 @@ class ApiKeyForm(forms.Form):
     )
 
 
-def _visible_keys(user):
-    keys = ApiKey.objects.select_related("user")
-    if user.is_superuser or user_has_capability(user, "staff.manage"):
-        return keys
-    return keys.filter(user=user)
-
-
-@sensitive_variables("secret")
-def _issue(request, form, device):
+@sensitive_variables("secret", "fields")
+def _issue(request, form):
     """The new secret, or None with the reason added to ``form``."""
-    if device.consume_code(form.cleaned_data["code"]) is None:
-        form.add_error("code", "That code is not valid. Wait for the next one.")
-        return None
+    fields = form.cleaned_data
     try:
-        _, secret = create_key(
-            request.user, form.cleaned_data["name"], form.cleaned_data["days"]
-        )
+        _, secret = create_key_with_code(request.user, **fields)
     except KeyRefused as refusal:
-        form.add_error(None, str(refusal))
+        form.add_error(
+            "code" if isinstance(refusal, CodeRefused) else None, str(refusal)
+        )
         return None
     return secret
 
@@ -74,15 +98,18 @@ def api_keys(request):
     user = request.user
     eligible = may_hold_keys(user)
     device = TOTPDevice.active_for(user) if eligible else None
-    form, secret = ApiKeyForm(), None
+    form, secret = ApiKeyForm(user), None
     if request.method == "POST":
         if device is None:
             raise PermissionDenied
-        form = ApiKeyForm(request.POST)
+        form = ApiKeyForm(user, request.POST)
         if form.is_valid():
-            secret = _issue(request, form, device)
+            secret = _issue(request, form)
             if secret:
-                form = ApiKeyForm()
+                form = ApiKeyForm(user)
+    keys = list(visible_keys(user))
+    for key in keys:
+        key.labels = [capability_label(scope) for scope in sorted(key.granted_scopes)]
     context = admin.site.each_context(request)
     context.update(
         {
@@ -91,7 +118,7 @@ def api_keys(request):
             "secret": secret,
             "eligible": eligible,
             "has_mfa": device is not None,
-            "keys": _visible_keys(user),
+            "keys": keys,
             "now": timezone.now(),
         }
     )
@@ -101,7 +128,7 @@ def api_keys(request):
 @require_POST
 @staff_only
 def api_key_revoke(request, pk):
-    key = get_object_or_404(_visible_keys(request.user), pk=pk)
+    key = get_object_or_404(visible_keys(request.user), pk=pk)
     revoke_key(key, request.user)
     messages.success(request, f"Revoked {key}.")
     return redirect("backoffice:api_keys")

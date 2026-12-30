@@ -25,9 +25,13 @@ from rest_framework.test import APIClient
 from rest_framework.throttling import SimpleRateThrottle
 
 from accounts import api_keys
-from accounts.api_key_auth import ApiKeyAuthentication, ApiKeyFailureThrottle
+from accounts.api_key_auth import (
+    ApiKeyAuthentication,
+    ApiKeyFailureThrottle,
+    KeyScopePermission,
+)
 from accounts.api_key_throttle import ApiKeyThrottle
-from accounts.api_keys import KeyRefused, create_key, revoke_key
+from accounts.api_keys import KeyRefused, revoke_key
 from accounts.models import ApiKey, PendingEmailVerification, TOTPDevice
 from accounts.services import erase_account
 from accounts.tokens import (
@@ -38,7 +42,8 @@ from common import idempotency, totp
 from common.idempotency import IDEMPOTENCY_RETENTION
 from common.locking import lock_user
 from common.models import AuditEvent, IdempotencyRecord
-from common.roles import ROLE_ADMIN, ROLE_INVENTORY, ROLE_SUPPORT
+from common.permissions import user_has_capability
+from common.roles import KEY_SCOPES, ROLE_ADMIN, ROLE_INVENTORY, ROLE_SUPPORT
 from common.sentry import build_before_send
 from common.testing import TEST_TOTP_SECRET, ApiSettings, ApiTestCase
 from orders.models import Order, OrderStatusEvent, Refund
@@ -83,6 +88,16 @@ def key_client(secret, **defaults):
     return client
 
 
+def make_key(user, name="plugin", *days, **grant):
+    """A key with every scope ``user`` may give it, unless ``grant`` says less."""
+    held = [scope for scope in KEY_SCOPES if user_has_capability(user, scope)]
+    grant.setdefault("scopes", held)
+    if "refunds.create" in grant["scopes"]:
+        grant.setdefault("refund_limit", Decimal("100.00"))
+        grant.setdefault("refund_daily_limit", Decimal("500.00"))
+    return api_keys.create_key(user, name, *days, **grant)
+
+
 def make_stock(stock=10):
     product = Product.objects.create(
         name="Rose Aurum",
@@ -99,12 +114,12 @@ def make_stock(stock=10):
 class KeyAuthorityTests(ApiTestCase):
     def setUp(self):
         self.user = staff_user()
-        self.key, self.secret = create_key(self.user, "plugin")
+        self.key, self.secret = make_key(self.user, "plugin")
         self.api = key_client(self.secret)
 
     def test_the_secret_is_not_stored(self):
-        self.assertTrue(self.secret.startswith("cwk_"))
-        self.assertEqual(self.key.prefix, self.secret[:12])
+        self.assertTrue(self.secret.startswith("cw_test_"))
+        self.assertEqual(self.key.prefix, self.secret[:16])
         stored = ApiKey.objects.values().get(pk=self.key.pk)
         self.assertNotIn(self.secret, [str(value) for value in stored.values()])
 
@@ -132,7 +147,7 @@ class KeyAuthorityTests(ApiTestCase):
             ),
             "expired": lambda: ApiKey.objects.update(expires_at=timezone.now()),
             "revoked": lambda: revoke_key(self.key, self.user),
-            "scoped": lambda: ApiKey.objects.update(scopes=["orders.read"]),
+            "other mode": lambda: ApiKey.objects.update(mode="live"),
         }
         for name, kill in kills.items():
             with self.subTest(name), transaction.atomic():
@@ -205,7 +220,8 @@ class KeyAuthorityTests(ApiTestCase):
             event.detail,
             {
                 "key_id": self.key.pk,
-                "key_prefix": self.secret[:12],
+                "key_prefix": self.secret[:16],
+                "key_name": "plugin",
                 "method": "POST",
                 "path": ADJUST,
             },
@@ -228,10 +244,10 @@ class KeyAuthorityTests(ApiTestCase):
 class KeyLimitTests(ApiTestCase):
     def setUp(self):
         self.user = staff_user()
-        _, self.secret = create_key(self.user, "plugin")
+        _, self.secret = make_key(self.user, "plugin")
 
     def test_each_key_has_its_own_budget(self):
-        _, other = create_key(self.user, "second")
+        _, other = make_key(self.user, "second")
         with patch.object(ApiKeyThrottle, "rate", "2/min"):
             codes = [key_client(self.secret).get(ORDERS).status_code for _ in range(3)]
             self.assertEqual(codes, [200, 200, 429])
@@ -256,7 +272,7 @@ class KeyLimitTests(ApiTestCase):
 class KeyLifecycleTests(ApiTestCase):
     def setUp(self):
         self.user = staff_user()
-        self.key, self.secret = create_key(self.user, "plugin")
+        self.key, self.secret = make_key(self.user, "plugin")
 
     def revoked(self):
         self.key.refresh_from_db()
@@ -265,17 +281,17 @@ class KeyLifecycleTests(ApiTestCase):
     def test_default_and_maximum_lifetime(self):
         lifetime = self.key.expires_at - self.key.created_at
         self.assertEqual(round(lifetime.total_seconds() / 86400), 90)
-        create_key(self.user, "year", 365)
+        make_key(self.user, "year", 365)
         for days in (0, 366):
             with self.subTest(days), self.assertRaises(KeyRefused):
-                create_key(self.user, "bad", days)
+                make_key(self.user, "bad", days)
 
     def test_superusers_and_non_staff_get_no_key(self):
         root = User.objects.create_superuser("root", "root@example.com", "x" * 12)
         shopper = self.make_user()
         for user in (root, shopper):
             with self.subTest(user.username), self.assertRaises(KeyRefused):
-                create_key(user, "no")
+                make_key(user, "no")
 
     def test_changing_the_password_revokes(self):
         self.user.set_password("An0ther-Passphrase!")
@@ -302,7 +318,7 @@ class KeyLifecycleTests(ApiTestCase):
             for update_fields in (None, [field]):
                 with self.subTest(field, update_fields=update_fields):
                     user = staff_user(f"{field}{update_fields is None}")
-                    key, secret = create_key(user, "plugin")
+                    key, secret = make_key(user, "plugin")
                     setattr(user, field, value)
                     user.save(update_fields=update_fields)
                     setattr(user, field, not value)
@@ -335,7 +351,7 @@ class KeyLifecycleTests(ApiTestCase):
         self.user.set_unusable_password()
         self.user.save()
         self.assertTrue(self.revoked())
-        key, _ = create_key(self.user, "sso")
+        key, _ = make_key(self.user, "sso")
         self.user.first_name = "Asha"
         self.user.save()
         key.refresh_from_db()
@@ -351,7 +367,7 @@ class KeyLifecycleTests(ApiTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(self.revoked())
         with self.assertRaises(KeyRefused):
-            create_key(self.user, "without a factor")
+            make_key(self.user, "without a factor")
 
     def test_re_enrolling_or_removing_mfa_revokes(self):
         def re_enrol():
@@ -377,7 +393,7 @@ class KeyLifecycleTests(ApiTestCase):
     def test_error_reports_from_issuing_hide_the_key(self):
         with patch.object(api_keys, "_record", side_effect=RuntimeError):
             try:
-                create_key(self.user, "boom")
+                make_key(self.user, "boom")
             except RuntimeError as error:
                 trace = error.__traceback__
         while trace.tb_frame.f_code.co_name != "create_key":
@@ -386,7 +402,24 @@ class KeyLifecycleTests(ApiTestCase):
             shown = SafeExceptionReporterFilter().get_traceback_frame_variables(
                 None, trace.tb_frame
             )
-        self.assertNotIn("cwk_", str(dict(shown)["token"]))
+        self.assertNotIn("cw_test_", str(dict(shown)["token"]))
+
+    def test_error_reports_hide_the_code_that_was_typed(self):
+        code = totp.totp(TEST_TOTP_SECRET, totp.now())
+        with patch.object(api_keys, "create_key", side_effect=RuntimeError):
+            try:
+                api_keys.create_key_with_code(
+                    self.user, code, "boom", scopes=["orders.read"]
+                )
+            except RuntimeError as error:
+                trace = error.__traceback__
+        while trace.tb_frame.f_code.co_name != "create_key_with_code":
+            trace = trace.tb_next
+        with override_settings(DEBUG=False):
+            shown = SafeExceptionReporterFilter().get_traceback_frame_variables(
+                None, trace.tb_frame
+            )
+        self.assertNotIn(code, str(dict(shown)["code"]))
 
     def test_resetting_the_password_revokes(self):
         response = self.client.post(
@@ -425,7 +458,7 @@ class KeyLifecycleTests(ApiTestCase):
         self.user.set_password("An0ther-Passphrase!")
         self.user.save()
         with self.assertRaises(KeyRefused):
-            create_key(stale, "late")
+            make_key(stale, "late")
 
     def test_a_key_minted_while_the_password_is_being_saved_dies_too(self):
         # The window between the first revoke and the row being written:
@@ -433,7 +466,7 @@ class KeyLifecycleTests(ApiTestCase):
         stale = User.objects.get(pk=self.user.pk)
 
         def mint(**kwargs):
-            create_key(stale, "slipped-in")
+            make_key(stale, "slipped-in")
 
         self.user.set_password("An0ther-Passphrase!")
         pre_save.connect(mint, sender=User)
@@ -453,7 +486,7 @@ class KeyPageTests(ApiTestCase):
         self.client.force_login(self.user)
 
     def create(self, code=None, **fields):
-        data = {"name": "laptop", "days": 30, **fields}
+        data = {"name": "laptop", "days": 30, "scopes": ["inventory.adjust"], **fields}
         data["code"] = code or totp.totp(TEST_TOTP_SECRET, totp.now())
         return self.client.post(self.URL, data, format="multipart")
 
@@ -478,7 +511,7 @@ class KeyPageTests(ApiTestCase):
         self.assertEqual(ApiKey.objects.count(), 1)
 
     def test_staff_see_and_revoke_only_their_own(self):
-        other, _ = create_key(staff_user("boss"), "bosses-key")
+        other, _ = make_key(staff_user("boss"), "bosses-key")
         self.assertNotContains(self.client.get(self.URL), "bosses-key")
         response = self.client.post(f"{self.URL}{other.pk}/revoke/")
         self.assertEqual(response.status_code, 404)
@@ -487,7 +520,7 @@ class KeyPageTests(ApiTestCase):
 
     def test_revoking_needs_a_post(self):
         enrol(self.user)
-        key, _ = create_key(self.user, "mine")
+        key, _ = make_key(self.user, "mine")
         response = self.client.get(f"{self.URL}{key.pk}/revoke/")
         self.assertEqual(response.status_code, 405)
         key.refresh_from_db()
@@ -503,7 +536,7 @@ class KeyPageTests(ApiTestCase):
 
     def test_staff_managers_may_list_and_revoke_others(self):
         enrol(self.user)
-        key, secret = create_key(self.user, "theirs")
+        key, secret = make_key(self.user, "theirs")
         self.client.force_login(staff_user("boss"))
         page = self.client.get(self.URL)
         self.assertContains(page, "theirs")
@@ -555,12 +588,15 @@ class OptInTests(ApiTestCase):
         for route, cls in opted.items():
             with self.subTest(route):
                 self.assertIn(ApiKeyThrottle, cls.throttle_classes)
+                self.assertTrue(
+                    issubclass(cls.permission_classes[0], KeyScopePermission)
+                )
 
 
 class RetrySafetyTests(ApiTestCase):
     def setUp(self):
         self.user = staff_user()
-        _, self.secret = create_key(self.user, "plugin")
+        _, self.secret = make_key(self.user, "plugin")
         self.api = key_client(self.secret)
         self.product, self.variant = make_stock(10)
 
@@ -586,14 +622,17 @@ class RetrySafetyTests(ApiTestCase):
                 "<slug:slug>", self.product.slug
             )
             for method in ("post", "put", "patch", "delete"):
-                if method not in cls.http_method_names:
+                scopes = cls.permission_classes[0].scopes
+                if method not in cls.http_method_names or not scopes.get(
+                    method.upper()
+                ):
                     continue
                 with self.subTest(method=method, path=path):
                     response = getattr(self.api, method)(path, {}, format="json")
                     self.assertEqual(response.status_code, 400)
                     self.assertIn("Idempotency-Key", response.json()["error"])
                     writes += 1
-        self.assertEqual(writes, 11)
+        self.assertEqual(writes, 10)
 
     def test_no_other_key_write_accepts_a_preview_flag(self):
         refused = []
@@ -606,7 +645,10 @@ class RetrySafetyTests(ApiTestCase):
                 "<slug:slug>", self.product.slug
             )
             for method in ("post", "put", "patch", "delete"):
-                if method not in cls.http_method_names:
+                scopes = cls.permission_classes[0].scopes
+                if method not in cls.http_method_names or not scopes.get(
+                    method.upper()
+                ):
                     continue
                 with self.subTest(method=method, path=path):
                     response = getattr(self.api, method)(
@@ -618,7 +660,7 @@ class RetrySafetyTests(ApiTestCase):
                     self.assertEqual(response.status_code, 400, response.content)
                     self.assertIn("not supported here", response.json()["error"])
                     refused.append(path)
-        self.assertEqual(len(refused), 9)
+        self.assertEqual(len(refused), 8)
         self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
 
     def test_a_keyed_body_that_is_not_an_object_is_refused_every_time(self):
@@ -771,7 +813,7 @@ class RetrySafetyTests(ApiTestCase):
         self.assertEqual(first.json(), again.json())
         self.assertEqual(other_image.status_code, 409)
 
-    def test_a_retried_delete_replays_its_empty_answer(self):
+    def test_a_key_cannot_delete_and_a_retried_delete_replays_its_answer(self):
         product = Product.objects.create(
             name="Gone",
             description="d",
@@ -781,8 +823,11 @@ class RetrySafetyTests(ApiTestCase):
             category="Floral",
         )
         path = f"/api/v1/store/products/{product.slug}/"
+        refused = self.api.delete(path, HTTP_IDEMPOTENCY_KEY="bin")
+        self.assertEqual(refused.status_code, 403)
+        self.api_login(self.user.username)
         codes = [
-            self.api.delete(path, HTTP_IDEMPOTENCY_KEY="bin").status_code
+            self.client.delete(path, HTTP_IDEMPOTENCY_KEY="bin").status_code
             for _ in range(2)
         ]
         self.assertEqual(codes, [204, 204])
@@ -810,7 +855,7 @@ class RetrySafetyTests(ApiTestCase):
 
         self.assertEqual(refund(self.api, amount="5.00").status_code, 409)
         self.assertEqual(refund(self.api, amount="4.00").status_code, 200)
-        self.assertEqual(refund(self.api).status_code, 200)
+        self.assertEqual(refund(self.api).status_code, 400)
         self.api_login(self.user.username)
         self.assertEqual(refund(self.client, amount="5.00").status_code, 409)
         self.assertEqual(refund(self.client, amount="4.00").status_code, 200)
@@ -993,7 +1038,7 @@ class KeyConcurrencyTests(TransactionTestCase):
 
     def test_concurrent_retries_move_stock_once(self):
         user = staff_user()
-        _, secret = create_key(user, "plugin")
+        _, secret = make_key(user, "plugin")
         product, variant = make_stock(10)
         body = {"product_id": product.pk, "delta": 3, "reason": "restock"}
 
@@ -1013,7 +1058,7 @@ class KeyConcurrencyTests(TransactionTestCase):
 
     def test_concurrent_fulfils_take_one_step(self):
         user = staff_user()
-        _, secret = create_key(user, "plugin")
+        _, secret = make_key(user, "plugin")
         product, variant = make_stock(10)
         for names, expected in (
             (["same", "same"], [200, 200]),
@@ -1061,7 +1106,7 @@ class KeyConcurrencyTests(TransactionTestCase):
                     device.enabled = False
                     device.save(update_fields=["enabled"])
 
-            jobs = iter([partial(create_key, user, "raced"), disable])
+            jobs = iter([partial(make_key, user, "raced"), disable])
 
             def one(jobs=jobs):
                 with suppress(KeyRefused):
@@ -1078,7 +1123,7 @@ class KeyConcurrencyTests(TransactionTestCase):
             stale = User.objects.get(pk=user.pk)
             changer = User.objects.get(pk=user.pk)
             changer.set_password("An0ther-Passphrase!")
-            jobs = iter([partial(create_key, stale, "raced"), changer.save])
+            jobs = iter([partial(make_key, stale, "raced"), changer.save])
 
             def one(jobs=jobs):
                 with suppress(KeyRefused):
