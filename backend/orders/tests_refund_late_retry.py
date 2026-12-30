@@ -16,6 +16,7 @@ from django.db import connection
 from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
+from accounts.tests_api_keys import make_key, staff_user
 from common.models import AuditEvent
 from common.notifications import drain_notifications
 from orders.management.commands import (
@@ -32,6 +33,7 @@ from orders.refunds import (
     RefundGatewayError,
     RefundRefused,
     execute_reserved_refund,
+    key_limits,
 )
 from orders.refunds import gateway as refund_gateway
 from orders.tests_refund_reconcile import RefundInFlightBase
@@ -272,6 +274,22 @@ class EchoBeforeSweepTests(_Base):
             self.refund(order, amount="300.00", key="next").replayed, False
         )
         self.assertEqual(self.booked(order), (2, Decimal("900.00")))
+
+    def test_an_api_key_is_charged_for_the_echoed_money_once(self):
+        order = self.captured_order()
+        key, _secret = make_key(staff_user(), scopes=["refunds.create"])
+        row = self.echoed(order)
+        Refund.objects.filter(pk=row.pk).update(api_key=key)
+        row.refresh_from_db()
+        self.assertEqual(
+            key_limits._spent(key, timezone.now(), None), Decimal("600.00")
+        )
+
+        self.lapsed_sweep(row)
+
+        self.assertEqual(
+            key_limits._spent(key, timezone.now(), None), Decimal("600.00")
+        )
 
     def test_the_command_settles_the_attempt_from_its_echo(self):
         order = self.captured_order()
