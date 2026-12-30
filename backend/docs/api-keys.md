@@ -73,6 +73,22 @@ A key without the scope gets a `403` that names it. No key can delete a product,
 and no scope exists for customers, staff, settings or platform configuration.
 Changing a variant's stock through a product edit needs `inventory.adjust` too.
 
+### Finding orders
+
+`GET admin/orders/` takes these filters, for a key and for a signed-in person.
+All those given must match.
+
+| Filter | Value |
+|---|---|
+| `status`, `payment_status`, `fulfilment_status` | one value each, as in `openapi.yaml` |
+| `created_after`, `created_before` | ISO 8601 time: from the first, up to but not including the second |
+| `q` | part of the order number, in any letter case |
+
+A value that does not exist, a blank one or a repeated filter is a `400`, never an
+empty or unfiltered list. Give times an offset, such as `2026-12-01T00:00:00Z`;
+without one they are read in the server's time zone. In a URL, write the `+` of an
+offset as `%2B`.
+
 ### Retrying safely
 
 Every write made with a key (product create and update, stock

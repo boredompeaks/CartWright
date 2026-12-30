@@ -1415,6 +1415,32 @@ paths:
         is the gate, so the queryset is unscoped unlike the customer list.
       parameters:
       - in: query
+        name: created_after
+        schema:
+          type: string
+          format: date-time
+        description: Created at or after this ISO 8601 time. Without an offset it
+          is read in the server's time zone.
+      - in: query
+        name: created_before
+        schema:
+          type: string
+          format: date-time
+        description: Created before this ISO 8601 time, not at it.
+      - in: query
+        name: fulfilment_status
+        schema:
+          enum:
+          - unfulfilled
+          - partially_fulfilled
+          - fulfilled
+          type: string
+          minLength: 1
+        description: |-
+          * `unfulfilled` - Unfulfilled
+          * `partially_fulfilled` - Partially fulfilled
+          * `fulfilled` - Fulfilled
+      - in: query
         name: page
         schema:
           type: integer
@@ -1423,6 +1449,53 @@ paths:
         schema:
           type: integer
         description: Page size, clamped to the configured maximum.
+      - in: query
+        name: payment_status
+        schema:
+          enum:
+          - pending
+          - captured
+          - failed
+          - partially_refunded
+          - refunded
+          - cod_pending
+          - cod_collected
+          - cod_refused
+          type: string
+          minLength: 1
+        description: |-
+          * `pending` - Pending
+          * `captured` - Captured
+          * `failed` - Failed
+          * `partially_refunded` - Partially refunded
+          * `refunded` - Refunded
+          * `cod_pending` - Cash on delivery pending
+          * `cod_collected` - Cash on delivery collected
+          * `cod_refused` - Cash on delivery refused
+      - in: query
+        name: q
+        schema:
+          type: string
+          maxLength: 20
+          minLength: 1
+        description: Part of the order number, in any letter case.
+      - in: query
+        name: status
+        schema:
+          enum:
+          - pending
+          - confirmed
+          - shipped
+          - delivered
+          - cancelled
+          type: string
+          minLength: 1
+        description: |-
+          * `pending` - Pending
+          * `confirmed` - Confirmed
+          * `shipped` - Shipped
+          * `delivered` - Delivered
+          * `cancelled` - Cancelled
       tags:
       - admin
       security:
@@ -1434,6 +1507,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminOrderPage'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '401':
           content:

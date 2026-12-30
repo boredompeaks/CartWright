@@ -155,6 +155,17 @@ class OrderReadQueryBudgetTests(ApiTestCase):
             many["results"], [self._body(pk) for pk in (905, 904, 903, 902, 901)]
         )
 
+    def test_admin_list_filters_cost_no_extra_query(self):
+        self.client.force_authenticate(self.make_staff())
+        self._order(901)
+        status = self._body(901)["status"]
+
+        body = self._get(
+            f"/api/v1/admin/orders/?status={status}&created_after=2000-01-01", 4
+        )
+
+        self.assertEqual(body["results"], [self._body(901)])
+
     def test_admin_detail(self):
         self.client.force_authenticate(self.make_staff())
         self._order(901)

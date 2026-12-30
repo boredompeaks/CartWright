@@ -24,6 +24,9 @@ All notable changes to Cartwright are recorded here. The format follows
   fresh authenticator code. A key can never manage keys.
 - Audit events and admin log entries name the API key that made a change, and a
   known key being refused is recorded. Log lines never show a key.
+- `GET admin/orders/` filters by `status`, `payment_status`, `fulfilment_status`,
+  `created_after`, `created_before` and `q` (part of the order number). A value
+  that cannot match is a 400.
 
 ### Changed
 
