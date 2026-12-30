@@ -26,7 +26,7 @@ def _refuse(message):
 
 
 def _means_dry_run(name):
-    return name.lower().replace("-", "").replace("_", "") == "dryrun"
+    return name.strip().lower().replace("-", "").replace("_", "") == "dryrun"
 
 
 def dry_run_requested(request):
@@ -44,12 +44,13 @@ def dry_run_requested(request):
 def is_dry_run(view, request):
     """Whether this write is a preview.
 
-    A query that may be asking for one in a way ``view`` would not honour is
+    A request that may be asking for one in a way ``view`` would not honour is
     refused, never ignored: it must not become a real write.
     """
     names = request.query_params.keys()
     if not getattr(view, "supports_dry_run", False):
-        if any(_means_dry_run(name) for name in names):
+        body = request.data if isinstance(request.data, dict) else {}
+        if any(_means_dry_run(name) for name in (*names, *body)):
             _refuse(f"{PARAMETER} is not supported here; remove it to make the change")
         return False
     unknown = sorted(set(names) - {PARAMETER})

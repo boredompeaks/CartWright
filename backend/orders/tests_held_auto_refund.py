@@ -397,6 +397,13 @@ class HeldAutoRefundTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
 
+    def test_the_row_derived_key_replays_a_row_recorded_under_other_wording(self):
+        order, _client_mock = self._stock_held_via_verify(flag=True)
+        self._drain(order.pk)
+        Refund.objects.filter(order=order).update(reason="Earlier wording")
+
+        self.assertTrue(_reserve_held_intent(order.pk, "pay_TEST9").replayed)
+
     def test_provider_refusal_loud_no_half_state_retry_succeeds(self):
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(

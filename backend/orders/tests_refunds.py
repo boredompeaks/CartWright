@@ -1651,6 +1651,34 @@ class RefundReplayTests(RefundTestBase):
         self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
         client.refund.create.assert_called_once()
 
+    def test_a_still_overdrawn_attempts_key_refuses_another_request(self):
+        order = self.captured_order()
+        client = self.gateway()
+        Refund.objects.create(
+            order=order,
+            amount=order.total_amount + Decimal("1.00"),
+            reason="Damaged in transit",
+            idempotency_key="refund-attempt-1",
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.SETTLE_OVERDRAWN,
+        )
+
+        def refund(reason, **extra):
+            return issue_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                reason=reason,
+                idempotency_key="refund-attempt-1",
+                **extra,
+            )
+
+        with self.assertRaises(RefundRefused) as caught:
+            refund("Goodwill")
+        self.assertIn("different reason", caught.exception.message)
+        self.assertTrue(refund("Damaged in transit").replayed)
+        self.assertTrue(refund("Goodwill", key_is_identity=True).replayed)
+        client.refund.create.assert_not_called()
+
     def test_an_issued_attempt_finishes_for_a_row_derived_key(self):
         order = self.captured_order()
         client = self.gateway()

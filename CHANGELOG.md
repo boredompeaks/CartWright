@@ -7,6 +7,21 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Breaking
+
+- **API keys must send `to_status` to fulfil an order.** Without it the call is a
+  400.
+- A refund `Idempotency-Key` resent with another amount or reason is refused
+  (409) for every caller, whether the attempt settled, failed or is unresolved.
+  Before, a settled refund was returned as if it matched. An unresolved attempt
+  the provider had already paid is recorded even when the answer is 409.
+- `Idempotency-Key`, on refunds and the other write routes that accept API keys,
+  is 1 to 128 letters, digits and `. _ : -`, as at checkout. A keyed request
+  whose body is not a JSON object is a 400.
+- The other write routes that accept API keys refuse `dry_run`, in the query or
+  the body (400), instead of ignoring it and writing. Those routes now read every
+  request body, so one that cannot be parsed is a 400 or 415.
+
 ### Added
 
 - `POST admin/orders/{id}/fulfill/` takes `to_status`, the step the caller means.
@@ -16,20 +31,6 @@ All notable changes to Cartwright are recorded here. The format follows
   moves). A repeated `dry_run` or any other query parameter there is a 400.
 - Signed-in (JWT) callers can send `Idempotency-Key` on the write routes that
   accept API keys. A retry returns the first answer.
-
-### Changed
-
-- **API keys must send `to_status` to fulfil an order.** Without it the call is a
-  400.
-- A refund `Idempotency-Key` resent with another amount or reason is refused
-  (409) for every caller, whether the attempt settled, failed or is unresolved.
-  Before, a settled refund was returned as if it matched. An unresolved attempt
-  the provider had already paid is recorded even when the answer is 409.
-- `Idempotency-Key`, on refunds and the other write routes above, is 1 to 128
-  letters, digits and `. _ : -`, as at checkout. A keyed request whose body is
-  not a JSON object is a 400.
-- The other write routes that accept API keys refuse `?dry_run` (400) instead of
-  ignoring it and writing.
 
 ### Fixed
 
