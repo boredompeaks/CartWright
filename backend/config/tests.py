@@ -26,6 +26,7 @@ from django.urls import (
 )
 
 from cart.views import cart_detail
+from ops.health_probe import public_health
 from ops.views import api_settings, audit_log, dashboard
 from orders.webhooks import razorpay_webhook
 from products.restock_views import restock_unsubscribe
@@ -283,6 +284,7 @@ class V1NamespacePinTests(TestCase):
         # The two paths the mapping deliberately left alone keep their own
         # answers: an unknown legacy path 404s, /health/ is not an API route.
         self.assertEqual(self.client.get("/api/nope-xyz-71/").status_code, 404)
+        public_health.reset()
         self.assertEqual(self.client.get("/health/").status_code, 200)
 
     def test_admin_health_and_500_carry_no_legacy_headers(self):
