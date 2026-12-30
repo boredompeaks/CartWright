@@ -15,9 +15,10 @@ from common.throttling import FailureThrottle
 
 from . import mfa_trust
 from .mfa_messages import (
-    MFA_CODE_INVALID,
-    MFA_CODE_REQUIRED,
     MFA_ENROLLMENT_REQUIRED,
+    MFA_SIGN_IN_CODE_INVALID,
+    MFA_SIGN_IN_CODE_REQUIRED,
+    MFA_WAYS_BACK,
 )
 
 # Generic on purpose: it names no account, ident rule or remaining time, so the
@@ -71,10 +72,10 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
 
     totp = forms.CharField(
         label="Authentication code",
+        help_text=MFA_WAYS_BACK,
         required=False,
         widget=forms.TextInput(
             attrs={
-                "inputmode": "numeric",
                 "autocomplete": "one-time-code",
             }
         ),
@@ -103,6 +104,9 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
         user = getattr(self, "user_cache", None)
         if user is None or not requires_mfa(user):
             return cleaned_data
+        # Read before the factor, so a reset racing this sign-in ends its session.
+        generations = apps.get_model("accounts", "FactorGeneration")
+        user.signed_in_generation = generations.of(user)
         device = apps.get_model("accounts", "TOTPDevice").active_for(user)
         if device is None:
             raise forms.ValidationError(MFA_ENROLLMENT_REQUIRED)
@@ -112,7 +116,7 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
             return cleaned_data
         code = cleaned_data.get("totp")
         if not code:
-            raise forms.ValidationError(MFA_CODE_REQUIRED)
-        if device.consume_code(code) is None:
-            raise forms.ValidationError(MFA_CODE_INVALID)
+            raise forms.ValidationError(MFA_SIGN_IN_CODE_REQUIRED)
+        if device.consume_code(code, allow_recovery=True) is None:
+            raise forms.ValidationError(MFA_SIGN_IN_CODE_INVALID)
         return cleaned_data

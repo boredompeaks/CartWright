@@ -505,12 +505,9 @@ paths:
     post:
       operationId: account_mfa_confirm_create
       description: |-
-        POST /api/v1/account/mfa/confirm/ {code} — verify and enable the device.
+        Finish enrolling with a code from the new device.
 
-        Shares the setup view's dual trust path: a bootstrapped user still holds no
-        JWT, so confirm accepts the same credential proof while no device is active.
-        Only a pending device can be confirmed, so the code flips enabled for exactly
-        the secret just enrolled.
+        Returns recovery codes, shown only here; each replaces one TOTP code.
       tags:
       - account
       requestBody:
@@ -533,7 +530,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MfaEnabledResponse'
+                $ref: '#/components/schemas/MfaConfirmResponse'
           description: ''
         '400':
           content:
@@ -562,6 +559,10 @@ paths:
         Disabling requires a valid code from the enabled device, so a stolen session
         or password alone cannot strip the factor. The row survives (enrollment
         history) but the secret is dead for verification; re-enrollment mints a new one.
+
+        Other sign-ins end. A refresh cookie sent with this request is replaced:
+        call token/refresh, then mfa/setup to enroll again. A Bearer-only client
+        cannot, so it needs an enrollment token from an administrator.
       tags:
       - account
       requestBody:
@@ -597,36 +598,60 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+  /api/v1/account/mfa/recovery-codes/:
+    post:
+      operationId: account_mfa_recovery_codes_create
+      description: |-
+        Replace your recovery codes; the old ones stop working.
+
+        Needs a current TOTP code. The new codes are returned only here.
+      tags:
+      - account
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MfaRecoveryCodesRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/MfaRecoveryCodesRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/MfaRecoveryCodesRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MfaRecoveryCodesResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/mfa/setup/:
     post:
       operationId: account_mfa_setup_create
       description: |-
-        Mint a fresh secret, otpauth URI and scannable QR in one response.
+        Start enrolling an authenticator. The secret is returned only here.
 
-        Returns the base32 secret, the otpauth:// URI for the user's
-        authenticator app, and (SPEC-20-9) a scannable QR of that same URI so
-        nobody has to transcribe a secret by hand. All three ride ONE response:
-        the secret leaves the server exactly once, so a separate QR endpoint
-        would have to re-disclose it. The QR is presentation only — every
-        decision about the factor still reads the secret and the URI, never the
-        picture. Two deliberate trust paths:
+        Send username, password and the enrollment token an administrator issued,
+        or a signed-in session with a current `code` to replace a device.
 
-        - JWT session (MFA-required account): steady-state path. Re-enrolling
-          while a device is enabled must also re-prove the second factor with
-          ``code`` — a session thief who could re-enroll freely would own the new
-          secret.
-        - Credential bootstrap (anonymous): the rollout path that keeps
-          blocked-at-login enforcement reachable. An MFA-required account with
-          no active device can never obtain a JWT (login demands the factor it
-          does not have yet), so setup additionally accepts username+password
-          — exactly the first-factor-enrollment window every mainstream
-          authenticator flow grants a password-proven identity. Once a device
-          is active this path closes: credentials alone never touch an
-          enrolled account (that is the whole point of the factor), and the
-          'auth' throttle bounds the credential attempts.
-
-        The fresh row starts unconfirmed and disabled; nothing changes until a
-        valid confirm.
+        Replacing turns the old device off and ends every other sign-in at once. A
+        refresh cookie sent with the request is replaced: to get the secret again,
+        call token/refresh, then this endpoint without a `code`.
       tags:
       - account
       requestBody:
@@ -4213,7 +4238,7 @@ components:
         code:
           type: string
           description: A fresh code from your authenticator app.
-          maxLength: 16
+          maxLength: 32
       required:
       - code
       - name
@@ -4735,13 +4760,28 @@ components:
       properties:
         username:
           type: string
-          description: Credential-bootstrap path only (anonymous, no active device).
+          description: Only when not signed in.
         password:
           type: string
+        enrollment_token:
+          type: string
+          description: Required when not signed in.
         code:
           type: string
       required:
       - code
+    MfaConfirmResponse:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        recovery_codes:
+          type: array
+          items:
+            type: string
+      required:
+      - enabled
+      - recovery_codes
     MfaEnabledResponse:
       type: object
       properties:
@@ -4749,18 +4789,36 @@ components:
           type: boolean
       required:
       - enabled
+    MfaRecoveryCodesRequest:
+      type: object
+      properties:
+        code:
+          type: string
+      required:
+      - code
+    MfaRecoveryCodesResponse:
+      type: object
+      properties:
+        recovery_codes:
+          type: array
+          items:
+            type: string
+      required:
+      - recovery_codes
     MfaSetupRequest:
       type: object
       properties:
         username:
           type: string
-          description: Credential-bootstrap path only (anonymous, no active device).
+          description: Only when not signed in.
         password:
           type: string
+        enrollment_token:
+          type: string
+          description: Required to enroll a first device.
         code:
           type: string
-          description: TOTP code, required only to re-enroll while a device is already
-            enabled.
+          description: TOTP or recovery code, to replace an enabled device.
     MfaSetupResponse:
       type: object
       properties:

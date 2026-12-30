@@ -58,6 +58,7 @@ username/password rows; keep the rest byte-faithful to Django's template.{% endc
   <div class="form-row">
     {{ form.totp.errors }}
     {{ form.totp.label_tag }} {{ form.totp }}
+    <div class="help">{{ form.totp.help_text }}</div>
     <input type="hidden" name="next" value="{{ next }}">
   </div>
   {% if mfa_enrollment_blocked %}

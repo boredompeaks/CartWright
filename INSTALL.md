@@ -63,6 +63,8 @@ docker compose exec backend python manage.py createsuperuser
 docker compose exec backend python manage.py enroll_superuser_mfa <username>
 ```
 
+It also prints recovery codes. If the phone is lost, run it again with `--reset`.
+
 Checkout needs a shipping method; this creates two, whose amounts you can
 change in the admin:
 
@@ -79,8 +81,8 @@ variants is stocked
 with the `inventory` or `admin` staff role.
 
 After changing `.env`, run `docker compose up -d` again. Other staff accounts
-enrol through `/api/v1/account/mfa/setup/` and `confirm/`
-(`backend/docs/openapi.yaml`).
+need an enrollment token from their user page in the admin: see
+[Staff second factor](INTEGRATION.md#staff-second-factor).
 
 Customer verification and password-reset mails are printed by
 `docker compose logs backend worker`. Their links point at `FRONTEND_URL`, your

@@ -13,7 +13,7 @@ from accounts.admin import MFAAdminAuthenticationForm
 from accounts.models import TOTPDevice
 from common import totp
 from common.models import AuditEvent
-from common.testing import TEST_TOTP_SECRET, ApiTestCase
+from common.testing import TEST_TOTP_SECRET, ApiTestCase, allow_enrollment
 
 PASSWORD = "S3cure-Passphrase!"
 CODE_TIME = 1_000_000_010
@@ -80,7 +80,11 @@ class EntryPointTests(LockoutCase):
         return attempt
 
     def credentials(self):
-        return {"username": self.user.username, "password": PASSWORD}
+        return {
+            "username": self.user.username,
+            "password": PASSWORD,
+            "enrollment_token": allow_enrollment(self.user.username),
+        }
 
     def admin_attempt(self, code, password=PASSWORD):
         self._pre_setup_caches()
