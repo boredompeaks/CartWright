@@ -721,7 +721,7 @@ paths:
         POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
 
         SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
-        never reached implicitly — the MFA-required user asks for it, from a
+        never reached implicitly — the enrolled user asks for it, from a
         session that already holds a JWT (which itself required the factor), and
         this call re-proves the factor with a FRESH code. That second proof is
         deliberate: a stolen session must not be able to convert itself into
@@ -729,7 +729,7 @@ paths:
         the same ``TOTPDevice.consume_code`` as every other code, so
         granting trust spends a one-time code exactly once.
 
-        Gated and throttled exactly like its siblings (IsMfaRequired, 'auth'),
+        Gated and throttled exactly like its siblings (CanManageMfa, 'auth'),
         and it can only ever write to the caller's own device row.
       tags:
       - account
