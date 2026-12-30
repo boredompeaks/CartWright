@@ -130,7 +130,7 @@ class RecoveryCode(models.Model):
 
 
 class TOTPDevice(models.Model):
-    """One RFC 6238 TOTP secret per user; it counts only when ``enabled`` and
+    """One RFC 6238 TOTP secret per user; a code counts only when ``enabled`` and
     ``confirmed_at`` are set, and ``secret`` leaves the server once at enrollment.
 
     ``trusted_until`` is the explicit "trust this device" opt-in and never stands
@@ -155,6 +155,8 @@ class TOTPDevice(models.Model):
     # db_default: the previous release inserts rows without these during a deploy.
     failed_attempts = models.PositiveSmallIntegerField(default=0, db_default=0)
     locked_until = models.DateTimeField(null=True, blank=True)
+    # A swap was started and not finished: two-factor is still on.
+    replacing = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         verbose_name = "TOTP device"
@@ -229,6 +231,20 @@ class TOTPDevice(models.Model):
             return True
         self.last_used_counter = counter
         return counter
+
+    @property
+    def is_active(self):
+        return self.enabled and self.confirmed_at is not None
+
+    @property
+    def is_on(self):
+        """Whether sign-in asks for this factor, even if no code can pass yet."""
+        return self.is_active or self.replacing
+
+    @classmethod
+    def is_on_for(cls, user):
+        device = cls.objects.filter(user=user).first()
+        return device is not None and device.is_on
 
     @classmethod
     def active_for(cls, user):

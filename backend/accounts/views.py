@@ -51,7 +51,7 @@ from accounts import api_docs
 from cart.services import merge_session_cart_into_user_cart
 from common import notifications, qr, totp
 from common.models import AuditEvent
-from common.permissions import requires_mfa
+from common.permissions import may_enroll_mfa
 from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
 from orders.locking import lock_user
@@ -59,7 +59,7 @@ from products.models import Product, ProductImage, ProductVariant
 
 from . import mfa_enrollment, mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
-from .mfa_messages import MFA_APP_CODE_NEEDED
+from .mfa_messages import MFA_APP_CODE_NEEDED, MFA_RESET_REQUIRED
 from .models import (
     MFA_CODE_INVALID,
     MFA_ENROLLMENT_REQUIRED,
@@ -102,6 +102,19 @@ _MESSAGE_RESPONSE = inline_serializer(
 _ENABLED_RESPONSE = inline_serializer(
     name="MfaEnabledResponse",
     fields={"enabled": serializers.BooleanField()},
+)
+_STATUS_RESPONSE = inline_serializer(
+    name="MfaStatusResponse",
+    fields={
+        "enabled": serializers.BooleanField(
+            help_text="An authenticator device is on; some roles "
+            "cannot sign in without one."
+        ),
+        "replacement_unfinished": serializers.BooleanField(
+            help_text="A new device was set up and never confirmed. Finish setup, "
+            "or ask an administrator to reset two-factor."
+        ),
+    },
 )
 _EMAIL_REQUEST = inline_serializer(
     name="AccountEmailRequest",
@@ -600,35 +613,35 @@ class LoginView(TokenObtainPairView):
         try:
             response = super().post(request, *args, **kwargs)
         except (AuthenticationFailed, DRFValidationError, PermissionDenied) as exc:
-            # Enrollment follows a proven password; only genuine failures feed
-            # the backoff bucket. The refusal is still audited below.
-            details = exc.detail if isinstance(exc, DRFValidationError) else {}
-            if not (
-                isinstance(details, dict)
-                and details.get("totp") == [MFA_ENROLLMENT_REQUIRED]
+            # These follow a proven password; only genuine failures feed the
+            # backoff bucket. The refusal is still audited below.
+            details = getattr(exc, "detail", None)
+            if isinstance(details, dict):
+                details = details.get("totp")
+            if details not in (
+                [MFA_ENROLLMENT_REQUIRED],
+                [MFA_RESET_REQUIRED],
+                MFA_RESET_REQUIRED,
             ):
                 backoff.record_failure(username)
             self._record_login(request, succeeded=False)
             raise
         backoff.record_success(username)
-        self._record_login(request, succeeded=True)
+        user = self._serializer.user
+        self._record_login(request, succeeded=True, user=user)
         # The guest basket follows the signed-in account; none mints nothing.
-        user = self._logged_in_user(request)
-        if user is not None:
-            cart = merge_session_cart_into_user_cart(request, user)
-            if cart is not None:
-                response.data["cart_id"] = cart.pk
+        cart = merge_session_cart_into_user_cart(request, user)
+        if cart is not None:
+            response.data["cart_id"] = cart.pk
         return _set_refresh_cookie(response)
 
-    @staticmethod
-    def _logged_in_user(request):
-        # The username lookup is safe: the serializer already validated that exact name.
-        payload = request.data if isinstance(request.data, dict) else {}
-        username = str(payload.get("username", "") or "")
-        return User.objects.filter(username=username).first()
+    def get_serializer(self, *args, **kwargs):
+        # Kept for the user it authenticated.
+        self._serializer = super().get_serializer(*args, **kwargs)
+        return self._serializer
 
     @staticmethod
-    def _record_login(request, succeeded):
+    def _record_login(request, succeeded, user=None):
         # request.data may be a non-dict JSON body.
         payload = request.data if isinstance(request.data, dict) else {}
         username = str(payload.get("username", "") or "")
@@ -636,7 +649,7 @@ class LoginView(TokenObtainPairView):
             AuditEvent.EventType.AUTH_LOGIN
             if succeeded
             else AuditEvent.EventType.AUTH_LOGIN_FAILED,
-            actor=User.objects.filter(username=username).first(),
+            actor=user or User.objects.filter(username=username).first(),
             detail={"username": username},
         )
 
@@ -1278,19 +1291,22 @@ def reset_password(request):
     return Response({"message": "Password reset successfully. You can now log in."})
 
 
-# TOTP enrollment for MFA-required roles: routes are gated and 'auth'-throttled;
+# TOTP enrollment and self-service: routes are gated and 'auth'-throttled;
 # secrets leave the server only in the setup response and are never logged.
 
 
-class IsMfaRequired(BasePermission):
-    """Enrollment gate using the same requires_mfa predicate as the login doors.
+class CanManageMfa(BasePermission):
+    """Staff, plus anyone who still holds a device and so is asked for it.
     Denials raise PermissionDenied so guests get uniform 403, not 401.
     """
 
-    message = "Multi-factor authentication management requires a role subject to MFA."
+    message = "Multi-factor authentication is for staff accounts."
 
     def has_permission(self, request, view):
-        if requires_mfa(request.user):
+        user = request.user
+        if may_enroll_mfa(user) or (
+            user.is_authenticated and TOTPDevice.is_on_for(user)
+        ):
             return True
         raise PermissionDenied(self.message)
 
@@ -1309,7 +1325,7 @@ MFA_SUPERUSER_BOOTSTRAP_REFUSED = (
 
 
 def _authorize_enrollment(request):
-    """Shared setup/confirm gate: MFA-required JWT caller, or username and
+    """Shared setup/confirm gate: eligible JWT caller, or username and
     password while no device is active. Returns (user, error_response)."""
     user = request.user
     if not user.is_authenticated:
@@ -1346,9 +1362,9 @@ def _authorize_enrollment(request):
                 {"error": MFA_SUPERUSER_BOOTSTRAP_REFUSED},
                 status=status.HTTP_403_FORBIDDEN,
             )
-    if not requires_mfa(user):
+    if not may_enroll_mfa(user):
         return None, Response(
-            {"error": IsMfaRequired.message},
+            {"error": CanManageMfa.message},
             status=status.HTTP_403_FORBIDDEN,
         )
     return user, None
@@ -1410,17 +1426,34 @@ def _keep_signed_in(request, user):
     return carry
 
 
+def _no_active_device(user):
+    """The refusal for an action that needs a working authenticator."""
+    message = "Multi-factor authentication is not enabled."
+    if TOTPDevice.is_on_for(user):
+        way = (
+            "Finish setup, or ask an administrator to reset it."
+            if may_enroll_mfa(user)
+            else "Ask an administrator to reset it."
+        )
+        message = f"Two-factor is still on: a replacement is unfinished. {way}"
+    return Response({"code": [message]}, status=status.HTTP_400_BAD_REQUEST)
+
+
 class MFAStatusView(APIView):
     # Never returns the secret.
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     # URLConf wiring guard requires a scope; 'auth' matches sibling MFA endpoints.
     throttle_scope = "auth"
 
     @api_docs.mfa_status
-    @extend_schema(responses={200: _ENABLED_RESPONSE, 403: ERROR_ENVELOPE_REF})
+    @extend_schema(responses={200: _STATUS_RESPONSE, 403: ERROR_ENVELOPE_REF})
     def get(self, request):
-        return Response({"enabled": TOTPDevice.active_for(request.user) is not None})
+        device = TOTPDevice.objects.filter(user=request.user).first()
+        on = device is not None and device.is_on
+        return Response(
+            {"enabled": on, "replacement_unfinished": on and not device.is_active}
+        )
 
 
 class MFASetupView(APIView):
@@ -1550,8 +1583,9 @@ class MFAConfirmView(APIView):
                     ),
                     "recovery_codes": serializers.ListField(
                         child=serializers.CharField(),
-                        help_text="Shown only here; each works once. Replacing a "
-                        "lost phone takes two: one to sign in, one for setup.",
+                        help_text="Shown only here; each works once. From signed "
+                        "out, replacing a lost phone takes two: one to sign in, one "
+                        "for setup.",
                     ),
                 },
             ),
@@ -1601,7 +1635,7 @@ class MFADisableView(APIView):
     # A code is required so a stolen session or password cannot strip the factor.
     # The row survives as enrollment history.
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
     @api_docs.mfa_disable
@@ -1626,10 +1660,7 @@ class MFADisableView(APIView):
             user=request.user, enabled=True, confirmed_at__isnull=False
         ).first()
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _no_active_device(request.user)
         code = _body_value(request, "code")
         if refusal := _app_code_refusal(code):
             return refusal
@@ -1652,7 +1683,7 @@ class MFARecoveryCodesView(APIView):
     Needs a current TOTP code. The new codes are returned only here.
     """
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
     @api_docs.mfa_recovery_codes
@@ -1677,10 +1708,7 @@ class MFARecoveryCodesView(APIView):
     def post(self, request):
         device = TOTPDevice.active_for(request.user)
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _no_active_device(request.user)
         code = _body_value(request, "code")
         if refusal := _app_code_refusal(code):
             return refusal
@@ -1699,7 +1727,7 @@ class MFATrustDeviceView(APIView):
     # A fresh code is required so a stolen session cannot convert itself into days
     # of challenge-free logins.
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
     @api_docs.mfa_trust
@@ -1725,10 +1753,7 @@ class MFATrustDeviceView(APIView):
         generation = FactorGeneration.of(request.user)
         device = TOTPDevice.active_for(request.user)
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _no_active_device(request.user)
         code = _body_value(request, "code")
         if refusal := _app_code_refusal(code):
             return refusal

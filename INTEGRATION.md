@@ -73,7 +73,10 @@ answered 503, and a payment whose browser never returns is not recorded.
 ### Staff second factor
 
 Every staff role that handles money, stock or customer data signs in with a
-password and a code from an authenticator app.
+password and a code from an authenticator app. Other active staff may turn this
+on: issue them a token and they follow steps 3 and 4 below. From then on every
+sign-in asks them for the code, until they turn it off or are reset. Customers
+cannot enroll.
 
 **First install, in order:**
 
@@ -116,12 +119,18 @@ curl -s -X POST $API/account/mfa/setup/ -b jar -c jar -H "$AUTH" -H 'Content-Typ
 curl -s -X POST $API/account/mfa/confirm/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
 ```
 
-`setup` turns the old device off and revokes your API keys at once. Your other
+`setup` turns the old device off and revokes your API keys at once. Nobody can
+sign in to the account until `confirm` (or an administrator's reset). Your other
 sessions can no longer refresh, but access tokens already issued work until they
 expire (15 minutes by default). `confirm` returns eight new codes. Keeping the
 cookie jar keeps this one signed in. `setup` issues a new secret each time: to
 get one again before confirming, call `token/refresh/` with the jar, then `setup`
 with the new Bearer token and no `code`.
+
+**Turning it off** (`account/mfa/disable/` with a code from the app) ends your
+API keys. A role that requires the factor must enroll again before its next
+sign-in; anyone else signs in with a password, and needs a new token to turn it
+back on.
 
 **New recovery codes** need a code from the app, not a recovery code:
 

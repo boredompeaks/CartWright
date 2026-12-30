@@ -16,7 +16,7 @@
   {% if not eligible %}
     <p>Superuser accounts cannot have API keys. Sign in as a staff account to create one.</p>
   {% elif not has_mfa %}
-    <p>Set up multi-factor authentication on your account before creating a key.</p>
+    <p>Set up multi-factor authentication on your account before creating a key. Ask an administrator for an enrollment token.</p>
   {% else %}
   <form method="post">
     {% csrf_token %}

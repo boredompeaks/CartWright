@@ -431,8 +431,8 @@ paths:
     post:
       operationId: account_login_create
       description: Returns an access token and sets the refresh token as an HttpOnly
-        cookie. Two-factor roles also send an authenticator or recovery code as `totp`,
-        unless this device is trusted. For a first device, get an enrollment token
+        cookie. With two-factor on or required, also send an authenticator or recovery
+        code as `totp`, unless this device is trusted. For a first device, get a token
         from an administrator, then call `account/mfa/setup/`; superusers enroll on
         the server.
       summary: Sign in a staff member
@@ -463,13 +463,19 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MFATokenObtainPair'
+                $ref: '#/components/schemas/SignInResponse'
               examples:
                 Response:
                   value:
                     access: eyJhbGciOiJIUzI1NiJ9.example.access-token
                     cart_id: 41
           description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: The account is busy. Retry after `Retry-After`.
   /api/v1/account/logout/:
     post:
       operationId: account_logout_create
@@ -523,11 +529,11 @@ paths:
   /api/v1/account/mfa/confirm/:
     post:
       operationId: account_mfa_confirm_create
-      description: Turns two-factor on with a `code` from the new authenticator; send
-        the same credentials as for setup, or be signed in. It returns no access token;
-        if you were not signed in, now sign in at `account/login/` with the next code.
-        Other sign-ins can no longer refresh, but access tokens already issued work
-        until they expire (15 minutes by default).
+      description: 'Turns two-factor on with a `code` from the new authenticator;
+        send setup''s credentials, or be signed in. No access token comes back: if
+        signed out, sign in at `account/login/` with the next code. Other sign-ins
+        can no longer refresh; issued access tokens work until expiry (15 minutes
+        by default). After a 409, retry with a new code.'
       summary: Confirm two-factor setup
       tags:
       - 'Admin: Sign-in'
@@ -589,10 +595,10 @@ paths:
     post:
       operationId: account_mfa_disable_create
       description: Turns two-factor off with a current app `code`, ending your API
-        keys at once; other sign-ins can no longer refresh, but issued access tokens
-        work until they expire (15 minutes by default). To enroll again, call `token/refresh/`
-        with the new cookie, then setup. Without it, staff need an administrator's
-        token; superusers enroll on the server.
+        keys at once. Other sign-ins cannot refresh; issued access tokens last until
+        expiry (15 minutes by default). If your role requires it, `token/refresh/`
+        then setup enrolls again; otherwise ask an administrator for a token. After
+        a 409, retry with a new code.
       summary: Turn off two-factor
       tags:
       - 'Admin: Sign-in'
@@ -632,7 +638,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Send the access token of staff whose role uses two-factor.
+          description: Send a token for staff, or for an account with two-factor on.
   /api/v1/account/mfa/recovery-codes/:
     post:
       operationId: account_mfa_recovery_codes_create
@@ -684,15 +690,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Send the access token of staff whose role uses two-factor.
+          description: Send a token for staff, or for an account with two-factor on.
   /api/v1/account/mfa/setup/:
     post:
       operationId: account_mfa_setup_create
       description: Returns a new authenticator secret. A first device needs `username`,
         `password` and the administrator's `enrollment_token`; to replace one, sign
         in and send a current or recovery `code`. Replacing turns off the old device
-        and your API keys at once, and other sign-ins can no longer refresh, but access
-        tokens already issued work until they expire (15 minutes by default).
+        and your API keys at once. Other sign-ins cannot refresh, and new ones wait
+        for confirm; issued access tokens work until expiry (15 minutes by default).
       summary: Start two-factor setup
       tags:
       - 'Admin: Sign-in'
@@ -740,13 +746,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: See `error`. For a refused enrollment token, a client with
-            a refresh cookie calls `token/refresh/` first and retries.
+          description: 'See `error`. For a refused enrollment token, a client with
+            a refresh cookie calls `token/refresh/` first and retries. Still refused:
+            ask for a new token.'
   /api/v1/account/mfa/status/:
     get:
       operationId: account_mfa_status_retrieve
       description: Says whether two-factor authentication is on for the signed-in
-        staff member.
+        staff member, and whether a device replacement is still unfinished.
       summary: Check two-factor status
       tags:
       - 'Admin: Sign-in'
@@ -757,14 +764,14 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MfaEnabledResponse'
+                $ref: '#/components/schemas/MfaStatusResponse'
           description: ''
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Send the access token of staff whose role uses two-factor.
+          description: Send a token for staff, or for an account with two-factor on.
   /api/v1/account/mfa/trust/:
     post:
       operationId: account_mfa_trust_create
@@ -810,7 +817,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Send the access token of staff whose role uses two-factor.
+          description: Send a token for staff, or for an account with two-factor on.
   /api/v1/account/password-reset/:
     post:
       operationId: account_password_reset_create
@@ -990,7 +997,8 @@ paths:
     post:
       operationId: account_storefront_login_create
       description: Returns an access token and sets the refresh token as an HttpOnly
-        cookie. Staff whose role requires two-factor are refused and must use `account/login/`.
+        cookie. Accounts that have two-factor on, or whose role requires it, are refused
+        and must use `account/login/`.
       summary: Sign in a shopper
       tags:
       - 'Store: Account'
@@ -1018,13 +1026,19 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StorefrontTokenObtainPair'
+                $ref: '#/components/schemas/SignInResponse'
               examples:
                 Response:
                   value:
                     access: eyJhbGciOiJIUzI1NiJ9.example.access-token
                     cart_id: 41
           description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: The account is busy. Retry after `Retry-After`.
   /api/v1/account/token/refresh/:
     post:
       operationId: account_token_refresh_create
@@ -5997,8 +6011,8 @@ components:
     MFATokenObtainPair:
       type: object
       description: |-
-        Staff sign-in. Two-factor roles send `totp`, an authenticator or recovery
-        code, unless the device is trusted.
+        Staff sign-in. With two-factor on or required, send `totp`, an
+        authenticator or recovery code, unless the device is trusted.
       properties:
         totp:
           type: string
@@ -6056,8 +6070,8 @@ components:
           type: array
           items:
             type: string
-          description: 'Shown only here; each works once. Replacing a lost phone takes
-            two: one to sign in, one for setup.'
+          description: 'Shown only here; each works once. From signed out, replacing
+            a lost phone takes two: one to sign in, one for setup.'
       required:
       - enabled
       - recovery_codes
@@ -6113,6 +6127,20 @@ components:
       - otpauth_uri
       - qr_data_uri
       - secret
+    MfaStatusResponse:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: An authenticator device is on; some roles cannot sign in without
+            one.
+        replacement_unfinished:
+          type: boolean
+          description: A new device was set up and never confirmed. Finish setup,
+            or ask an administrator to reset two-factor.
+      required:
+      - enabled
+      - replacement_unfinished
     MfaTrustRequest:
       type: object
       properties:
@@ -7181,6 +7209,15 @@ components:
       - free_shipping
       - method
       - name
+    SignInResponse:
+      type: object
+      properties:
+        access:
+          type: string
+        cart_id:
+          type: integer
+      required:
+      - access
     StorefrontTokenObtainPair:
       type: object
       description: Shopper sign-in.

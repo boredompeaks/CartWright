@@ -727,7 +727,7 @@ class MFAEnrollmentTests(ApiTestCase):
         self.auth(token)
         res = self.client.get("/api/v1/account/mfa/status/")
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.data, {"enabled": True})
+        self.assertEqual(res.data, {"enabled": True, "replacement_unfinished": False})
 
     def test_device_str_names_the_user_without_secret(self):
         device = enroll_via_model(self.boss)
@@ -792,9 +792,9 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
     surfaces still asked ``is_privileged``, so a finance/support/inventory/
     marketing account blocked at login had no route to the factor blocking
     it. Setup/confirm (the password-proven bootstrap while no device is
-    active) and status/disable/trust (JWT-authenticated) now ask the SAME
-    predicate as the doors: no wider (catalogue and customers stay
-    single-factor) and no narrower (admin/superuser keep their reach).
+    active) and status/disable/trust (JWT-authenticated) reach at least that
+    population. Any active staff may also opt in (tests_mfa_optional);
+    customers may not.
     """
 
     REQUIRED_ROLES = (ROLE_SUPPORT, ROLE_INVENTORY, ROLE_MARKETING, ROLE_FINANCE)
@@ -854,7 +854,9 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
                     self.assertIsNotNone(token, res.data)
                     res = client.get(self.STATUS)
                     self.assertEqual(res.status_code, 200, res.data)
-                    self.assertEqual(res.data, {"enabled": True})
+                    self.assertEqual(
+                        res.data, {"enabled": True, "replacement_unfinished": False}
+                    )
                     res = client.post(
                         self.TRUST, {"code": code_after(device)}, format="json"
                     )
@@ -872,41 +874,35 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
                     self.assertEqual(res.status_code, 200, res.data)
                     self.assertFalse(res.data["enabled"])
 
-    def test_catalogue_and_customers_cannot_reach_the_enrollment_surfaces(self):
-        # The control population: neither holds a money/PII/stock
-        # capability, so 13b never challenges them at login; enrollment
-        # must not become the wider gate.
+    def test_customers_cannot_reach_the_enrollment_surfaces(self):
         customer = self.make_user("buyer-13c")
-        catalogue = make_role_staff("catalogue-13c", ROLE_CATALOGUE)
         with self.raise_auth_budget():
-            for user in (customer, catalogue):
-                with self.subTest(username=user.username):
-                    res, token = self.api_login(user.username)
-                    self.assertIsNotNone(token, res.data)
-                    for method, path, body in (
-                        ("get", self.STATUS, None),
-                        ("post", self.TRUST, {}),
-                        ("post", self.DISABLE, {}),
-                        ("post", self.SETUP, {}),
-                        ("post", self.CONFIRM, {}),
-                    ):
-                        res = (
-                            getattr(self.client, method)(path)
-                            if body is None
-                            else getattr(self.client, method)(path, body, format="json")
-                        )
-                        self.assertEqual(res.status_code, 403, path)
-                    # The credential bootstrap answers the same gate.
-                    self.auth(None)
-                    self.assertEqual(
-                        self.bootstrap(self.SETUP, user.username).status_code, 403
-                    )
-                    self.assertEqual(
-                        self.bootstrap(
-                            self.CONFIRM, user.username, code="000000"
-                        ).status_code,
-                        403,
-                    )
+            res, token = self.api_login(customer.username)
+            self.assertIsNotNone(token, res.data)
+            for method, path, body in (
+                ("get", self.STATUS, None),
+                ("post", self.TRUST, {}),
+                ("post", self.DISABLE, {}),
+                ("post", self.SETUP, {}),
+                ("post", self.CONFIRM, {}),
+            ):
+                res = (
+                    getattr(self.client, method)(path)
+                    if body is None
+                    else getattr(self.client, method)(path, body, format="json")
+                )
+                self.assertEqual(res.status_code, 403, path)
+            # The credential bootstrap answers the same gate.
+            self.auth(None)
+            self.assertEqual(
+                self.bootstrap(self.SETUP, customer.username).status_code, 403
+            )
+            self.assertEqual(
+                self.bootstrap(
+                    self.CONFIRM, customer.username, code="000000"
+                ).status_code,
+                403,
+            )
 
     def test_admin_and_superuser_keep_their_existing_reach(self):
         # The widening may never narrow: the admin still enrolls and logs in

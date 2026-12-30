@@ -19,8 +19,10 @@ Create and revoke keys under **API keys** in the admin (`/admin/api-keys/`).
   stops working when the store switches to live gateway keys, and a `cw_live_`
   key never works beside test ones.
 - Creating a key needs multi-factor authentication on your account and a fresh
-  code. Only roles that are subject to MFA can set it up, so other roles cannot
-  create keys.
+  code. If your role does not require it, you can still turn it on: ask an
+  administrator for an enrollment token, then follow
+  [the enrollment steps](../../INTEGRATION.md#staff-second-factor). You are then asked for a code at every
+  sign-in.
 - The key is shown once. Only a hash and the first 16 characters are kept.
 - It expires after 90 days unless you choose otherwise (at most 365).
 - Changing, resetting or disabling your password revokes all your keys, and so

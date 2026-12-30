@@ -14,7 +14,7 @@ from common import totp
 from common.models import AuditEvent
 from common.notifications import send_email
 from common.permissions import (
-    requires_mfa,
+    may_enroll_mfa,
     user_has_capability,
     user_may_assign_role,
 )
@@ -39,12 +39,18 @@ RECOVERY_CODE_COUNT = 8
 TOKEN_REFUSED = (
     "The enrollment token is missing, wrong or expired. If you have a refresh "
     "cookie, call token/refresh first and retry with the new access token. "
-    "Ask an administrator for a new token if you can't. Superusers run "
+    "Ask an administrator for a new token if you can't, or are still refused. Superusers run "
     "manage.py enroll_superuser_mfa <username> on the server."
 )
 ALREADY_ENROLLED = (
     "A device is already enrolled. Sign in and use the authenticated setup "
     "path, or ask an administrator to reset your MFA."
+)
+
+
+TOKEN_USELESS = (
+    "This account is not staff, so it can't set up an authenticator. Use Reset MFA: "
+    "it removes their two-factor and they sign in with their password."
 )
 
 
@@ -77,10 +83,9 @@ def refusal_to_manage(actor, target):
             "Superusers are enrolled on the server: "
             "manage.py enroll_superuser_mfa <username> --reset"
         )
-    if not (target.is_active and target.is_staff and requires_mfa(target)):
+    if not (target.is_active and (target.is_staff or TOTPDevice.is_on_for(target))):
         return (
-            "This account does not use MFA. Make it active, tick Staff status "
-            "and give it a staff role first."
+            "This account does not use MFA. Make it active and tick Staff status first."
         )
     if not actor.is_superuser and _outranks(target, actor):
         return (
@@ -88,6 +93,13 @@ def refusal_to_manage(actor, target):
             "their roles, or a superuser."
         )
     return None
+
+
+def refusal_to_issue_token(actor, target):
+    refusal = refusal_to_manage(actor, target)
+    if refusal is None and not may_enroll_mfa(target):
+        return TOKEN_USELESS
+    return refusal
 
 
 def _outranks(target, actor):
@@ -116,6 +128,8 @@ def issue_token(actor, target, generation):
     """A new token for a staff member with no device; the old one dies."""
     with transaction.atomic():
         target = _lock_manageable(actor, target, generation)
+        if not may_enroll_mfa(target):
+            raise Refused(TOKEN_USELESS)
         if TOTPDevice.active_for(target) is not None:
             raise Refused("They already have a device. Use Reset MFA instead.")
         # So a second submit of the same page cannot kill the token just sent.
@@ -125,12 +139,13 @@ def issue_token(actor, target, generation):
 
 @sensitive_variables("token")
 def reset_mfa(actor, target, generation):
-    """End everything the old factor vouched for, and issue a new token."""
+    """End everything the old factor vouched for, and issue a new token if
+    the account may enroll again."""
     with transaction.atomic():
         target = _lock_manageable(actor, target, generation)
         end_access(target)
         _audit("auth.mfa_reset", actor, target)
-        return _mint_token(actor, target)
+        return _mint_token(actor, target) if may_enroll_mfa(target) else None
 
 
 def end_access(user):
@@ -224,6 +239,7 @@ def begin_enrollment(user, current, token, session_generation):
             raise TokenRefused
         if device is None:
             device = TOTPDevice(user=user)
+        device.replacing = device.replacing or device.enabled
         _rotate_secret(device)
         device.enabled = False
         device.confirmed_at = None
@@ -251,7 +267,8 @@ def finish_enrollment(user, device, token, token_required):
             raise TokenRefused
         row.confirmed_at = timezone.now()
         row.enabled = True
-        row.save(update_fields=["confirmed_at", "enabled"])
+        row.replacing = False
+        row.save(update_fields=["confirmed_at", "enabled", "replacing"])
         MFAEnrollmentToken.objects.filter(user=user).delete()
         end_user_sessions(user)
         codes = replace_recovery_codes(user)
@@ -277,7 +294,8 @@ def disable_device(user, device):
     live.enabled = False
     # Disabled factor has nothing to trust, so clear the trusted TTL.
     live.trusted_until = None
-    live.save(update_fields=["enabled", "trusted_until"])
+    live.replacing = False
+    live.save(update_fields=["enabled", "trusted_until", "replacing"])
     end_user_sessions(user)
 
 

@@ -1,7 +1,11 @@
 """Published text for the account and sign-in operations."""
 
+from drf_spectacular.utils import inline_serializer
+from rest_framework import serializers
+
 from config.api_docs import operation
 from config.api_tags import ADMIN_SIGN_IN, STORE_ACCOUNT, STORE_CATALOGUE
+from config.openapi import ERROR_ENVELOPE_REF
 
 _ACCESS = {"access": "eyJhbGciOiJIUzI1NiJ9.example.access-token", "cart_id": 41}
 _ADDRESS = {
@@ -14,12 +18,20 @@ _ADDRESS = {
     "phone": "9000000000",
     "is_default": True,
 }
+_SIGNED_IN = inline_serializer(
+    name="SignInResponse",
+    fields={
+        "access": serializers.CharField(),
+        "cart_id": serializers.IntegerField(required=False),
+    },
+)
+_SIGN_IN_BUSY = "The account is busy. Retry after `Retry-After`."
 _EMAIL = {"email": "asha@example.com"}
 _CODE = {"code": "123456"}
 _THROTTLED = "Too many attempts. Wait for the `Retry-After` time."
 _MAIL_DOWN = "The email could not be sent. Try again later."
 _SIGNED_OUT = "Send a valid access token."
-_NOT_STAFF = "Send the access token of staff whose role uses two-factor."
+_NOT_STAFF = "Send a token for staff, or for an account with two-factor on."
 _FIRST_DEVICE = {
     "username": "staff_example",
     "password": "correct-horse-battery-example",
@@ -100,17 +112,19 @@ storefront_login = operation(
     STORE_ACCOUNT,
     "Sign in a shopper",
     "Returns an access token and sets the refresh token as an HttpOnly cookie. "
-    "Staff whose role requires two-factor are refused and must use "
-    "`account/login/`.",
+    "Accounts that have two-factor on, or whose role requires it, are refused "
+    "and must use `account/login/`.",
     sends={"username": "asha_example", "password": "correct-horse-battery-example"},
     returns=_ACCESS,
+    responses={200: _SIGNED_IN, 409: ERROR_ENVELOPE_REF},
+    errors={409: _SIGN_IN_BUSY},
 )
 login = operation(
     ADMIN_SIGN_IN,
     "Sign in a staff member",
     "Returns an access token and sets the refresh token as an HttpOnly cookie. "
-    "Two-factor roles also send an authenticator or recovery code as `totp`, "
-    "unless this device is trusted. For a first device, get an enrollment token "
+    "With two-factor on or required, also send an authenticator or recovery code "
+    "as `totp`, unless this device is trusted. For a first device, get a token "
     "from an administrator, then call `account/mfa/setup/`; superusers enroll "
     "on the server.",
     sends={
@@ -119,6 +133,8 @@ login = operation(
         "totp": "123456",
     },
     returns=_ACCESS,
+    responses={200: _SIGNED_IN, 409: ERROR_ENVELOPE_REF},
+    errors={409: _SIGN_IN_BUSY},
 )
 refresh = operation(
     STORE_ACCOUNT,
@@ -269,7 +285,8 @@ api_key_revoke = operation(
 mfa_status = operation(
     ADMIN_SIGN_IN,
     "Check two-factor status",
-    "Says whether two-factor authentication is on for the signed-in staff member.",
+    "Says whether two-factor authentication is on for the signed-in staff member, "
+    "and whether a device replacement is still unfinished.",
     errors={403: _NOT_STAFF},
 )
 mfa_setup = operation(
@@ -278,24 +295,25 @@ mfa_setup = operation(
     "Returns a new authenticator secret. A first device needs `username`, "
     "`password` and the administrator's `enrollment_token`; to replace one, sign "
     "in and send a current or recovery `code`. Replacing turns off the old device "
-    "and your API keys at once, and other sign-ins can no longer refresh, but "
-    "access tokens already issued work until they expire (15 minutes by default).",
+    "and your API keys at once. Other sign-ins cannot refresh, and new ones wait "
+    "for confirm; issued access tokens work until expiry (15 minutes by default).",
     sends=_FIRST_DEVICE,
     errors={
         400: "Send a current or recovery `code` to replace the active device.",
         401: "Check the username and password, or the access token.",
         403: "See `error`. For a refused enrollment token, a client with a "
-        "refresh cookie calls `token/refresh/` first and retries.",
+        "refresh cookie calls `token/refresh/` first and retries. Still refused: "
+        "ask for a new token.",
     },
 )
 mfa_confirm = operation(
     ADMIN_SIGN_IN,
     "Confirm two-factor setup",
-    "Turns two-factor on with a `code` from the new authenticator; send the same "
-    "credentials as for setup, or be signed in. It returns no access token; if "
-    "you were not signed in, now sign in at `account/login/` with the next code. "
-    "Other sign-ins can no longer refresh, but access tokens already issued work "
-    "until they expire (15 minutes by default).",
+    "Turns two-factor on with a `code` from the new authenticator; send setup's "
+    "credentials, or be signed in. No access token comes back: if signed out, "
+    "sign in at `account/login/` with the next code. Other sign-ins can no longer "
+    "refresh; issued access tokens work until expiry (15 minutes by default). "
+    "After a 409, retry with a new code.",
     sends={**_FIRST_DEVICE, "code": "123456"},
     returns={"enabled": True, "recovery_codes": _RECOVERY_CODES},
     errors={
@@ -317,11 +335,11 @@ mfa_recovery_codes = operation(
 mfa_disable = operation(
     ADMIN_SIGN_IN,
     "Turn off two-factor",
-    "Turns two-factor off with a current app `code`, ending your API keys at once; "
-    "other sign-ins can no longer refresh, but issued access tokens work until "
-    "they expire (15 minutes by default). To enroll again, call `token/refresh/` "
-    "with the new cookie, then setup. Without it, staff need an administrator's "
-    "token; superusers enroll on the server.",
+    "Turns two-factor off with a current app `code`, ending your API keys at once. "
+    "Other sign-ins cannot refresh; issued access tokens last until expiry (15 "
+    "minutes by default). If your role requires it, `token/refresh/` then setup "
+    "enrolls again; otherwise ask an administrator for a token. After a 409, "
+    "retry with a new code.",
     sends=_CODE,
     errors={400: "The code is wrong, or two-factor is already off.", 403: _NOT_STAFF},
 )
