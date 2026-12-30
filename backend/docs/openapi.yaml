@@ -6132,7 +6132,8 @@ components:
       properties:
         enabled:
           type: boolean
-          description: Sign-in asks for a code.
+          description: An authenticator device is on; some roles cannot sign in without
+            one.
         replacement_unfinished:
           type: boolean
           description: A new device was set up and never confirmed. Finish setup,

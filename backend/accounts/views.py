@@ -106,7 +106,10 @@ _ENABLED_RESPONSE = inline_serializer(
 _STATUS_RESPONSE = inline_serializer(
     name="MfaStatusResponse",
     fields={
-        "enabled": serializers.BooleanField(help_text="Sign-in asks for a code."),
+        "enabled": serializers.BooleanField(
+            help_text="An authenticator device is on; some roles "
+            "cannot sign in without one."
+        ),
         "replacement_unfinished": serializers.BooleanField(
             help_text="A new device was set up and never confirmed. Finish setup, "
             "or ask an administrator to reset two-factor."

@@ -26,7 +26,9 @@ from accounts.tests_mfa_enrollment import (
     staff,
 )
 from accounts.tokens import password_reset_token_generator
+from cart.models import Cart
 from common import db_timeouts, totp
+from common.models import AuditEvent
 from common.roles import ROLE_CATALOGUE, ROLE_FINANCE
 from common.testing import TEST_TOTP_SECRET
 from tests.lock_wait_support import relaxed_lock_timeout
@@ -311,7 +313,7 @@ class OptionalEnrollmentTests(DoorCase):
         self.assertEqual(response.status_code, 302, response.content)
         self.assertEqual(self.sign_in(self.joiner).status_code, 200)
 
-    def assert_two_factor_reported_on(self, client, way):
+    def assert_two_factor_reported_on(self, client, way, not_offered=None):
         cache.clear()
         status = client.get(f"{BASE}/mfa/status/")
         self.assertEqual(status.data, {"enabled": True, "replacement_unfinished": True})
@@ -322,12 +324,14 @@ class OptionalEnrollmentTests(DoorCase):
                 message = response.data["details"]["code"][0]
                 self.assertIn("still on", message)
                 self.assertIn(way, message)
+                if not_offered:
+                    self.assertNotIn(not_offered, message)
 
     def test_an_unfinished_replacement_is_not_reported_as_off(self):
         client = self.carried(self.start_replacing())
         self.assert_two_factor_reported_on(client, "Finish setup")
         User.objects.filter(pk=self.joiner.pk).update(is_staff=False)
-        self.assert_two_factor_reported_on(client, "reset")
+        self.assert_two_factor_reported_on(client, "reset", "Finish setup")
 
     def leave_staff_mid_replacement(self):
         self.start_replacing()
@@ -399,6 +403,35 @@ class OptionalEnrollmentTests(DoorCase):
                     with self.assertNumQueries(queries):
                         response = self.sign_in(user, door)
                     self.assertEqual(response.status_code, 200, response.data)
+
+    def test_a_space_padded_username_signs_in_as_that_account(self):
+        buyer = account("customer", NONE, "buyer")
+        product = self.make_product()
+        for door in ("login", "storefront/login"):
+            with self.subTest(door=door):
+                cache.clear()
+                Cart.objects.all().delete()
+                client = APIClient()
+                added = client.post(
+                    "/api/v1/store/cart/",
+                    {"product_id": product.pk, "quantity": 1},
+                    format="json",
+                )
+                self.assertEqual(added.status_code, 201, added.data)
+                response = client.post(
+                    f"{BASE}/{door}/",
+                    {"username": f"  {buyer.username} ", "password": PASSWORD},
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 200, response.data)
+                cart = Cart.objects.get()
+                self.assertEqual(
+                    (cart.user, response.data["cart_id"]), (buyer, cart.pk)
+                )
+                audited = AuditEvent.objects.filter(
+                    event_type=AuditEvent.EventType.AUTH_LOGIN
+                ).latest("pk")
+                self.assertEqual(audited.actor, buyer)
 
     def test_gaining_a_sensitive_role_without_a_device_requires_one(self):
         self.joiner.groups.add(Group.objects.get_or_create(name=ROLE_FINANCE)[0])
