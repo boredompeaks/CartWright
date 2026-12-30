@@ -237,9 +237,9 @@ export default function MfaEnrollForm() {
   return (
     <form onSubmit={onSetup} className="space-y-4" noValidate>
       <p className="text-sm text-ink-secondary">
-        Multi-factor authentication is mandatory for staff accounts. Enter your
-        credentials and the enrollment token an administrator sent you, then
-        scan the code with your authenticator app.
+        Set up multi-factor authentication for your staff account. Some roles
+        require it. Enter your credentials and the enrollment token an
+        administrator sent you, then scan the code with your authenticator app.
       </p>
       <div>
         <label htmlFor="enroll-username" className="mb-1 block text-sm">

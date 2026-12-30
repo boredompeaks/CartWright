@@ -10,6 +10,10 @@ MFA_ENROLLMENT_REQUIRED = (
     "enrollment page or at /api/v1/account/mfa/setup/. Superusers: run "
     "manage.py enroll_superuser_mfa."
 )
+MFA_RESET_REQUIRED = (
+    "This account is no longer staff and its two-factor replacement is unfinished. "
+    "Ask an administrator to reset your two-factor, then sign in with your password."
+)
 MFA_CODE_REQUIRED = "Enter your authentication code."
 MFA_CODE_INVALID = "Invalid or expired authentication code."
 MFA_WAYS_BACK = (

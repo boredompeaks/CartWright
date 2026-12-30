@@ -6,24 +6,26 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from common.permissions import requires_mfa
 from products.serializers import ProductSerializer
 
 from . import mfa_trust
-from .mfa_messages import MFA_SIGN_IN_CODE_INVALID, MFA_SIGN_IN_CODE_REQUIRED
+from .mfa_messages import (
+    MFA_RESET_REQUIRED,
+    MFA_SIGN_IN_CODE_INVALID,
+    MFA_SIGN_IN_CODE_REQUIRED,
+)
+from .mfa_policy import factor_applies, no_device_message, sign_in_factor
 from .models import (
-    MFA_ENROLLMENT_REQUIRED,
     Address,
     FactorGeneration,
     PendingEmailVerification,
-    TOTPDevice,
     WishlistItem,
 )
 
 # Raised only by the storefront serializer, so it lives beside its single raiser.
 MFA_STAFF_LOGIN_REQUIRED = (
-    "This is a staff account. Staff sign in on the staff sign-in page, "
-    "where multi-factor authentication is part of the login."
+    "This account signs in with multi-factor authentication. Use the staff "
+    "sign-in page, which asks for the code."
 )
 
 
@@ -86,11 +88,11 @@ class RegisterSerializer(serializers.ModelSerializer):
 
 
 class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Staff sign-in. Two-factor roles send `totp`, an authenticator or recovery
-    code, unless the device is trusted."""
+    """Staff sign-in. With two-factor on or required, send `totp`, an
+    authenticator or recovery code, unless the device is trusted."""
 
     # The TOTP check runs after the password, so a failure is audited and mints no
-    # tokens. A required user with no confirmed device is blocked.
+    # tokens. A required role with no confirmed device is blocked.
 
     # Optional at the field level so non-privileged logins stay byte-compatible;
     # enforcement adds the requirement in validate().
@@ -104,16 +106,19 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     def get_token(cls, user):
         # Only reaches a caller whose validate() below accepted the factor.
         token = super().get_token(user)
-        if requires_mfa(user):
-            token["mfa_generation"] = FactorGeneration.of(user)
+        # Read first, so a factor turned off meanwhile leaves the number stale.
+        generation = FactorGeneration.of(user)
+        if factor_applies(user):
+            token["mfa_generation"] = generation
         return token
 
     def validate(self, attrs):
         data = super().validate(attrs)
-        if requires_mfa(self.user):
-            device = TOTPDevice.active_for(self.user)
+        code_required, device = sign_in_factor(self.user)
+        if code_required:
             if device is None:
-                raise serializers.ValidationError({"totp": [MFA_ENROLLMENT_REQUIRED]})
+                message = no_device_message(self.user)
+                raise serializers.ValidationError({"totp": [message]})
             if not mfa_trust.is_trusted_device(
                 self.context["request"], self.user, device
             ):
@@ -181,12 +186,15 @@ class WishlistAddSerializer(serializers.Serializer):
 class StorefrontTokenObtainPairSerializer(TokenObtainPairSerializer):
     """Shopper sign-in."""
 
-    # No totp field, so roles subject to MFA are refused here rather than let in
-    # without the factor. The refusal uses the same predicate the enforcing doors
-    # use, and reveals nothing a correct password has not.
+    # No totp field, so an account that owes a code is refused here rather than
+    # let in without it. The refusal reveals nothing a correct password has not.
 
     def validate(self, attrs):
         data = super().validate(attrs)
-        if requires_mfa(self.user):
+        code_required, device = sign_in_factor(self.user)
+        if code_required:
+            # The staff page cannot help someone only a reset can.
+            if device is None and no_device_message(self.user) == MFA_RESET_REQUIRED:
+                raise PermissionDenied(MFA_RESET_REQUIRED)
             raise PermissionDenied(MFA_STAFF_LOGIN_REQUIRED)
         return data

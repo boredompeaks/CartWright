@@ -66,6 +66,7 @@ class Command(BaseCommand):
             device.confirmed_at = timezone.now()
             device.last_used_counter = None
             device.trusted_until = None
+            device.replacing = False
             device.save(
                 update_fields=[
                     "secret",
@@ -73,6 +74,7 @@ class Command(BaseCommand):
                     "confirmed_at",
                     "last_used_counter",
                     "trusted_until",
+                    "replacing",
                 ]
             )
             codes = replace_recovery_codes(user)

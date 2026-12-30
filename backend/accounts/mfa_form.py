@@ -10,7 +10,6 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib.admin.forms import AdminAuthenticationForm
 
-from common.permissions import requires_mfa
 from common.throttling import FailureThrottle
 
 from . import mfa_trust
@@ -20,6 +19,7 @@ from .mfa_messages import (
     MFA_SIGN_IN_CODE_REQUIRED,
     MFA_WAYS_BACK,
 )
+from .mfa_policy import sign_in_factor
 
 # Generic on purpose: it names no account, ident rule or remaining time, so the
 # refusal is identical regardless of who the caller tried to be.
@@ -43,18 +43,11 @@ class AdminLoginThrottle(FailureThrottle):
 
 
 class MFAAdminAuthenticationForm(AdminAuthenticationForm):
-    """Admin login + mandatory TOTP for the MFA population (SPEC-17-05).
+    """Admin login + TOTP (SPEC-17-05).
 
-    The second enforcement surface for R-17.9: the accounts
-    :func:`common.permissions.requires_mfa` names (PRISTINE-13b: superusers,
-    ``staff.manage`` holders, and every role holding a money/PII/stock
-    capability) must present a valid TOTP code in the login form, and an
-    unenrolled required account is refused with the enrollment path named —
-    same predicate and same semantics as the staff API login. ``user_cache``
-    is set only after the password validates, so MFA errors appear only for
-    correct credentials (nothing is leaked to a caller who failed the first
-    factor). Accounts outside that population log in exactly as before — the
-    field is optional and unused for them.
+    Asks :func:`accounts.mfa_policy.sign_in_factor`, like the staff API login.
+    ``user_cache`` is set only after the password validates, so MFA errors
+    appear only for correct credentials.
 
     SPEC-20-8b: a device this browser was trusted on skips the fresh code
     here too, through :func:`accounts.mfa_trust.is_trusted_device` — the
@@ -102,12 +95,14 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
     def _clean_with_mfa(self):
         cleaned_data = super().clean()
         user = getattr(self, "user_cache", None)
-        if user is None or not requires_mfa(user):
+        if user is None:
             return cleaned_data
         # Read before the factor, so a reset racing this sign-in ends its session.
         generations = apps.get_model("accounts", "FactorGeneration")
         user.signed_in_generation = generations.of(user)
-        device = apps.get_model("accounts", "TOTPDevice").active_for(user)
+        code_required, device = sign_in_factor(user)
+        if not code_required:
+            return cleaned_data
         if device is None:
             raise forms.ValidationError(MFA_ENROLLMENT_REQUIRED)
         # The shared skip decision, read only after the enrollment check:

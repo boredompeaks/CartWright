@@ -262,7 +262,7 @@ class ApiTestCase(TestCase):
         target = client or self.client
         payload = {"username": username, "password": password}
         user = User.objects.filter(username=username).first()
-        if user is not None and requires_mfa(user):
+        if user is not None and (requires_mfa(user) or TOTPDevice.active_for(user)):
             device = TOTPDevice.objects.filter(
                 user=user, enabled=True, confirmed_at__isnull=False
             ).first()
