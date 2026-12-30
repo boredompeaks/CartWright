@@ -463,7 +463,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MFATokenObtainPair'
+                $ref: '#/components/schemas/SignInResponse'
               examples:
                 Response:
                   value:
@@ -1026,7 +1026,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StorefrontTokenObtainPair'
+                $ref: '#/components/schemas/SignInResponse'
               examples:
                 Response:
                   value:
@@ -7208,6 +7208,15 @@ components:
       - free_shipping
       - method
       - name
+    SignInResponse:
+      type: object
+      properties:
+        access:
+          type: string
+        cart_id:
+          type: integer
+      required:
+      - access
     StorefrontTokenObtainPair:
       type: object
       description: Shopper sign-in.

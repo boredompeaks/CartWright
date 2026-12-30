@@ -4,7 +4,6 @@ import threading
 from io import StringIO
 from unittest import mock
 
-from django.conf import settings
 from django.contrib.auth.models import Group, User
 from django.core.cache import cache
 from django.core.management import call_command
@@ -355,16 +354,24 @@ class OptionalEnrollmentTests(DoorCase):
             mfa_enrollment.issue_token(self.owner, self.joiner, generation)
         self.assertFalse(MFAEnrollmentToken.objects.exists())
 
+    # The proven password must not count: one failure would already back off.
+    @override_settings(ACCOUNT_LOGIN_BACKOFF_THRESHOLD=0)
     def test_a_former_staff_member_is_told_at_sign_in_to_ask_for_a_reset(self):
         self.leave_staff_mid_replacement()
-        for _ in range(settings.ACCOUNT_LOGIN_BACKOFF_THRESHOLD + 1):
-            staff_door = self.sign_in(self.joiner)
-        self.assertEqual(staff_door.status_code, 400, staff_door.data)
-        self.assertIn("reset your two-factor", staff_door.data["details"]["totp"][0])
-        self.assertEqual(AccountLoginBackoff().retry_after(self.joiner.username), 0)
-        shop_door = self.sign_in(self.joiner, "storefront/login")
-        self.assertEqual(shop_door.status_code, 403, shop_door.data)
-        self.assertIn("reset your two-factor", shop_door.data["error"])
+        for door, status in (("login", 400), ("storefront/login", 403)):
+            with self.subTest(door=door):
+                response = self.sign_in(self.joiner, door)
+                self.assertEqual(response.status_code, status, response.data)
+                self.assertIn("reset your two-factor", str(response.data))
+                backoff = AccountLoginBackoff()
+                self.assertEqual(backoff.retry_after(self.joiner.username), 0)
+
+    def test_a_deactivated_staff_member_is_not_called_former_staff(self):
+        TOTPDevice.objects.create(user=self.joiner, replacing=True, secret="A" * 32)
+        User.objects.filter(pk=self.joiner.pk).update(is_active=False)
+        page = self.admin(self.owner).get(f"/admin/auth/user/{self.joiner.pk}/change/")
+        self.assertContains(page, "A replacement is unfinished")
+        self.assertNotContains(page, "They are not staff")
 
     def test_disable_after_an_older_release_confirmed_the_swap(self):
         # It enables the device without knowing about `replacing`.

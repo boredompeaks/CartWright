@@ -610,13 +610,15 @@ class LoginView(TokenObtainPairView):
         try:
             response = super().post(request, *args, **kwargs)
         except (AuthenticationFailed, DRFValidationError, PermissionDenied) as exc:
-            # Enrollment follows a proven password; only genuine failures feed
-            # the backoff bucket. The refusal is still audited below.
-            details = exc.detail if isinstance(exc, DRFValidationError) else {}
-            if not (
-                isinstance(details, dict)
-                and details.get("totp")
-                in ([MFA_ENROLLMENT_REQUIRED], [MFA_RESET_REQUIRED])
+            # These follow a proven password; only genuine failures feed the
+            # backoff bucket. The refusal is still audited below.
+            details = getattr(exc, "detail", None)
+            if isinstance(details, dict):
+                details = details.get("totp")
+            if details not in (
+                [MFA_ENROLLMENT_REQUIRED],
+                [MFA_RESET_REQUIRED],
+                MFA_RESET_REQUIRED,
             ):
                 backoff.record_failure(username)
             self._record_login(request, succeeded=False)

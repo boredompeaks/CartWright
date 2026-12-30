@@ -486,16 +486,18 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
                 if token
                 else "Not enrolled."
             )
+        # An inactive account is refused by the actions themselves.
+        former = obj.is_active and not may_enroll_mfa(obj)
         links = format_html_join(
             " | ",
             '<a href="{}">{}</a>',
             (
                 (reverse("admin:auth_user_mfa", args=[obj.pk, action]), label)
                 for action, (_, _, label, _) in MFA_ACTIONS.items()
-                if action != "enrollment-token" or may_enroll_mfa(obj)
+                if not (former and action == "enrollment-token")
             ),
         )
-        if not may_enroll_mfa(obj):
+        if former:
             state = f"{state} They are not staff: Reset MFA removes it."
         if _mfa_is_optional(obj):
             state = f"{state} Two-factor is optional for this account."
