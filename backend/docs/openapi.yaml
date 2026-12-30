@@ -4125,9 +4125,10 @@ components:
           type: string
           readOnly: true
         mode:
-          allOf:
-          - $ref: '#/components/schemas/ModeEnum'
           readOnly: true
+          oneOf:
+          - $ref: '#/components/schemas/ModeEnum'
+          - $ref: '#/components/schemas/BlankEnum'
         scopes:
           type: array
           items:
@@ -4235,6 +4236,9 @@ components:
           type: string
       required:
       - code
+    BlankEnum:
+      enum:
+      - ''
     BulkPriceItem:
       type: object
       properties:

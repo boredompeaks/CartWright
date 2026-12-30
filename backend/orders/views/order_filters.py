@@ -54,6 +54,15 @@ class OrderFilters(serializers.Serializer):
         return attrs
 
 
+def refuse_unknown(query_params, *others):
+    """A misspelt filter would otherwise be ignored and return every order."""
+    unknown = sorted(set(query_params) - set(OrderFilters.LOOKUPS) - set(others))
+    if unknown:
+        raise serializers.ValidationError(
+            {name: ["is not a filter here"] for name in unknown}
+        )
+
+
 def filter_orders(orders, query_params):
     """``orders`` narrowed by the request's filters, or a 400."""
     repeated = [

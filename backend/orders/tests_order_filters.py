@@ -110,6 +110,18 @@ class OrderFilterTests(ApiTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("status", response.json()["details"])
 
+    def test_a_misspelt_filter_from_a_key_is_refused(self):
+        for name in ("fulfillment_status", "order_number", "created_since", "Status"):
+            with self.subTest(name):
+                response = self.api.get(LIST, {name: "unfulfilled"})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(name, response.json()["details"])
+
+    def test_a_signed_in_client_may_send_other_names(self):
+        self.api_login(self.user.username)
+        response = self.client.get(LIST, {"_": "1", "status": "shipped"})
+        self.assertEqual(response.json()["count"], 2)
+
     def test_paging_counts_the_filtered_orders(self):
         params = {"payment_status": "captured", "page_size": 1, "page": 2}
         body = self.api.get(LIST, params).json()

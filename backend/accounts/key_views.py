@@ -31,6 +31,10 @@ from config.openapi import ERROR_ENVELOPE_REF
 
 class ApiKeySerializer(serializers.ModelSerializer):
     owner = serializers.CharField(source="user.username", read_only=True)
+    # Blank on a key from 1.0.0.
+    mode = serializers.ChoiceField(
+        choices=ApiKey.Mode.choices, allow_blank=True, read_only=True
+    )
     scopes = serializers.SerializerMethodField()
 
     class Meta:

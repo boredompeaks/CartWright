@@ -54,7 +54,7 @@ from ..state import (
 
 # Same page-number envelope and page-size cap as the customer history.
 from .order import HISTORY_PAGE_SIZE_QUERY_PARAM, _history_page_size
-from .order_filters import OrderFilters, filter_orders
+from .order_filters import OrderFilters, filter_orders, refuse_unknown
 
 _ORDER_PAGE = inline_serializer(
     name="AdminOrderPage",
@@ -115,6 +115,9 @@ _PAGE_PARAMS = [
 def admin_order_list(request):
     """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
     is the gate, so the queryset is unscoped unlike the customer list."""
+    # Keys only: a signed-in client may already send names this list ignores.
+    if isinstance(request.auth, ApiKey):
+        refuse_unknown(request.query_params, "page", HISTORY_PAGE_SIZE_QUERY_PARAM)
     orders = filter_orders(
         with_order_read_relations(Order.objects), request.query_params
     ).order_by("-created_at", "-id")
