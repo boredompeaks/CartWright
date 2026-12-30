@@ -72,6 +72,14 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Fixed
 
+- A refund whose gateway outcome is unknown can be finished within about 15
+  minutes by resending the same request. Before, it answered 409 until a daily
+  sweep. The sweep now runs every five minutes, and mails `ALERT_RECIPIENTS`
+  each refund it cannot call paid or failed.
+- A gateway refund notification that arrives after that sweep settles the refund
+  it belongs to, instead of adding a second row and leaving the order blocked.
+- A gateway conflict about the refund idempotency key is treated as an unknown
+  outcome, not as a refusal that releases the money.
 - A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the

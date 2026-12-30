@@ -397,6 +397,10 @@ class RazorpayAdapter:
                 timeout=settings.RAZORPAY_TIMEOUT,
             )
         except razorpay.errors.BadRequestError as exc:
+            # A 409 about the key itself (still in progress, or already used)
+            # says an earlier request may have paid: not a refusal.
+            if "same idempotency key" in str(exc).lower():
+                raise ProviderUnavailable(f"BadRequestError: {exc}") from exc
             # The provider's own business rejection: it explicitly said no
             # and no money moved — a definitive refusal, not an outage.
             raise ProviderRefundRefused(f"BadRequestError: {exc}") from exc

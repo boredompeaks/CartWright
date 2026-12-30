@@ -55,7 +55,7 @@ from .lifecycle import (
 )
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent
-from .provider import get_provider_adapter
+from .provider import REFUND_ATTEMPT_NOTE, get_provider_adapter
 
 # Re-exported: existing callers (views/payment, purge_payment_events) and tests
 # import these from orders.webhooks.
@@ -787,6 +787,12 @@ def _apply_captured(event, body):
     return PaymentEvent.Outcome.APPLIED
 
 
+def _attempt_note(refund_entity):
+    # Razorpay sends an empty list, not an object, when there are no notes.
+    notes = refund_entity.get("notes")
+    return notes.get(REFUND_ATTEMPT_NOTE) if isinstance(notes, dict) else None
+
+
 def _apply_refunded(event, body):
     """Record a provider refund and move the order's refund dimension.
 
@@ -879,6 +885,7 @@ def _apply_refunded(event, body):
             amount=event.amount,
             event_id=event.event_id,
             adopt_pending=False,
+            attempt_note=_attempt_note(refund),
         )
         if refund_row is None:
             return PaymentEvent.Outcome.RECORDED
