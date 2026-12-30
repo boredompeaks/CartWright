@@ -12,6 +12,7 @@ from django.core import mail
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
+from django.db.models.signals import pre_save
 from django.test import (
     Client,
     TransactionTestCase,
@@ -297,6 +298,19 @@ class EnrollmentTokenTests(OnboardingCase):
                 change(user)
                 user.save()
                 self.assertFalse(MFAEnrollmentToken.objects.filter(user=user))
+
+    def test_a_token_issued_while_the_change_is_saving_ends_too(self):
+        def issue_meanwhile(instance, **kwargs):
+            MFAEnrollmentToken.objects.create(
+                user=instance, digest="x" * 64, expires_at=timezone.now()
+            )
+
+        # Connected last, so it runs after the accounts pre_save receivers.
+        pre_save.connect(issue_meanwhile, sender=User)
+        self.addCleanup(pre_save.disconnect, issue_meanwhile, sender=User)
+        self.joiner.is_active = False
+        self.joiner.save()
+        self.assertFalse(MFAEnrollmentToken.objects.exists())
 
     def test_signing_in_keeps_the_token(self):
         token = self.issue()
