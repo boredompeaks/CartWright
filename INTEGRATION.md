@@ -187,6 +187,10 @@ curl -s -c jar -b jar -X POST $API/store/orders/payment/ -H "X-CSRFToken: $CSRF"
    retry answers 502, and so does one while a listed refund of the same amount
    has no note. An operator then
    [records it by hand](backend/docs/held-payments.md#recording-a-refund-by-hand).
+   A refund the gateway refused outright (`ProviderRefundRefused`) moved no
+   money, so a retry sends it again without a listing. If the gateway answers a
+   create with a failed refund, raise `ProviderUnavailable`; do not return its
+   id.
 2. **Lifecycle hooks.** From your own `AppConfig.ready()`, call
    `orders.lifecycle.register_lifecycle_hook(event, hook)`. Hooks run after
    commit, never veto, and must be idempotent and outbox-backed.

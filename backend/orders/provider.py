@@ -163,7 +163,8 @@ class ProviderAdapter(Protocol):
     :class:`ProviderSignatureRejected` on a bad signature and returns
     ``None`` on a good one; ``create_refund`` raises
     :class:`ProviderRefundRefused` on a definitive refusal and
-    :class:`ProviderUnavailable` on any ambiguous outcome;
+    :class:`ProviderUnavailable` on any ambiguous outcome, including a
+    refund answered as failed (its id must never be returned as paid);
     ``fetch_refund`` raises :class:`ProviderRefundNotFound` when the
     provider has no such refund (a missing refund id is that answer
     verbatim: there is no refund to find — the caller's reopen safety for
@@ -414,6 +415,9 @@ class RazorpayAdapter:
             # A success with no id is not a refund: nobody could look it up
             # at the provider, and its outcome is unknown.
             raise ProviderUnavailable("gateway refund response carried no id")
+        if response.get("status") == "failed":
+            # Not documented as final, so unknown rather than refused.
+            raise ProviderUnavailable(f"gateway refund {refund_id} came back failed")
         return refund_id
 
     def fetch_refund(self, payment_id, refund_id):

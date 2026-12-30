@@ -99,7 +99,9 @@ All notable changes to Cartwright are recorded here. The format follows
   (INTEGRATION.md).
 - `reconcile_refund_attempts` goes on past an attempt it cannot list, and records
   one by hand: `--refund ID` with `--done GATEWAY_REFUND_ID` or
-  `--no-money-moved`.
+  `--no-money-moved`. The latter closes the attempt for good; a new refund needs
+  a new `Idempotency-Key`.
+- A refund the gateway answers as failed is never recorded as paid.
 - A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the

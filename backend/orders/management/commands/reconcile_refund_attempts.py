@@ -2,7 +2,7 @@
 
 ``--refund ID --done GATEWAY_REFUND_ID`` and ``--refund ID --no-money-moved``
 record what an operator read on the gateway dashboard, for an attempt the listing
-cannot decide.
+cannot decide. ``--no-money-moved`` closes the attempt: it is never sent again.
 
 Resolve FAILED ``reconcile_required`` refund rows against the provider. Such a
 row means: a gateway request may have moved money, no gateway id is bound, and
@@ -160,6 +160,7 @@ def _proof_still_applies(fresh, listed, now):
         and fresh.failure_code == Refund.FailureCode.RECONCILE_REQUIRED
         and fresh.reconciled_absent_at is None
         and fresh.gateway_attempted_at == listed.gateway_attempted_at
+        and fresh.gateway_refund_id == listed.gateway_refund_id
         and not _within_grace(fresh.gateway_attempted_at, now)
     )
 
@@ -199,7 +200,8 @@ class Command(BaseCommand):
         by_hand.add_argument(
             "--no-money-moved",
             action="store_true",
-            help="The gateway dashboard shows no refund paid for this attempt.",
+            help="Close this attempt for good: the gateway dashboard shows no money "
+            "paid for it. It is never sent again.",
         )
 
     def handle(self, *args, **options):
@@ -360,13 +362,13 @@ class Command(BaseCommand):
             raise CommandError(f"{label}: not recorded")
 
     def _record_no_money_moved(self, row, adapter, label, *, dry_run):
-        """Release the order on the operator's word, checked where possible.
+        """Close the attempt on the operator's word, checked where possible.
 
-        A refund the gateway lists as failed stays bound to the row, so a retry of
-        the same key reads it and sends nothing. Otherwise the attempt marker is
-        cleared and a retry sends it again.
+        Nothing sends a closed attempt again, so a gateway that would replay it,
+        or has not failed it yet, cannot turn it into a second refund.
         """
-        fields = {"gateway_attempted_at": None}
+        if row.gateway_refund_id:
+            self._require_failed(row, adapter, label)
         if callable(getattr(adapter, "list_refunds_for_payment", None)):
             try:
                 records = list_refunds_for_payment(
@@ -383,19 +385,37 @@ class Command(BaseCommand):
                     f"{label}: the gateway lists {', '.join(paid)} for this attempt. "
                     "Wait until it is processed or failed."
                 )
-            if named:
-                fields = {"gateway_refund_id": named[-1].id}
         if not self._release(
             row,
             label,
             now=timezone.now(),
             dry_run=dry_run,
             event="payment.refund_reconcile_no_money_moved",
-            would="would record that no money moved",
-            done="recorded as no money moved; the order can be refunded again",
-            **fields,
+            would="would close the attempt as no money moved",
+            done="closed as no money moved; it is never sent again. If money is "
+            "still owed, issue a new refund",
+            failure_code=Refund.FailureCode.RELEASED,
         ):
             raise CommandError(f"{label}: not recorded")
+
+    def _require_failed(self, row, adapter, label):
+        """Refuse unless the gateway says the refund this row holds failed."""
+        gateway_refund_id = row.gateway_refund_id
+        try:
+            record = adapter.fetch_refund(
+                row.order.razorpay_payment_id, gateway_refund_id
+            )
+        except Exception as exc:
+            raise CommandError(
+                f"{label}: the gateway did not return {gateway_refund_id}, try "
+                f"again: {exc!r}"
+            ) from exc
+        if (record.id, record.status) != (gateway_refund_id, "failed"):
+            raise CommandError(
+                f"{label}: the gateway shows {gateway_refund_id} as "
+                f"{record.status!r}, not failed. If it is processed, record it with "
+                "--done; otherwise wait."
+            )
 
     def _adopt(self, row, record, label, *, dry_run):
         """Settle the row under the one gateway refund that is provably its own."""

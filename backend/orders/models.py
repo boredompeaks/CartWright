@@ -1227,6 +1227,8 @@ class Refund(models.Model):
         # task: PR299-overreserve -- the reservation was resized to zero by a
         # refund booked afterwards; terminal, so no sweep re-issues it.
         SUPERSEDED = "superseded", "Superseded"
+        # Closed by an operator as no money moved; terminal, never sent again.
+        RELEASED = "released", "Released by an operator"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"

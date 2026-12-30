@@ -82,6 +82,12 @@ def _refuse_cash_on_delivery(order):
         )
 
 
+_RELEASED_REFUSAL = (
+    "This refund attempt was closed as no money moved and is never sent again. "
+    "If the money is still owed, issue a new refund with a new Idempotency-Key."
+)
+
+
 _NEW_KEY_HINT = (
     "To retry that refund, send its original amount and reason; use a new "
     "Idempotency-Key for a new refund."
@@ -286,6 +292,9 @@ def _reopen_failed_row(
     api_key,
 ):
     """Flip a FAILED row back into an active reservation."""
+    attempted_at = reservation.gateway_attempted_at
+    if reservation.failure_code == Refund.FailureCode.PROVIDER_REFUSED:
+        attempted_at = None  # the refusal proved that attempt moved nothing
     if reservation.failure_code in (
         Refund.FailureCode.RESERVATION_EXPIRED,
         Refund.FailureCode.RECONCILE_REQUIRED,
@@ -300,9 +309,10 @@ def _reopen_failed_row(
         attestation=attestation,
         reserved_until=reserved_until,
         failure_code=None,
-        # Any old id is stale. gateway_attempted_at is kept on purpose: a crash
-        # before the next call must not read as an untouched expiry.
+        # Any old id is stale. An unknown attempt keeps its marker: a crash before
+        # the next call must not read as an untouched expiry.
         gateway_refund_id=None,
+        gateway_attempted_at=attempted_at,
         # A retry invalidates the absence proof.
         reconciled_absent_at=None,
         reason=reason,
@@ -377,6 +387,8 @@ def reserve_refund(
                 )
             # FAILED: retry in place, the unique index owns this key. An expired row
             # only gets here after verify_expired_reopen checked the provider.
+            if reservation.failure_code == Refund.FailureCode.RELEASED:
+                raise RefundRefused(_RELEASED_REFUSAL, code="conflict")
             if amount is not None:
                 explicit_amount = matching_amount(order, reservation, amount)
             if not key_is_identity:

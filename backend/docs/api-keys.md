@@ -142,6 +142,7 @@ A refusal carries `error` saying which of these it is:
 | 409 | above what is left for 24 hours | Retry later, or a signed-in person issues it |
 | 409 | no refund limits, or the key was revoked | Create a new key |
 | 409 | different amount or reason | Resend the original, or use a new value for a new refund |
+| 409 | this refund attempt was closed | If the money is still owed, use a new value |
 | 409 | anything else about the order or an earlier attempt | Read the order first; do not resend blindly |
 
 ### Keys made in 1.0.0

@@ -12,7 +12,7 @@ from unittest import mock
 
 from django.core import mail
 from django.core.management import CommandError, call_command
-from django.db import connection
+from django.db import OperationalError, connection
 from django.test import (
     SimpleTestCase,
     TransactionTestCase,
@@ -26,7 +26,8 @@ from common import notifications
 from common.backoff import repeat_due
 from common.models import AuditEvent
 from common.notifications import drain_notifications
-from orders import recorded_refunds
+from orders import held_auto_refund, recorded_refunds
+from orders.held_refund_worker import execute_held_capture_refund
 from orders.management.commands import (
     reconcile_refund_attempts as reconcile_command,
 )
@@ -34,12 +35,15 @@ from orders.models import Order, Refund
 from orders.provider import (
     REFUND_ATTEMPT_NOTE,
     ProviderRefundNotFound,
+    ProviderRefundRefused,
     ProviderUnavailable,
+    RazorpayAdapter,
     RefundRecord,
 )
 from orders.refunds import (
     ExpiredRowChanged,
     RefundGatewayError,
+    RefundGatewayRefused,
     RefundRefused,
     execute_reserved_refund,
     key_limits,
@@ -261,6 +265,27 @@ class ResendTests(_Base):
         self.assertEqual(blocked.detail["refund_id"], row.pk)
         self.assertIn("rfnd_P1 carries no attempt note", blocked.detail["detail"])
 
+    def test_a_notification_row_that_vanishes_during_the_check_settles_nothing(self):
+        order = self.captured_order()
+        row = self.lost(order)
+        self.delivery(order, self.provider.refunds[0])
+        self.provider.listing_error = ProviderUnavailable("down")
+        self.lapsed_sweep(row)
+        fetch = self.provider.fetch_refund
+
+        def vanishing(payment_id, refund_id):
+            Refund.objects.filter(order=order, idempotency_key=None).delete()
+            return fetch(payment_id, refund_id)
+
+        self.provider.fetch_refund = vanishing
+
+        with self.assertRaisesMessage(RefundGatewayError, "echo row vanished"):
+            self.refund(order)
+
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.gateway_refund_id), ("failed", None))
+        self.assertEqual(self.provider.creates, 1)
+
     def test_a_notification_naming_another_attempt_does_not_stop_the_retry(self):
         order = self.captured_order()
         row = self.lost(order, amount="300.00")
@@ -356,6 +381,65 @@ class ResendTests(_Base):
 
         self.assertEqual(self.provider.creates, 1)
         self.assertEqual(self.booked(order), (1, Decimal("600.00")))
+
+
+@tag("orders")
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+class RefusedRetryTests(_Base):
+    def refuse_once(self):
+        create = self.provider.create_refund
+
+        def refused(*args):
+            self.provider.create_refund = create
+            raise ProviderRefundRefused("insufficient balance")
+
+        self.provider.create_refund = refused
+
+    def test_a_refused_refund_is_sent_again_without_a_listing(self):
+        order = self.captured_order()
+        self.refuse_once()
+        with self.assertRaises(RefundGatewayRefused):
+            self.refund(order)
+        self.provider.list_refunds_for_payment = None
+
+        receipt = self.refund(order)
+
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertEqual(self.booked(order), (1, Decimal("600.00")))
+
+    def test_the_held_worker_sends_the_rest_after_a_refusal(self):
+        order = self.captured_order()
+        self.refuse_once()
+        execute_held_capture_refund(order.pk, order.razorpay_payment_id)
+        row = Refund.objects.get(order=order)
+        self.delivery(
+            order, self.provider.pay(order.razorpay_payment_id, 45000, note=None)
+        )
+
+        execute_held_capture_refund(order.pk, order.razorpay_payment_id)
+
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.amount), ("processed", Decimal("450.00")))
+        self.assertEqual(self.booked(order), (2, Decimal("900.00")))
+
+
+@tag("orders")
+class FailedAnswerTests(_Base):
+    def test_a_create_the_gateway_answers_as_failed_is_not_booked(self):
+        order = self.captured_order()
+        adapter = RazorpayAdapter()
+        self.provider.create_refund = adapter.create_refund
+        with mock.patch.object(adapter, "_client") as client:
+            client.return_value.refund.create.return_value = {
+                "id": "rfnd_F",
+                "status": "failed",
+            }
+
+            with self.assertRaisesMessage(RefundGatewayError, "rfnd_F"):
+                self.refund(order)
+
+        self.assertEqual(self.booked(order), (1, Decimal("0.00")))
+        self.assertEqual(Refund.objects.get(order=order).status, "pending")
 
 
 @tag("orders")
@@ -966,9 +1050,9 @@ class UnlistableAdapterTests(_Base):
             out = self.by_hand(row, "--no-money-moved")
 
         row.refresh_from_db()
-        self.assertIsNotNone(row.reconciled_absent_at)
-        self.assertIsNone(row.gateway_attempted_at)
-        self.assertIn("can be refunded again", out)
+        self.assertEqual((row.status, row.failure_code), ("failed", "released"))
+        self.assertIsNotNone(row.gateway_attempted_at)
+        self.assertIn("closed", out)
         released = AuditEvent.objects.get(
             event_type="payment.refund_reconcile_no_money_moved"
         )
@@ -1019,6 +1103,17 @@ class UnlistableAdapterTests(_Base):
         row.refresh_from_db()
         self.assertEqual((row.status, row.gateway_refund_id), ("failed", None))
 
+    def test_done_is_refused_when_the_gateway_answers_with_another_refund(self):
+        order, row = self.stuck()
+        self.provider.fetch_refund = lambda payment_id, refund_id: (
+            self.provider.refunds[0]
+        )
+
+        with self.assertRaisesMessage(CommandError, "not a processed refund"):
+            self.by_hand(row, "--done", "rfnd_OTHER")
+
+        self.assertEqual(self.booked(order), (1, Decimal("0.00")))
+
     def test_done_is_refused_for_a_refund_another_row_of_that_amount_holds(self):
         order, row = self.stuck()
         holders = {
@@ -1045,19 +1140,41 @@ class UnlistableAdapterTests(_Base):
                     self.by_hand(row, "--done", "rfnd_P1")
                 holder.delete()
 
-    def test_a_refund_never_sent_is_released_and_the_retry_sends_it(self):
+    def test_a_released_attempt_is_closed_and_only_a_new_key_sends(self):
         order, row = self.stuck()
         self.provider.refunds.clear()
 
         self.by_hand(row, "--no-money-moved", "--dry-run")
         row.refresh_from_db()
-        self.assertIsNone(row.reconciled_absent_at)
+        self.assertEqual(row.failure_code, "reconcile_required")
         self.by_hand(row, "--no-money-moved")
-        receipt = self.refund(order)
 
-        self.assertEqual(receipt.refund.pk, row.pk)
+        with self.assertRaisesMessage(RefundRefused, "was closed"):
+            self.refund(order)
+        self.assertEqual(self.provider.creates, 1)
+        self.refund(order, key="new")
         self.assertEqual(self.provider.creates, 2)
-        self.assertEqual(self.booked(order), (1, Decimal("600.00")))
+        self.assertEqual(self.booked(order), (2, Decimal("600.00")))
+
+    def test_the_held_worker_does_not_resend_a_released_attempt(self):
+        order = self.captured_order()
+        self.provider.lose_response = True
+        execute_held_capture_refund(order.pk, order.razorpay_payment_id)
+        self.provider.lose_response = False
+        row = self.lapsed_sweep(Refund.objects.get(order=order))
+        self.provider.list_refunds_for_payment = None
+        self.later(row)
+        self.by_hand(row, "--no-money-moved")
+
+        with self.assertNoLogs("orders.held_auto_refund", "CRITICAL"):
+            with mock.patch.object(held_auto_refund, "_enqueue") as enqueue:
+                held_auto_refund.reconcile_held_capture_refunds()
+            execute_held_capture_refund(order.pk, order.razorpay_payment_id)
+
+        enqueue.assert_not_called()
+        self.assertEqual(self.provider.creates, 1)
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.failure_code), ("failed", "released"))
 
     def test_an_attempt_still_in_flight_cannot_be_released(self):
         _, row = self.stuck()
@@ -1134,7 +1251,7 @@ class FailedAtGatewayTests(_Base):
         order, row = self.failed()
 
         self.release(row)
-        with self.assertRaises(RefundGatewayError):
+        with self.assertRaisesMessage(RefundRefused, "was closed"):
             self.refund(order)
         self.assertEqual(self.provider.creates, 1)
         self.refund(order, key="new")
@@ -1159,6 +1276,71 @@ class FailedAtGatewayTests(_Base):
                 row.refresh_from_db()
                 self.assertIsNone(row.reconciled_absent_at)
 
+    def holding_an_id(self):
+        """The gateway answered with an id, and the store could not settle it."""
+        order = self.captured_order()
+        with mock.patch.object(
+            settlement, "settle_refund", side_effect=OperationalError("db down")
+        ):
+            with self.assertRaises(OperationalError):
+                self.refund(order)
+        row = self.lapsed_sweep(Refund.objects.get(order=order))
+        self.assertEqual(row.gateway_refund_id, "rfnd_P1")
+        Refund.objects.filter(pk=row.pk).update(
+            gateway_attempted_at=timezone.now() - timedelta(hours=1)
+        )
+        self.provider.list_refunds_for_payment = None
+        return order, row
+
+    def test_a_row_holding_a_refund_id_is_released_only_if_that_refund_failed(self):
+        _, row = self.holding_an_id()
+        record = self.provider.refunds[0]
+
+        def answer(**change):
+            found = RefundRecord(**{**vars(record), **change})
+            self.provider.fetch_refund = lambda payment_id, refund_id: found
+
+        def unreachable(payment_id, refund_id):
+            raise ProviderUnavailable("down")
+
+        for name, arrange, message in (
+            ("paid", lambda: answer(), "'processed', not failed"),
+            ("pending", lambda: answer(status="pending"), "'pending', not failed"),
+            (
+                "another refund",
+                lambda: answer(id="rfnd_X", status="failed"),
+                "not failed",
+            ),
+            (
+                "unreachable",
+                lambda: setattr(self.provider, "fetch_refund", unreachable),
+                "did not return rfnd_P1",
+            ),
+        ):
+            with self.subTest(name):
+                arrange()
+                with self.assertRaisesMessage(CommandError, message):
+                    self.release(row)
+                row.refresh_from_db()
+                self.assertEqual(row.failure_code, "reconcile_required")
+
+        answer(status="failed")
+        self.release(row)
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "released")
+
+    def test_a_refund_id_attached_during_the_release_stops_it(self):
+        _, row = self.failed()
+        self.provider.on_list = lambda: Refund.objects.filter(pk=row.pk).update(
+            gateway_refund_id="rfnd_ATTACHED"
+        )
+
+        with self.assertRaisesMessage(CommandError, "not recorded"):
+            self.release(row)
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+
     def test_an_unreadable_listing_releases_nothing(self):
         _, row = self.failed()
         self.provider.listing_error = ProviderUnavailable("down")
@@ -1175,6 +1357,7 @@ class FailedAtGatewayTests(_Base):
 class LateRetryRaceTests(_LateRetry, TransactionTestCase):
     request_by = RefundInFlightBase.request_by
     captured_order = RefundInFlightBase.captured_order
+    reconcile_row = RefundInFlightBase.reconcile_row
     lapse = RefundInFlightBase.lapse
     deliver = WebhookTestCase.deliver
     sign = WebhookTestCase.sign
@@ -1258,3 +1441,50 @@ class LateRetryRaceTests(_LateRetry, TransactionTestCase):
         self.assertEqual(self.booked(order), (1, Decimal("600.00")))
         row.refresh_from_db()
         self.assertEqual(row.status, "processed")
+
+    def test_two_operators_cannot_record_one_refund_on_two_attempts(self):
+        order = self.captured_order()
+        rows = [self.reconcile_row(order), self.reconcile_row(order)]
+        for row in rows:
+            Refund.objects.filter(pk=row.pk).update(idempotency_key=f"k-{row.pk}")
+        self.provider.pay(order.razorpay_payment_id, 30000, note=None)
+        both_checked = threading.Barrier(2)
+        fetch = self.provider.fetch_refund
+
+        def together(payment_id, refund_id):
+            both_checked.wait(timeout=15)
+            return fetch(payment_id, refund_id)
+
+        self.provider.fetch_refund = together
+        refused = []
+
+        def done(row):
+            try:
+                call_command(
+                    "reconcile_refund_attempts",
+                    "--refund",
+                    str(row.pk),
+                    "--done",
+                    "rfnd_P1",
+                    stdout=StringIO(),
+                )
+            except Exception as exc:  # noqa: BLE001 -- asserted below
+                refused.append(type(exc))
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=done, args=(row,), daemon=True) for row in rows
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(refused, [CommandError])
+        self.assertEqual(self.booked(order), (2, Decimal("300.00")))
+        self.assertEqual(
+            sorted(Refund.objects.values_list("status", flat=True)),
+            ["failed", "processed"],
+        )
