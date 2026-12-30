@@ -11,7 +11,7 @@ from django.test.utils import CaptureQueriesContext
 
 from common import pressure
 from common.probe_cache import (
-    COLD_WAIT_SECONDS,
+    REFRESH_WAIT_SECONDS,
     STALE_LIMIT_SECONDS,
     WINDOW_SECONDS,
     ProbeCache,
@@ -116,7 +116,7 @@ class PublicHealthConcurrencyTests(TransactionTestCase):
                 thread.start()
             # The followers give up waiting while the refresh is still stuck.
             for thread in threads[1:]:
-                thread.join(COLD_WAIT_SECONDS + 3)
+                thread.join(REFRESH_WAIT_SECONDS + 3)
             self.assertEqual(statuses, ["degraded"] * 7)
             release.set()
             threads[0].join(10)
@@ -191,7 +191,9 @@ class ProbeCacheTests(SimpleTestCase):
         self.clock.now += WINDOW_SECONDS
         thread, release = self.stuck_refresh("recovered")
 
-        self.assertEqual(self.cache.get(), "ok")
+        with mock.patch.object(threading.Event, "wait", autospec=True) as wait:
+            self.assertEqual(self.cache.get(), "ok")
+        wait.assert_not_called()
         self.clock.now += STALE_LIMIT_SECONDS - WINDOW_SECONDS
         self.assertEqual(self.cache.get(), "unconfirmed")
         self.assertEqual(self.calls, 2)
@@ -207,9 +209,19 @@ class ProbeCacheTests(SimpleTestCase):
         self.assertEqual(self.cache.get(), "ok")
         self.assertEqual(self.calls, 1)
 
-    def test_no_caller_waits_once_the_cold_wait_has_passed(self):
+    def test_followers_of_an_expired_answer_wait_for_the_running_refresh(self):
+        self.outcomes = ["old"]
+        self.cache.get()
+        self.clock.now += STALE_LIMIT_SECONDS
+        _, release = self.stuck_refresh("ok")
+        threading.Timer(0.2, release.set).start()
+
+        self.assertEqual(self.cache.get(), "ok")
+        self.assertEqual(self.calls, 2)
+
+    def test_no_caller_waits_once_the_refresh_wait_has_passed(self):
         self.stuck_refresh("ok")
-        self.clock.now += COLD_WAIT_SECONDS
+        self.clock.now += REFRESH_WAIT_SECONDS
         with mock.patch.object(threading.Event, "wait", autospec=True) as wait:
             self.assertEqual(self.cache.get(), "unconfirmed")
 

@@ -12,8 +12,8 @@ logger = logging.getLogger(__name__)
 WINDOW_SECONDS = 10
 # While a refresh is stuck, the previous answer is served no older than this.
 STALE_LIMIT_SECONDS = 15
-# With no previous answer, how long after a refresh starts callers wait for it.
-COLD_WAIT_SECONDS = 2
+# With no recent answer, how long after a refresh starts callers wait for it.
+REFRESH_WAIT_SECONDS = 2
 
 _instances: "WeakSet[ProbeCache[Any]]" = WeakSet()
 
@@ -21,8 +21,9 @@ _instances: "WeakSet[ProbeCache[Any]]" = WeakSet()
 class ProbeCache[T]:
     """At most one ``measure`` call per window, and never two at once.
 
-    Callers that find a refresh running get the previous answer, or
-    ``unconfirmed`` once there is none recent enough to vouch for.
+    Callers that find a refresh running get the previous answer while it is recent
+    enough to vouch for. Otherwise they wait for the refresh, no later than
+    ``REFRESH_WAIT_SECONDS`` after its start, then get ``unconfirmed``.
     """
 
     def __init__(
@@ -55,13 +56,19 @@ class ProbeCache[T]:
                 self._running = (now, done)
         if running is None:
             return self._refresh(now, done)
-        if last is None:
+        recent = self._recent()
+        if recent is None:
             started, done = running
-            done.wait(max(0, started + COLD_WAIT_SECONDS - now))
-            last = self._last
-        if last and now - last[0] < STALE_LIMIT_SECONDS:
-            return last[1]
-        return self._unconfirmed()
+            done.wait(max(0, started + REFRESH_WAIT_SECONDS - now))
+            recent = self._recent()
+        return recent[1] if recent else self._unconfirmed()
+
+    def _recent(self) -> tuple[float, T] | None:
+        """The last answer, while it is recent enough to vouch for."""
+        last = self._last
+        if last and self._clock() - last[0] < STALE_LIMIT_SECONDS:
+            return last
+        return None
 
     def _refresh(self, started: float, done: threading.Event) -> T:
         answer = self._unconfirmed()
