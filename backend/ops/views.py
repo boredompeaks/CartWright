@@ -23,6 +23,7 @@ from common.permissions import (
     may_view_audit,
 )
 from config.openapi import ERROR_ENVELOPE_REF
+from ops import api_docs
 from orders.models import Order
 from products.models import StockMovement
 
@@ -110,10 +111,8 @@ _HEALTH_DETAIL_SCHEMA = {
 }
 
 
+@api_docs.health_detail
 @extend_schema(
-    description="The full probe payload behind ``reports.read``: a ``status`` "
-    "of ok/degraded, a ``checks`` object, and staff counters (pending "
-    "orders, carts, low/out-of-stock counts and threshold).",
     responses={
         200: _HEALTH_DETAIL_SCHEMA,
         401: ERROR_ENVELOPE_REF,
@@ -124,7 +123,6 @@ _HEALTH_DETAIL_SCHEMA = {
 @accepts_api_key("reports.read")
 @permission_classes([HasReportsRead])
 def health_detail(request):
-    """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""
     health = get_health()
     # Staff only and never part of ``status``; absent until a first backup.
     last = last_backup_at() if health["checks"]["database"] else None

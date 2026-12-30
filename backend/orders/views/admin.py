@@ -25,6 +25,7 @@ from common.permissions import (
     user_has_capability,
 )
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from orders import api_docs
 
 # A cancelled checkout releases its holds in the same transaction.
 from products.models import StockReservation
@@ -81,8 +82,7 @@ _FULFIL_REQUEST = inline_serializer(
         "to_status": enum_ref_field(
             "OrderStatusEnum",
             required=False,
-            help_text="The status this call should move the order to. Refused "
-            "(409) unless it is the order's next step. Required with an API key.",
+            help_text=api_docs.TO_STATUS_HELP,
         )
     },
 )
@@ -100,9 +100,8 @@ _PAGE_PARAMS = [
 ]
 
 
+@api_docs.admin_order_list
 @extend_schema(
-    description="All filters given must match. Unknown query names and values that "
-    "cannot match are refused. In a URL, write the `+` of a time offset as `%2B`.",
     parameters=[OrderFilters, *_PAGE_PARAMS],
     responses={
         200: _ORDER_PAGE,
@@ -115,9 +114,8 @@ _PAGE_PARAMS = [
 @accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
-    """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
-    is the gate, so the queryset is unscoped unlike the customer list."""
     refuse_unknown(request.query_params, "page", HISTORY_PAGE_SIZE_QUERY_PARAM)
+    # Unscoped on purpose: orders.read is the gate.
     orders = filter_orders(
         with_order_read_relations(Order.objects), request.query_params
     ).order_by("-created_at", "-id")
@@ -141,6 +139,7 @@ def admin_order_list(request):
     )
 
 
+@api_docs.admin_order_detail
 @extend_schema(
     responses={
         200: OrderSerializer,
@@ -153,9 +152,6 @@ def admin_order_list(request):
 @accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
-    """GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
-    customer detail there is no ownership scoping, so an unknown id is a
-    plain uniform 404."""
     try:
         order = with_order_read_relations(Order.objects).get(id=order_id)
     except Order.DoesNotExist:
@@ -194,6 +190,7 @@ def _requested_status(request):
     return to_status, None
 
 
+@api_docs.admin_fulfil
 @extend_schema(
     request=_FULFIL_REQUEST,
     parameters=[IDEMPOTENCY_PARAMETER],
@@ -211,12 +208,9 @@ def _requested_status(request):
 @permission_classes([HasOrdersFulfill])
 @idempotent_write
 def admin_order_fulfill(request, order_id):
-    """POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
-    lock, so concurrent calls cannot skip a step. ``to_status`` names the step
-    the caller means, so a repeated call is refused instead of taking the next
-    one; API keys must send it. Callers holding only ``orders.fulfill`` are
-    scoped to the fulfilment queue, and an out-of-queue order gets the same 404
-    as an unknown id."""
+    # to_status is checked under the row lock, so a repeat is refused instead of
+    # taking the next step. A caller holding only orders.fulfill gets the unknown
+    # id's 404 for an order outside the fulfilment queue.
     to_status, invalid = _requested_status(request)
     if invalid:
         return Response({"error": invalid}, status=status.HTTP_400_BAD_REQUEST)
@@ -319,11 +313,13 @@ def admin_order_fulfill(request, order_id):
     )
 
 
+@api_docs.admin_cancel
 @extend_schema(
     request=None,
     parameters=[IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
+        400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
         404: ERROR_ENVELOPE_REF,
@@ -335,10 +331,8 @@ def admin_order_fulfill(request, order_id):
 @permission_classes([HasOrdersCancel])
 @idempotent_write
 def admin_order_cancel(request, order_id):
-    """POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only
-    ``pending`` carries a cancel edge, so a paid order's money returns through
-    the refund seam instead. Idempotent: a re-cancel is a no-op 200 with no
-    second audit row, and ``cancelled_at`` is written once."""
+    # Only unpaid orders cancel; paid money returns through the refund seam. A
+    # re-cancel writes no second audit row.
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)
