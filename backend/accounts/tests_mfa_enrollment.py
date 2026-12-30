@@ -7,24 +7,34 @@ from datetime import timedelta
 from io import StringIO
 from unittest import mock
 
-from django.contrib.auth.models import Group, User
+from django.contrib.auth.models import Group, Permission, User
 from django.core import mail
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
-from django.test import Client, TransactionTestCase, skipUnlessDBFeature
+from django.test import (
+    Client,
+    TransactionTestCase,
+    override_settings,
+    skipUnlessDBFeature,
+)
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_encode
 from rest_framework.test import APIClient
 
 from accounts import mfa_enrollment
 from accounts.api_keys import create_key
 from accounts.models import (
     ApiKey,
+    FactorGeneration,
     MFAEnrollmentToken,
     RecoveryCode,
     TOTPDevice,
     secret_digest,
 )
+from accounts.tokens import password_reset_token_generator
 from common import totp
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_FINANCE, ROLE_SUPERADMIN
@@ -86,12 +96,17 @@ class OnboardingCase(FrozenClock, ApiTestCase):
         client.force_login(user)
         return client
 
+    def act(self, action="enrollment-token", actor=None, target=None):
+        """Press the button as the page offers it; returns (client, response)."""
+        client = self.admin(actor or self.owner)
+        url = action_url(target or self.joiner, action)
+        generation = client.get(url).context["generation"]
+        return client, client.post(url, {"generation": generation})
+
     def issue(self, target=None, actor=None, action="enrollment-token"):
-        response = self.admin(actor or self.owner).post(
-            action_url(target or self.joiner, action)
-        )
-        self.assertEqual(response.status_code, 200, response.content)
-        return shown_token(response)
+        client, response = self.act(action, actor, target)
+        self.assertEqual(response.status_code, 302, response.content)
+        return shown_token(client.get(response.url))
 
     def post(self, path, body, client=None):
         from django.core.cache import cache
@@ -171,9 +186,8 @@ class EnrollmentTokenTests(OnboardingCase):
         with mock.patch.object(
             mfa_enrollment, "send_email", side_effect=OSError("down")
         ):
-            response = self.admin(self.owner).post(
-                action_url(self.joiner, "enrollment-token")
-            )
+            client, posted = self.act()
+        response = client.get(posted.url)
         self.assertContains(response, "No email was sent")
         self.enroll(shown_token(response))
 
@@ -186,9 +200,7 @@ class EnrollmentTokenTests(OnboardingCase):
 
     def test_no_token_for_someone_already_enrolled(self):
         enrolled(self.joiner)
-        response = self.admin(self.owner).post(
-            action_url(self.joiner, "enrollment-token")
-        )
+        _, response = self.act()
         self.assertContains(response, "Use Reset MFA", status_code=403)
 
     def test_the_user_page_links_to_both_actions(self):
@@ -209,7 +221,7 @@ class EnrollmentTokenTests(OnboardingCase):
         stale = enrolled(self.joiner)
         self.issue(action="reset")
         with self.assertRaises(mfa_enrollment.CodeRefused):
-            mfa_enrollment.begin_enrollment(self.joiner, stale, None, stale.pk)
+            mfa_enrollment.begin_enrollment(self.joiner, stale, None, 0)
         self.assertFalse(TOTPDevice.objects.exists())
 
     def test_a_malformed_token_is_just_wrong(self):
@@ -224,6 +236,99 @@ class EnrollmentTokenTests(OnboardingCase):
         customer = User.objects.create_user("buyer", password=PASSWORD)
         response = self.admin(self.owner).get(f"/admin/auth/user/{customer.pk}/change/")
         self.assertNotContains(response, action_url(customer, "reset"))
+
+    def test_a_token_enrolls_only_its_own_account(self):
+        theirs = self.issue(target=staff("colleague"))
+        self.assert_token_refused(theirs)
+
+    def test_confirm_without_a_token_spends_no_attempt(self):
+        TOTPDevice.objects.create(user=self.joiner, secret=TEST_TOTP_SECRET)
+        self.post("mfa/confirm", self.proof(code="000000"))
+        self.assertEqual(TOTPDevice.objects.get().failed_attempts, 0)
+
+    def pending(self):
+        token = self.issue()
+        return token, mfa_enrollment.begin_enrollment(self.joiner, None, token, None)
+
+    def test_finishing_rechecks_the_secret(self):
+        token, device = self.pending()
+        mfa_enrollment.begin_enrollment(self.joiner, None, token, None)
+        with self.assertRaises(mfa_enrollment.CodeRefused):
+            mfa_enrollment.finish_enrollment(self.joiner, device, token, True)
+
+    def test_finishing_happens_once(self):
+        token, device = self.pending()
+        mfa_enrollment.finish_enrollment(self.joiner, device, token, True)
+        with self.assertRaises(mfa_enrollment.CodeRefused):
+            mfa_enrollment.finish_enrollment(self.joiner, device, token, False)
+
+    def test_finishing_rechecks_the_token(self):
+        token, device = self.pending()
+        MFAEnrollmentToken.objects.all().delete()
+        with self.assertRaises(mfa_enrollment.TokenRefused):
+            mfa_enrollment.finish_enrollment(self.joiner, device, token, True)
+
+    def test_a_password_reset_ends_the_token(self):
+        token = self.issue()
+        response = self.post(
+            "password-reset/confirm",
+            {
+                "uid": urlsafe_base64_encode(force_bytes(self.joiner.pk)),
+                "token": password_reset_token_generator.make_token(self.joiner),
+                "password": "An0ther-Passphrase!",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(MFAEnrollmentToken.objects.exists())
+        body = self.proof(token, password="An0ther-Passphrase!")
+        self.assertEqual(self.post("mfa/setup", body).status_code, 403)
+
+    def test_account_changes_end_the_token(self):
+        changes = {
+            "password": lambda user: user.set_password("An0ther-Passphrase!"),
+            "unusable password": lambda user: user.set_unusable_password(),
+            "deactivated": lambda user: setattr(user, "is_active", False),
+            "no longer staff": lambda user: setattr(user, "is_staff", False),
+        }
+        for name, change in changes.items():
+            with self.subTest(name):
+                user = staff(name.replace(" ", "-"))
+                self.issue(target=user)
+                change(user)
+                user.save()
+                self.assertFalse(MFAEnrollmentToken.objects.filter(user=user))
+
+    def test_signing_in_keeps_the_token(self):
+        token = self.issue()
+        self.joiner.last_login = timezone.now()
+        self.joiner.save(update_fields=["last_login"])
+        self.enroll(token)
+
+    def test_reloading_the_result_page_cannot_reset_again(self):
+        client = self.admin(self.owner)
+        url = action_url(self.joiner, "reset")
+        form = {"generation": client.get(url).context["generation"]}
+        posted = client.post(url, form)
+        self.assertEqual((posted.status_code, posted.url), (302, url))
+        token = shown_token(client.get(url))
+        self.assertNotContains(client.get(url), token)
+        self.assertNotIn(token, str(dict(client.session)))
+        self.enroll(token)
+
+        resubmitted = client.post(url, form)
+
+        self.assertContains(resubmitted, "changed since", status_code=403)
+        self.assertIsNotNone(TOTPDevice.active_for(self.joiner))
+
+    def test_the_email_has_no_link_without_a_storefront(self):
+        with override_settings(MFA_ENROLL_URL="http://localhost:3000/staff/mfa"):
+            token = self.issue()
+        self.assertNotIn("localhost", mail.outbox[-1].body)
+        self.assertIn("/api/v1/account/mfa/setup/", mail.outbox[-1].body)
+        self.assertIn(token, mail.outbox[-1].body)
+        with override_settings(MFA_ENROLL_URL="https://shop.example.com/staff/mfa"):
+            self.issue()
+        self.assertIn("https://shop.example.com/staff/mfa", mail.outbox[-1].body)
 
 
 class RecoveryCodeTests(OnboardingCase):
@@ -268,6 +373,39 @@ class RecoveryCodeTests(OnboardingCase):
         self.assertEqual(confirm.status_code, 200, confirm.data)
         self.assertEqual(self.login(self.codes[2]).status_code, 400)
 
+    def test_a_recovery_code_in_the_wrong_place_is_not_a_wrong_code(self):
+        client = APIClient()
+        client.force_authenticate(self.joiner)
+        for path in ("mfa/recovery-codes", "mfa/trust", "mfa/disable") * 2:
+            response = self.post(path, {"code": self.codes[0]}, client)
+            self.assertContains(response, "authenticator app", status_code=400)
+        self.assertEqual(TOTPDevice.objects.get().failed_attempts, 0)
+        self.assertEqual(self.login(self.codes[0]).status_code, 200)
+
+    def test_confirm_does_not_count_a_recovery_code(self):
+        client = APIClient()
+        client.force_authenticate(self.joiner)
+        self.post("mfa/setup", {"code": self.codes[0]}, client)
+        for _ in range(6):
+            response = self.post("mfa/confirm", {"code": self.codes[1]}, client)
+            self.assertContains(response, "authenticator app", status_code=400)
+        self.assertEqual(TOTPDevice.objects.get().failed_attempts, 0)
+
+    def test_the_api_key_page_does_not_count_a_recovery_code(self):
+        client = self.admin(self.joiner)
+        response = client.post(
+            "/admin/api-keys/", {"name": "x", "days": 30, "code": self.codes[0]}
+        )
+        self.assertContains(response, "authenticator app")
+        self.assertEqual(TOTPDevice.objects.get().failed_attempts, 0)
+
+    def test_sign_in_errors_say_how_to_get_back_in(self):
+        for response in (self.post("login", self.proof()), self.login("000000")):
+            self.assertContains(response, "recovery code", status_code=400)
+            self.assertContains(response, "enroll_superuser_mfa", status_code=400)
+        page = Client().get("/admin/login/")
+        self.assertContains(page, "ask an administrator to reset")
+
     def test_only_a_totp_code_regenerates(self):
         client = APIClient()
         client.force_authenticate(self.joiner)
@@ -281,6 +419,93 @@ class RecoveryCodeTests(OnboardingCase):
         self.assertEqual(self.login(self.codes[0]).status_code, 400)
         fresh = response.data["recovery_codes"][0]
         self.assertEqual(self.login(fresh).status_code, 200)
+
+
+class SessionTests(OnboardingCase):
+    """What a change of authenticator leaves signed in."""
+
+    def setUp(self):
+        super().setUp()
+        self.codes = self.enroll(self.issue())
+
+    def sign_in(self, code):
+        client = APIClient()
+        response = self.post("login", self.proof(totp=code), client)
+        self.assertEqual(response.status_code, 200, response.data)
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+        return client
+
+    def refresh(self, client):
+        client.credentials()
+        response = self.post("token/refresh", {}, client)
+        if response.status_code == 200:
+            client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+        return response.status_code
+
+    def replace(self, client, code):
+        setup = self.post("mfa/setup", {"code": code}, client)
+        self.assertEqual(setup.status_code, 200, setup.data)
+        secret = setup.data["secret"]
+        confirm = self.post("mfa/confirm", {"code": code_now(secret)}, client)
+        self.assertEqual(confirm.status_code, 200, confirm.data)
+        self.assertNotIn("refresh", confirm.data)
+        return secret, confirm.data["recovery_codes"]
+
+    def test_replacing_the_device_ends_the_other_sessions(self):
+        mine, other = self.sign_in(self.codes[0]), self.sign_in(self.codes[1])
+        browser = self.admin(self.joiner)
+
+        _, codes = self.replace(mine, self.codes[2])
+
+        self.assertEqual(browser.get("/admin/").status_code, 302)
+        self.assertEqual(self.refresh(mine), 200)
+        # A later rotation is pending: only the session that may can restart it.
+        self.assertEqual(
+            self.post("mfa/setup", {"code": codes[0]}, mine).status_code, 200
+        )
+        self.assertEqual(self.post("mfa/setup", {}, other).status_code, 403)
+        self.assertEqual(self.post("mfa/setup", {}, mine).status_code, 200)
+        self.assertEqual(self.refresh(other), 401)
+
+    def test_disabling_ends_the_other_sessions_and_keeps_this_one(self):
+        mine, other = self.sign_in(self.codes[0]), self.sign_in(self.codes[1])
+        TOTPDevice.objects.update(last_used_counter=None)
+        code = code_now(TOTPDevice.objects.get().secret)
+
+        response = self.post("mfa/disable", {"code": code}, mine)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.post("mfa/setup", {}, other).status_code, 403)
+        self.assertEqual(self.refresh(other), 401)
+        self.assertEqual(self.refresh(mine), 200)
+        self.assertEqual(self.post("mfa/setup", {}, mine).status_code, 200)
+
+    def test_the_browser_that_replaced_the_device_stays_signed_in(self):
+        browser = self.sign_in(self.codes[0])
+        browser.force_login(self.joiner)
+        self.replace(browser, self.codes[1])
+        browser.credentials()
+        self.assertEqual(browser.get("/admin/").status_code, 200)
+
+    def test_a_session_from_before_the_upgrade_lasts_until_a_reset(self):
+        # As the upgrade finds it: no generation row, nothing in the session.
+        FactorGeneration.objects.all().delete()
+        browser = self.admin(self.joiner)
+        session = browser.session
+        del session["mfa_generation"]
+        session.save()
+        self.assertEqual(browser.get("/admin/").status_code, 200)
+
+        self.issue(action="reset")
+
+        self.assertEqual(browser.get("/admin/").status_code, 302)
+
+    def test_a_reset_reads_no_sessions(self):
+        with CaptureQueriesContext(connection) as queries:
+            mfa_enrollment.reset_mfa(
+                self.owner, self.joiner, FactorGeneration.of(self.joiner)
+            )
+        self.assertFalse([q for q in queries if "django_session" in q["sql"]])
 
 
 class ResetTests(OnboardingCase):
@@ -338,6 +563,31 @@ class ResetTests(OnboardingCase):
                     self.assertIn(response.status_code, (403, 404))
                 self.assertTrue(TOTPDevice.objects.filter(pk=enrolled_before.pk))
                 self.assertFalse(MFAEnrollmentToken.objects.exists())
+
+    def test_rights_the_actor_lacks_are_compared_beyond_roles(self):
+        extra = Permission.objects.get(codename="delete_session")
+        self.joiner.user_permissions.add(extra)
+        boss = staff("boss", ROLE_ADMIN)
+        for action in ("reset", "enrollment-token"):
+            _, response = self.act(action, actor=boss)
+            self.assertContains(
+                response, "administrator who holds their roles", status_code=403
+            )
+        self.assertFalse(MFAEnrollmentToken.objects.exists())
+
+    def test_the_service_refuses_without_the_admin_page_in_front(self):
+        inactive = staff("gone")
+        inactive.is_active = False
+        inactive.save()
+        cases = [
+            (self.owner, inactive, "does not use MFA"),
+            (staff("clerk"), self.joiner, "can manage staff"),
+        ]
+        for actor, target, reason in cases:
+            for perform in (mfa_enrollment.issue_token, mfa_enrollment.reset_mfa):
+                with self.assertRaisesMessage(mfa_enrollment.Refused, reason):
+                    perform(actor, target, 0)
+        self.assertFalse(MFAEnrollmentToken.objects.exists())
 
     def test_erasing_an_account_drops_its_recovery_material(self):
         self.enroll(self.issue())
@@ -445,6 +695,20 @@ class ConcurrencyTests(FrozenClock, TransactionTestCase):
         devices = self.race(begin, begin)
         stored = TOTPDevice.objects.get().secret
         self.assertEqual(sum(device.secret == stored for device in devices), 1)
+
+    def test_one_page_resets_once(self):
+        enrolled(self.user)
+        owner = superuser()
+
+        def reset():
+            try:
+                return mfa_enrollment.reset_mfa(owner, self.user, 0)
+            except mfa_enrollment.Refused:
+                return None
+
+        results = self.race(reset, reset)
+        self.assertEqual(results.count(None), 1)
+        self.assertEqual(FactorGeneration.of(self.user), 1)
 
     def test_a_recovery_code_is_spent_once(self):
         pk = enrolled(self.user).pk

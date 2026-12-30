@@ -58,6 +58,36 @@ class MFAEnrollmentToken(models.Model):
         ).exists()
 
 
+class FactorGeneration(models.Model):
+    """How many times a user's authenticator was enrolled, disabled or reset.
+
+    A sign-in remembers the number it was made under. No row means zero, and the
+    row outlives the device so that a reset still counts.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="factor_generation",
+    )
+    number = models.PositiveIntegerField(default=0)
+
+    def __str__(self):
+        return f"Factor generation {self.number} for {self.user}"
+
+    @classmethod
+    def of(cls, user):
+        return (
+            cls.objects.filter(user=user).values_list("number", flat=True).first() or 0
+        )
+
+    @classmethod
+    def bump(cls, user):
+        cls.objects.get_or_create(user=user)
+        cls.objects.filter(user=user).update(number=models.F("number") + 1)
+
+
 class RecoveryCode(models.Model):
     """A single-use stand-in for the TOTP code. Spending one deletes it."""
 
@@ -79,9 +109,17 @@ class RecoveryCode(models.Model):
         return f"Recovery code for {self.user}"
 
     @staticmethod
-    def digest_of(code):
+    def _normalised(code):
         """Case, spaces and dashes are forgiven: people type these by hand."""
-        return secret_digest(re.sub(r"[\s-]", "", str(code)).lower())
+        return re.sub(r"[\s-]", "", str(code)).lower()
+
+    @classmethod
+    def digest_of(cls, code):
+        return secret_digest(cls._normalised(code))
+
+    @classmethod
+    def looks_like(cls, code):
+        return re.fullmatch(r"[0-9a-f]{20}", cls._normalised(code)) is not None
 
     @classmethod
     def spend(cls, user, code):

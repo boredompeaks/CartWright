@@ -2,7 +2,7 @@ Hello {{ username }},
 
 An administrator has asked you to set up multi-factor authentication for your staff account.
 
-Open {{ enroll_url }} and enter your username, your password and this enrollment token:
+{% if enroll_url %}Open {{ enroll_url }} and enter your username, your password and this enrollment token:{% else %}Send your username, your password and this enrollment token (as enrollment_token) to POST /api/v1/account/mfa/setup/ on the store's API, then confirm with a code at /api/v1/account/mfa/confirm/:{% endif %}
 
 {{ token|safe }}
 

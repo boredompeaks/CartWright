@@ -14,7 +14,7 @@ from rest_framework.request import Request
 from common.models import AuditEvent
 from orders.locking import lock_user
 
-from .models import ApiKey, TOTPDevice
+from .models import ApiKey, MFAEnrollmentToken, TOTPDevice
 
 # Fixed marker so secret scanners (and our own error scrubber) can find a leak.
 KEY_MARKER = "cwk_"
@@ -127,7 +127,7 @@ def revoke_keys_before_user_save(
     ends = not instance._state.adding and _save_ends_keys(instance, update_fields)
     instance._ends_api_keys = ends
     if ends:
-        revoke_user_keys(instance)
+        _end_issued_credentials(instance)
 
 
 def revoke_keys_after_user_save(
@@ -135,7 +135,12 @@ def revoke_keys_after_user_save(
 ) -> None:
     """Again after it, for a key created before the row lock was held."""
     if getattr(instance, "_ends_api_keys", False):
-        revoke_user_keys(instance)
+        _end_issued_credentials(instance)
+
+
+def _end_issued_credentials(user: User) -> None:
+    revoke_user_keys(user)
+    MFAEnrollmentToken.objects.filter(user=user).delete()
 
 
 def revoke_keys_before_factor_save(

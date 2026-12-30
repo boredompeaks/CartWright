@@ -3,6 +3,7 @@
 import logging
 import secrets
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.db import transaction
@@ -21,7 +22,13 @@ from common.roles import STAFF_ROLES
 from orders.locking import lock_user
 
 from .api_keys import revoke_user_keys
-from .models import MFAEnrollmentToken, RecoveryCode, TOTPDevice, secret_digest
+from .models import (
+    FactorGeneration,
+    MFAEnrollmentToken,
+    RecoveryCode,
+    TOTPDevice,
+    secret_digest,
+)
 from .sessions import end_user_sessions
 
 logger = logging.getLogger(__name__)
@@ -74,7 +81,10 @@ def refusal_to_manage(actor, target):
             "and give it a staff role first."
         )
     if not actor.is_superuser and _outranks(target, actor):
-        return "This account has rights you don't have. Ask a superuser."
+        return (
+            "This account has rights you don't have. Ask an administrator who holds "
+            "their roles, or a superuser."
+        )
     return None
 
 
@@ -85,29 +95,35 @@ def _outranks(target, actor):
     )
 
 
-def _lock_manageable(actor, target):
+def _lock_manageable(actor, target, generation):
+    """``generation`` is the one the actor was looking at when they asked."""
     target = lock_user(target)
     refusal = refusal_to_manage(actor, target)
     if refusal:
         raise Refused(refusal)
+    if str(FactorGeneration.of(target)) != str(generation):
+        raise Refused(
+            "Their two-factor setup changed since this page was opened, so nothing "
+            "was done. Open it again if you still want to."
+        )
     return target
 
 
 @sensitive_variables("token")
-def issue_token(actor, target):
+def issue_token(actor, target, generation):
     """A new token for a staff member with no device; the old one dies."""
     with transaction.atomic():
-        target = _lock_manageable(actor, target)
+        target = _lock_manageable(actor, target, generation)
         if TOTPDevice.active_for(target) is not None:
             raise Refused("They already have a device. Use Reset MFA instead.")
         return _mint_token(actor, target)
 
 
 @sensitive_variables("token")
-def reset_mfa(actor, target):
+def reset_mfa(actor, target, generation):
     """End everything the old factor vouched for, and issue a new token."""
     with transaction.atomic():
-        target = _lock_manageable(actor, target)
+        target = _lock_manageable(actor, target, generation)
         end_access(target)
         _audit("auth.mfa_reset", actor, target)
         return _mint_token(actor, target)
@@ -148,6 +164,12 @@ def _audit(event_type, actor, target):
     )
 
 
+def storefront_enroll_url():
+    """The enrollment page, or "" when a recipient could not open it."""
+    url = settings.MFA_ENROLL_URL
+    return "" if urlsplit(url).hostname in (None, "localhost", "127.0.0.1") else url
+
+
 @sensitive_variables("token")
 def send_token_email(user, token):
     """False when nothing was sent; the caller still shows the token once."""
@@ -159,7 +181,7 @@ def send_token_email(user, token):
             {
                 "username": user.get_username(),
                 "token": token,
-                "enroll_url": settings.MFA_ENROLL_URL,
+                "enroll_url": storefront_enroll_url(),
                 "hours": int(TOKEN_LIFETIME.total_seconds() // 3600),
             },
             "Set up your staff sign-in",
@@ -173,12 +195,12 @@ def send_token_email(user, token):
 
 
 @sensitive_variables("token")
-def begin_enrollment(user, current, token, session_device_id):
+def begin_enrollment(user, current, token, session_generation):
     """A fresh, not yet enabled secret for ``user``.
 
     ``current`` is the device as the caller saw it; when it was enabled the
     caller has already spent a code on it. Otherwise the caller needs a live
-    token, unless their session was signed in with this very device record.
+    token, unless their session signed in under the current factor generation.
     """
     with transaction.atomic():
         user = lock_user(user)
@@ -189,7 +211,7 @@ def begin_enrollment(user, current, token, session_device_id):
         elif device is not None and device.enabled:
             raise AlreadyEnrolled
         elif not (
-            (device is not None and device.pk == session_device_id)
+            (device is not None and session_generation == FactorGeneration.of(user))
             or MFAEnrollmentToken.is_live(user, token)
         ):
             raise TokenRefused
@@ -224,6 +246,7 @@ def finish_enrollment(user, device, token, token_required):
         row.enabled = True
         row.save(update_fields=["confirmed_at", "enabled"])
         MFAEnrollmentToken.objects.filter(user=user).delete()
+        end_user_sessions(user)
         codes = replace_recovery_codes(user)
         AuditEvent.record("auth.mfa_enrolled", actor=user)
     return codes

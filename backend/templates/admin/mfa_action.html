@@ -10,12 +10,13 @@
     <p><code>{{ token }}</code></p>
     <p>
       {% if emailed %}It was also emailed to them.{% else %}No email was sent, so give it to them yourself.{% endif %}
-      They enter it with their username and password at <a href="{{ mfa_enroll_url }}">{{ mfa_enroll_url }}</a>.
+      {% if enroll_url %}They enter it with their username and password at <a href="{{ enroll_url }}">{{ enroll_url }}</a>.{% else %}They send it as <code>enrollment_token</code>, with their username and password, to <code>/api/v1/account/mfa/setup/</code>.{% endif %}
     </p>
   {% else %}
     <p>{{ warning }}</p>
     <form method="post">
       {% csrf_token %}
+      <input type="hidden" name="generation" value="{{ generation }}" />
       <div class="submit-row">
         <input type="submit" class="default" value="{{ title }}" />
       </div>

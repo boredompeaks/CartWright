@@ -102,18 +102,39 @@ The last reply carries `access`, the Bearer token for staff calls. Each code
 works once.
 
 `confirm` returns eight `recovery_codes`, shown only then. Keep them: each one
-works once in `totp` at sign-in. Replace them with
-`POST $API/account/mfa/recovery-codes/` and a current app code.
+works once in `totp` at sign-in.
 
-**Lost phone:**
+**Lost phone, with a recovery code.** Sign in with one code, then enroll the new
+phone with another:
 
-- With a recovery code: sign in with it, then call `mfa/setup/` with another
-  recovery code as `code`, and `mfa/confirm/` with the new app's code.
-- Without one: another admin opens your user page and chooses "Reset MFA". This
+```bash
+curl -s -X POST $API/account/login/ -c jar -H 'Content-Type: application/json' -d '{"username":"<username>","password":"<password>","totp":"<recovery code 1>"}'
+AUTH="Authorization: Bearer <access from that reply>"
+curl -s -X POST $API/account/mfa/setup/ -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<recovery code 2>"}'
+# add the new "secret" to the app, then send its current code
+curl -s -X POST $API/account/mfa/confirm/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
+```
+
+`confirm` returns eight new codes and signs out your other sessions. Keeping the
+cookie jar keeps this one signed in.
+
+**New recovery codes** need a code from the app, not a recovery code:
+
+```bash
+curl -s -X POST $API/account/mfa/recovery-codes/ -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
+```
+
+**Lost phone, no recovery code:**
+
+- Staff: an administrator opens your user page and chooses "Reset MFA". This
   signs you out, revokes your API keys and issues a new enrollment token. An
-  admin cannot reset themselves, a superuser, or anyone with rights they lack.
+  administrator cannot reset themselves, a superuser, or anyone with rights they
+  lack, and a `superadmin` role cannot issue tokens for roles it cannot grant.
   Access tokens already issued run out within 15 minutes.
 - Superuser: `manage.py enroll_superuser_mfa <username> --reset`.
+
+A changed password, a deactivation or removing "Staff status" ends an unused
+enrollment token; issue a new one.
 
 ### Staff roles and variant stock
 

@@ -77,6 +77,17 @@ export function enrollmentConfirmRequest(
   };
 }
 
+export const RECOVERY_CODES_FILENAME = "recovery-codes.txt";
+
+/** One code per line, so the list survives a paste into a password manager. */
+export function recoveryCodesText(codes: string[]): string {
+  return `${codes.join("\n")}\n`;
+}
+
+export function recoveryCodesHref(codes: string[]): string {
+  return `data:text/plain;charset=utf-8,${encodeURIComponent(recoveryCodesText(codes))}`;
+}
+
 /** Digits only, spaces dropped — what the authenticator app displays. */
 export function normalizeCode(code: string | undefined): string {
   return (code ?? "").replace(/\s+/g, "");

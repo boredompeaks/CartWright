@@ -19,7 +19,8 @@ from accounts.api_keys import (
     may_hold_keys,
     revoke_key,
 )
-from accounts.models import ApiKey, TOTPDevice
+from accounts.mfa_messages import MFA_APP_CODE_NEEDED
+from accounts.models import ApiKey, RecoveryCode, TOTPDevice
 from common.onboarding import staff_only
 from common.permissions import user_has_capability
 
@@ -53,7 +54,11 @@ def _visible_keys(user):
 @sensitive_variables("secret")
 def _issue(request, form, device):
     """The new secret, or None with the reason added to ``form``."""
-    if device.consume_code(form.cleaned_data["code"]) is None:
+    code = form.cleaned_data["code"]
+    if RecoveryCode.looks_like(code):
+        form.add_error("code", MFA_APP_CODE_NEEDED)
+        return None
+    if device.consume_code(code) is None:
         form.add_error("code", "That code is not valid. Wait for the next one.")
         return None
     try:

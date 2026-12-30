@@ -8,6 +8,9 @@ import {
   enrollmentSetupRequest,
   isPlausibleCode,
   qrImageSource,
+  recoveryCodesHref,
+  recoveryCodesText,
+  RECOVERY_CODES_FILENAME,
   type MfaRequest,
   type MfaSetup,
 } from "@/lib/mfa";
@@ -31,6 +34,8 @@ export default function MfaEnrollForm() {
   const [phase, setPhase] = useState<Phase>({ kind: "credentials" });
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [saved, setSaved] = useState(false);
 
   const message = (err: unknown, fallback: string) =>
     err instanceof ApiError
@@ -84,6 +89,15 @@ export default function MfaEnrollForm() {
     }
   };
 
+  const onCopy = async (codes: string[]) => {
+    try {
+      await navigator.clipboard.writeText(recoveryCodesText(codes));
+      setCopied(true);
+    } catch {
+      setError("Copying was blocked. Download the file instead.");
+    }
+  };
+
   if (phase.kind === "enabled") {
     return (
       <div className="space-y-4" role="status">
@@ -103,13 +117,44 @@ export default function MfaEnrollForm() {
               </li>
             ))}
           </ul>
+          <div className="mt-4 flex gap-4">
+            <button
+              type="button"
+              onClick={() => onCopy(phase.recoveryCodes)}
+              className="underline underline-offset-4 hover:text-bronze"
+            >
+              {copied ? "Copied" : "Copy codes"}
+            </button>
+            <a
+              href={recoveryCodesHref(phase.recoveryCodes)}
+              download={RECOVERY_CODES_FILENAME}
+              className="underline underline-offset-4 hover:text-bronze"
+            >
+              Download codes
+            </a>
+          </div>
         </div>
-        <Link
-          href="/staff/login"
-          className="underline underline-offset-4 transition-colors hover:text-bronze"
-        >
-          Continue to staff sign in
-        </Link>
+        {error && (
+          <p role="alert" className="text-sm text-bronze">
+            {error}
+          </p>
+        )}
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={saved}
+            onChange={(e) => setSaved(e.target.checked)}
+          />
+          I have saved these codes somewhere safe.
+        </label>
+        {saved && (
+          <Link
+            href="/staff/login"
+            className="underline underline-offset-4 transition-colors hover:text-bronze"
+          >
+            Continue to staff sign in
+          </Link>
+        )}
       </div>
     );
   }

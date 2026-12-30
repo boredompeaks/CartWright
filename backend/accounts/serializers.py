@@ -10,11 +10,11 @@ from common.permissions import requires_mfa
 from products.serializers import ProductSerializer
 
 from . import mfa_trust
+from .mfa_messages import MFA_SIGN_IN_CODE_INVALID, MFA_SIGN_IN_CODE_REQUIRED
 from .models import (
-    MFA_CODE_INVALID,
-    MFA_CODE_REQUIRED,
     MFA_ENROLLMENT_REQUIRED,
     Address,
+    FactorGeneration,
     PendingEmailVerification,
     TOTPDevice,
     WishlistItem,
@@ -104,9 +104,8 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     def get_token(cls, user):
         # Only reaches a caller whose validate() below accepted the factor.
         token = super().get_token(user)
-        device = TOTPDevice.active_for(user) if requires_mfa(user) else None
-        if device is not None:
-            token["mfa_device"] = device.pk
+        if requires_mfa(user):
+            token["mfa_generation"] = FactorGeneration.of(user)
         return token
 
     def validate(self, attrs):
@@ -120,9 +119,13 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
             ):
                 code = attrs.get("totp")
                 if not code:
-                    raise serializers.ValidationError({"totp": [MFA_CODE_REQUIRED]})
+                    raise serializers.ValidationError(
+                        {"totp": [MFA_SIGN_IN_CODE_REQUIRED]}
+                    )
                 if device.consume_code(code, allow_recovery=True) is None:
-                    raise serializers.ValidationError({"totp": [MFA_CODE_INVALID]})
+                    raise serializers.ValidationError(
+                        {"totp": [MFA_SIGN_IN_CODE_INVALID]}
+                    )
         return data
 
 

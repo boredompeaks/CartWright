@@ -7,6 +7,8 @@ import {
   loginEndpoint,
   normalizeCode,
   qrImageSource,
+  recoveryCodesHref,
+  recoveryCodesText,
   QR_DATA_URI_PREFIX,
   MFA_CONFIRM_PATH,
   MFA_SETUP_PATH,
@@ -58,6 +60,18 @@ describe("enrollment steps (SPEC-20-13 reach)", () => {
   it("a confirmation without a code still sends the key (server refuses it)", () => {
     // Fail-fast lives in the form; the server is the authority on codes.
     expect(enrollmentConfirmRequest(CREDS, "").body.code).toBe("");
+  });
+});
+
+describe("saving recovery codes", () => {
+  const CODES = ["aaaaa-11111-bbbbb-22222", "ccccc-33333-ddddd-44444"];
+  const TEXT = "aaaaa-11111-bbbbb-22222\nccccc-33333-ddddd-44444\n";
+
+  it("copies and downloads every code, one per line", () => {
+    expect(recoveryCodesText(CODES)).toBe(TEXT);
+    const href = recoveryCodesHref(CODES);
+    expect(href.startsWith("data:text/plain;charset=utf-8,")).toBe(true);
+    expect(decodeURIComponent(href.split(",")[1])).toBe(TEXT);
   });
 });
 

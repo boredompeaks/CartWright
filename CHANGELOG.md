@@ -20,6 +20,8 @@ All notable changes to Cartwright are recorded here. The format follows
   `mfa/confirm/`, replaced at `mfa/recovery-codes/`), "Reset MFA" in the admin,
   and `enroll_superuser_mfa --reset`. Already-enrolled staff can create recovery
   codes with a current code.
+- Replacing, disabling or resetting an authenticator signs out the account's
+  other sessions. Changing the password ends an unused enrollment token.
 
 ## [1.0.0] - 2026-12-29
 

@@ -3,7 +3,7 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
-from django.contrib.auth import authenticate
+from django.contrib.auth import SESSION_KEY, authenticate
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
@@ -48,14 +48,17 @@ from common.models import AuditEvent
 from common.permissions import requires_mfa
 from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
+from orders.locking import lock_user
 from products.models import Product, ProductImage, ProductVariant
 
 from . import mfa_enrollment, mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
+from .mfa_messages import MFA_APP_CODE_NEEDED
 from .models import (
     MFA_CODE_INVALID,
     MFA_ENROLLMENT_REQUIRED,
     Address,
+    FactorGeneration,
     MFAEnrollmentToken,
     RecoveryCode,
     TOTPDevice,
@@ -74,7 +77,11 @@ from .services import (
     UnsafeErasureReason,
     erase_account,
 )
-from .sessions import blacklist_user_refresh_tokens
+from .sessions import (
+    GENERATION_SESSION_KEY,
+    blacklist_user_refresh_tokens,
+    end_user_sessions,
+)
 from .tokens import (
     email_verification_token_generator,
     password_reset_token_generator,
@@ -328,7 +335,6 @@ class AccountEraseView(_SelfServiceAccountView):
                 )
                 TOTPDevice.objects.filter(user_id=request.user.pk).delete()
                 RecoveryCode.objects.filter(user_id=request.user.pk).delete()
-                MFAEnrollmentToken.objects.filter(user_id=request.user.pk).delete()
         except AccountAlreadyErased:
             return Response(
                 {"error": _ERASURE_REFUSED}, status=status.HTTP_409_CONFLICT
@@ -1403,10 +1409,42 @@ def _enrollment_refusal(refused):
     return _refusal(mfa_enrollment.ALREADY_ENROLLED)
 
 
-def _session_device_id(request):
+def _session_generation(request):
     # Set only on tokens issued after this session passed the factor.
     claims = request.auth if request.user.is_authenticated else None
-    return claims.get("mfa_device") if hasattr(claims, "get") else None
+    return claims.get("mfa_generation") if hasattr(claims, "get") else None
+
+
+def _app_code_refusal(code):
+    """A recovery code is not a guess at the app code, so it must not count."""
+    if code is None or not RecoveryCode.looks_like(code):
+        return None
+    return Response({"code": [MFA_APP_CODE_NEEDED]}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _keep_signed_in(request, user):
+    """Call before the factor changes, and the result on the response after it.
+
+    The change ends every sign-in; this carries the caller's own one over.
+    """
+    own_session = request.session.get(SESSION_KEY) == str(user.pk)
+    try:
+        raw = request.COOKIES.get(settings.JWT_REFRESH_COOKIE_NAME)
+        claimed = RefreshToken(raw)[jwt_api_settings.USER_ID_CLAIM] if raw else None
+    except (TokenError, KeyError):
+        claimed = None
+    own_refresh = str(claimed) == str(user.pk)
+
+    def carry(response):
+        if own_session:
+            request.session[GENERATION_SESSION_KEY] = FactorGeneration.of(user)
+        if own_refresh:
+            token = MFATokenObtainPairSerializer.get_token(user)
+            response.data["refresh"] = str(token)
+            _set_refresh_cookie(response)
+        return response
+
+    return carry
 
 
 class MFAStatusView(APIView):
@@ -1483,7 +1521,7 @@ class MFASetupView(APIView):
                 user,
                 current,
                 _body_value(request, "enrollment_token"),
-                _session_device_id(request),
+                _session_generation(request),
             )
         except mfa_enrollment.Refused as refused:
             return _enrollment_refusal(refused)
@@ -1554,17 +1592,24 @@ class MFAConfirmView(APIView):
                 {"code": ["No pending MFA enrollment. Request a setup first."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if device.consume_code(_body_value(request, "code")) is None:
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
+        carry = _keep_signed_in(request, user)
         try:
-            codes = mfa_enrollment.finish_enrollment(
-                user, device, token, token_required
-            )
+            # One transaction: a reset cannot slip between the change and the
+            # reissued sign-in, and be outlived by it.
+            with transaction.atomic():
+                codes = mfa_enrollment.finish_enrollment(
+                    user, device, token, token_required
+                )
+                return carry(Response({"enabled": True, "recovery_codes": codes}))
         except mfa_enrollment.Refused as refused:
             return _enrollment_refusal(refused)
-        return Response({"enabled": True, "recovery_codes": codes})
 
 
 class MFADisableView(APIView):
@@ -1598,16 +1643,22 @@ class MFADisableView(APIView):
                 {"code": ["Multi-factor authentication is not enabled."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if device.consume_code(_body_value(request, "code")) is None:
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
+        carry = _keep_signed_in(request, request.user)
         with transaction.atomic():
+            user = lock_user(request.user)
             device.enabled = False
             # Disabled factor has nothing to trust, so clear the trusted TTL.
             device.trusted_until = None
             device.save(update_fields=["enabled", "trusted_until"])
-        return Response({"enabled": False})
+            end_user_sessions(user)
+            return carry(Response({"enabled": False}))
 
 
 class MFARecoveryCodesView(APIView):
@@ -1644,7 +1695,10 @@ class MFARecoveryCodesView(APIView):
                 {"code": ["Multi-factor authentication is not enabled."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if device.consume_code(_body_value(request, "code")) is None:
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
@@ -1699,7 +1753,10 @@ class MFATrustDeviceView(APIView):
                 {"code": ["Multi-factor authentication is not enabled."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if device.consume_code(_body_value(request, "code")) is None:
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
