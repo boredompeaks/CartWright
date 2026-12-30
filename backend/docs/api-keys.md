@@ -45,8 +45,9 @@ Keys work only on these routes under `/api/v1`. Everywhere else, including
 
 Every write made with a key (product create, update and delete, stock
 adjustment, bulk stock and price, fulfil, cancel, refund) requires an
-`Idempotency-Key` header (at most 128 characters), one value per intended
-action.
+`Idempotency-Key` header, one value per intended action: at most 128 characters
+from `A-Z a-z 0-9 . _ : -`. Signed-in (JWT) callers may send it on the same
+routes and get the same protection.
 
 - Retry with the same value and body: the first answer comes back and nothing
   happens twice. Uploaded files are compared by content.
@@ -60,8 +61,20 @@ action.
 Answers are those of the original call; read the resource again for its current
 state.
 
-Refunds keep their own rule: the value belongs to the refund it produced, for as
-long as the refund exists. Resending it with another amount is refused (`409`).
+Refunds keep their own rule, for every caller: the value belongs to the refund
+it produced, for as long as the refund exists. Resending it with another amount
+or reason is refused (`409`).
+
+Fulfil takes `{"to_status": "shipped"}`, the step you mean, and requires it from
+a key. Anything but the order's next step is a `409` that changes nothing, so a
+retry under a new value cannot ship and then deliver.
+
+### Trying a bulk write first
+
+`bulk-price` and `bulk-stock` accept `?dry_run=true`: the same checks and
+permissions, `preview` with each item's current and resulting value, and nothing
+written or audited. It needs no `Idempotency-Key`. Prices and stock can still
+change before the real call.
 
 ### Errors and limits
 

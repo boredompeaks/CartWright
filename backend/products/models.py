@@ -143,6 +143,21 @@ def _adjusted_stock(model, label, stock, delta):
     return new_stock
 
 
+def _planned_level(index, product, variant, delta, variants):
+    """``(target, resulting stock)`` of one batch item, or its refusal."""
+    try:
+        _check_ledger_range(product.name, delta)
+        target = _adjustment_target(product.name, variants, variant)
+        if target is None:
+            return None, _adjusted_stock(
+                type(product), product.name, product.stock, delta
+            )
+        label = f"{product.name} ({target.name})"
+        return target, _adjusted_stock(type(target), label, target.stock, delta)
+    except ValueError as error:
+        raise StockAdjustmentRefused(index, str(error)) from None
+
+
 def _stock_crossing(variants, target, stock, delta):
     """1 if the product came back into stock, -1 if it sold out, else 0.
 
@@ -566,6 +581,24 @@ class Product(models.Model):
                 self._rearm_restock_notifications(locked)
             return movement
 
+    @staticmethod
+    def preview_bulk_adjust(items, variants_by_product):
+        """What :meth:`bulk_adjust_stock` would do, under the same refusals."""
+        levels = []
+        for index, (product, variant, delta, _reason, _note) in enumerate(items):
+            variants = variants_by_product.get(product.pk, [])
+            target, resulting = _planned_level(index, product, variant, delta, variants)
+            levels.append(
+                {
+                    "product_id": product.pk,
+                    "variant_id": target.pk if target is not None else None,
+                    "delta": delta,
+                    "current_stock": (target or product).stock,
+                    "resulting_stock": resulting,
+                }
+            )
+        return levels
+
     @classmethod
     def bulk_adjust_stock(cls, user, items, variants_by_product):
         """``adjust_stock`` for many rows, validated in memory and written set-wise.
@@ -582,22 +615,16 @@ class Product(models.Model):
         restocked, sold_out = [], []
         for index, (product, variant, delta, reason, note) in enumerate(items):
             variants = variants_by_product.get(product.pk, [])
-            try:
-                _check_ledger_range(product.name, delta)
-                target = _adjustment_target(product.name, variants, variant)
-                if target is None:
-                    row = product
-                    label = product.name
-                    legacy.append(product)
-                else:
-                    row = target
-                    label = f"{product.name} ({target.name})"
-                    variant_rows.append(target)
-                    if not target.is_active:
-                        inactive_ids.add(product.pk)
-                row.stock = _adjusted_stock(type(row), label, row.stock, delta)
-            except ValueError as error:
-                raise StockAdjustmentRefused(index, str(error)) from None
+            target, resulting = _planned_level(index, product, variant, delta, variants)
+            if target is None:
+                row = product
+                legacy.append(product)
+            else:
+                row = target
+                variant_rows.append(target)
+                if not target.is_active:
+                    inactive_ids.add(product.pk)
+            row.stock = resulting
             movements.append(
                 StockMovement(
                     product=product,

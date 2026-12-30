@@ -942,6 +942,39 @@ class AdminDecisionTests(RefundRequestTestCase):
         self.assertEqual(order.payment_status, "captured")
         self.assertIsNone(order.refunded_at)
 
+    def test_approving_again_after_the_money_moved_records_the_decision(self):
+        # The refund settled and its approval was lost. The recomputed amount is
+        # now what is left (nothing for a whole order) and the note is new.
+        line_only, _, _ = self.order_with_two_lines()
+        whole = self.order
+        whole.razorpay_payment_id = "pay_WHOLE"
+        whole.save(update_fields=["razorpay_payment_id"])
+        item_request = RefundRequest.objects.create(
+            order=line_only,
+            requester=self.buyer,
+            reason="One item damaged.",
+            items=[line_only.items.first().pk],
+        )
+        client = self.gateway()
+        client.refund.create.side_effect = [{"id": "rfnd_A"}, {"id": "rfnd_B"}]
+        for record, order in ((self.request_record, whole), (item_request, line_only)):
+            with self.subTest(order=order.order_number):
+                self.post_action("approve_requests", [record], note="First note")
+                paid = Refund.refunded_total(order)
+                RefundRequest.objects.filter(pk=record.pk).update(
+                    status=RefundRequest.Status.PENDING,
+                    decided_by=None,
+                    decided_at=None,
+                )
+
+                self.post_action("approve_requests", [record], note="Second note")
+
+                record.refresh_from_db()
+                self.assertEqual(record.status, RefundRequest.Status.APPROVED)
+                self.assertEqual(Refund.refunded_total(order), paid)
+                self.assertEqual(Refund.objects.filter(order=order).count(), 1)
+        self.assertEqual(client.refund.create.call_count, 2)
+
     def test_an_unconfirmed_replay_does_not_mark_the_request_approved(self):
         self.request_record.items = [self.line.id]
         self.request_record.save(update_fields=["items"])

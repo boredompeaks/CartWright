@@ -28,6 +28,7 @@ from django.utils import timezone
 from orders import held_auto_refund, held_refund_worker, lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
+    _reserve_held_intent,
     auto_refund_held_capture,
     reconcile_held_capture_refunds,
     reconcile_held_intent,
@@ -384,10 +385,12 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(Refund.objects.count(), 1)
         self._drain(order.pk)
         # Duplicate emit + replayed task after settle: still one create.
-        with self._capture_enqueue():
-            with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
-                auto_refund_held_capture(_event(order.pk))
-        self._drain(order.pk)
+        with self.assertNoLogs("orders.held_auto_refund", level="CRITICAL"):
+            with self._capture_enqueue():
+                with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+                    auto_refund_held_capture(_event(order.pk))
+            self._drain(order.pk)
+        self.assertTrue(_reserve_held_intent(order.pk, "pay_TEST9").replayed)
         self.assertEqual(client_mock.refund.create.call_count, 1)
         self.assertEqual(Refund.objects.count(), 1)
         order.refresh_from_db()

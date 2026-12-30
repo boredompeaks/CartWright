@@ -15,6 +15,7 @@ from rest_framework.exceptions import AuthenticationFailed, Throttled
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.settings import api_settings
 
+from common.dry_run import is_dry_run
 from common.throttling import FailureThrottle
 
 from .api_keys import LAST_USED_GRANULARITY, key_digest, may_hold_keys, record_use
@@ -126,7 +127,11 @@ def accepts_api_key(view):
 
     @wraps(view)
     def handler(request, *args, **kwargs):
-        if isinstance(request.auth, ApiKey) and request.method not in SAFE_METHODS:
+        if (
+            isinstance(request.auth, ApiKey)
+            and request.method not in SAFE_METHODS
+            and not is_dry_run(view, request)
+        ):
             record_use(request)
         return view(request, *args, **kwargs)
 

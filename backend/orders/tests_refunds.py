@@ -1568,6 +1568,29 @@ class RefundReplayTests(RefundTestBase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertEqual(Refund.refunded_total(order), Decimal("300.00"))
 
+    def test_a_settled_key_refuses_another_amount_or_reason(self):
+        order = self.captured_order()
+        client = self.gateway()
+
+        def refund(**body):
+            return self.client.post(
+                self.REFUND_PATH.format(order_id=order.id),
+                {"reason": "Damaged in transit", **body},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="refund-attempt-1",
+            ).status_code
+
+        self.assertEqual(refund(amount="300.00"), 201)
+        self.assertEqual(refund(amount="300.01"), 409)
+        self.assertEqual(refund(amount="300.00", reason="Goodwill"), 409)
+        self.assertEqual(refund(reason="Goodwill"), 409)
+        # The same request, written differently.
+        self.assertEqual(refund(amount="300", reason=" Damaged in transit "), 200)
+        self.assertEqual(refund(), 200)
+
+        client.refund.create.assert_called_once()
+        self.assertEqual(Refund.refunded_total(order), Decimal("300.00"))
+
     def test_an_oversized_idempotency_key_is_refused(self):
         order = self.captured_order()
         client = self.gateway()
@@ -2393,6 +2416,23 @@ class RefundAdminActionTests(RefundTestBase):
         self.assertEqual(refund.status, Refund.Status.PROCESSED)
         self.assertEqual(refund.idempotency_key, f"admin-refund-{action_id}")
         client.refund.create.assert_called_once()
+
+    def test_an_edited_form_under_a_spent_action_id_is_refused(self):
+        order = self.captured_order()
+        client = self.gateway()
+        action_id = uuid.uuid4().hex
+        self.admin_post(
+            order, {"amount": "300.00", "reason": "Damaged"}, action_id=action_id
+        )
+
+        edited = self.admin_post(
+            order, {"amount": "400.00", "reason": "Damaged"}, action_id=action_id
+        )
+
+        self.assertContains(edited, "used with a different amount")
+        self.assertNotContains(edited, "issued for order")
+        client.refund.create.assert_called_once()
+        self.assertEqual(Refund.refunded_total(order), Decimal("300.00"))
 
     def test_the_admin_refund_is_audited_against_the_refund(self):
         order = self.captured_order()

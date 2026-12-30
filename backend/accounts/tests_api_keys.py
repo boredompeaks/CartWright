@@ -15,6 +15,7 @@ from django.core.management import call_command
 from django.db import connection, transaction
 from django.db.models.signals import pre_save
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import URLResolver, get_resolver
 from django.utils import timezone
 from django.utils.http import urlsafe_base64_encode
@@ -594,7 +595,7 @@ class RetrySafetyTests(ApiTestCase):
         self.assertEqual(writes, 11)
 
     def test_an_unstorable_action_name_is_refused(self):
-        for name in ("a\x00b", "x" * 129):
+        for name in ("a\x00b", "x" * 129, "a b", "a/b", "é"):
             with self.subTest(name[:5]):
                 self.assertEqual(self.adjust(name).status_code, 400)
         self.assertEqual(self.stock(), 10)
@@ -614,13 +615,35 @@ class RetrySafetyTests(ApiTestCase):
         )
         return order
 
+    def fulfil(self, order, key, to_status="shipped", client=None):
+        body = {} if to_status is None else {"to_status": to_status}
+        return (client or self.api).post(
+            f"/api/v1/admin/orders/{order.pk}/fulfill/",
+            body,
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+
+    def test_a_key_must_name_the_status_it_wants(self):
+        order = self.order()
+        refused = self.fulfil(order, "ship", to_status=None)
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("to_status", refused.json()["error"])
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+
+    def test_a_retry_under_a_new_name_does_not_take_a_second_step(self):
+        order = self.order()
+        codes = [self.fulfil(order, name).status_code for name in ("one", "two")]
+        self.assertEqual(codes, [200, 409])
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(OrderStatusEvent.objects.filter(order=order).count(), 1)
+
     def test_the_path_and_method_are_part_of_the_action(self):
         first, second = self.order(), self.order()
         for order, expected in ((first, 200), (second, 409)):
-            response = self.api.post(
-                f"/api/v1/admin/orders/{order.pk}/fulfill/",
-                HTTP_IDEMPOTENCY_KEY="ship",
-            )
+            response = self.fulfil(order, "ship")
             self.assertEqual(response.status_code, expected)
         second.refresh_from_db()
         self.assertEqual(second.status, "confirmed")
@@ -715,7 +738,9 @@ class RetrySafetyTests(ApiTestCase):
         self.assertEqual(refund(self.api, amount="4.00").status_code, 200)
         self.assertEqual(refund(self.api).status_code, 200)
         self.api_login(self.user.username)
-        self.assertEqual(refund(self.client, amount="5.00").status_code, 200)
+        self.assertEqual(refund(self.client, amount="5.00").status_code, 409)
+        self.assertEqual(refund(self.client, amount="4.00").status_code, 200)
+        self.assertEqual(refund(self.client, reason="other").status_code, 409)
 
     def test_old_action_names_are_purged_and_recent_ones_kept(self):
         self.adjust("old")
@@ -760,6 +785,78 @@ class RetrySafetyTests(ApiTestCase):
         self.assertEqual(self.stock(), 16)
         self.assertFalse(IdempotencyRecord.objects.exists())
 
+    def test_a_jwt_call_that_names_its_action_is_not_repeated(self):
+        self.api_login(self.user.username)
+        first, again = (self.adjust("a", client=self.client) for _ in range(2))
+        self.assertEqual((first.status_code, again.status_code), (201, 201))
+        self.assertEqual(first.json(), again.json())
+        self.assertEqual(self.adjust("a", 4, client=self.client).status_code, 409)
+        self.assertEqual(self.adjust("a b", client=self.client).status_code, 400)
+        self.assertEqual(self.stock(), 13)
+
+    def test_the_other_stock_route_is_another_request(self):
+        self.adjust("a")
+        response = self.api.post(
+            "/api/v1/store/products/inventory/adjustments/",
+            {"product_id": self.product.pk, "delta": 3, "reason": "restock"},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="a",
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.stock(), 13)
+
+    def test_the_user_row_is_locked_before_the_record_that_references_it(self):
+        with CaptureQueriesContext(connection) as queries:
+            self.adjust("a")
+        statements = [query["sql"] for query in queries]
+        locked = next(
+            i
+            for i, sql in enumerate(statements)
+            if 'FROM "auth_user"' in sql
+            and (connection.vendor != "postgresql" or "FOR NO KEY UPDATE" in sql)
+        )
+        inserted = next(
+            i
+            for i, sql in enumerate(statements)
+            if sql.startswith('INSERT INTO "common_idempotencyrecord"')
+        )
+        self.assertLess(locked, inserted)
+
+    def test_a_dry_run_needs_no_name_and_leaves_no_trace(self):
+        audits = AuditEvent.objects.count()
+        for path, item, expected in [
+            (
+                "/api/v1/admin/products/bulk-stock/",
+                {"delta": -4, "reason": "damage"},
+                {"current_stock": 10, "resulting_stock": 6},
+            ),
+            (
+                "/api/v1/admin/products/bulk-price/",
+                {"price": "450"},
+                {"resulting_price": "450.00"},
+            ),
+        ]:
+            with self.subTest(path):
+                body = {"items": [{"product_id": self.product.pk, **item}]}
+                response = self.api.post(f"{path}?dry_run=true", body, format="json")
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertLessEqual(
+                    expected.items(), response.json()["preview"][0].items()
+                )
+                self.assertEqual(AuditEvent.objects.count(), audits)
+        self.assertEqual(self.stock(), 10)
+        self.assertFalse(IdempotencyRecord.objects.exists())
+
+    def test_a_dry_run_flag_does_not_excuse_other_writes(self):
+        response = self.api.post(
+            f"{ADJUST}?dry_run=true",
+            {"product_id": self.product.pk, "delta": 3, "reason": "restock"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Idempotency-Key", response.json()["error"])
+        self.assertEqual(self.stock(), 10)
+
     def test_bulk_stock_and_price_replay(self):
         stock = {
             "items": [{"product_id": self.product.pk, "delta": 2, "reason": "restock"}]
@@ -789,8 +886,7 @@ class RetrySafetyTests(ApiTestCase):
         order.items.create(
             product=product, variant=variant, quantity=1, price=Decimal("10.00")
         )
-        path = f"/api/v1/admin/orders/{order.pk}/fulfill/"
-        answers = [self.api.post(path, HTTP_IDEMPOTENCY_KEY="ship-1") for _ in range(2)]
+        answers = [self.fulfil(order, "ship-1") for _ in range(2)]
         self.assertEqual([a.status_code for a in answers], [200, 200])
         self.assertEqual(answers[0].json(), answers[1].json())
         order.refresh_from_db()
@@ -838,6 +934,46 @@ class KeyConcurrencyTests(TransactionTestCase):
         self.assertEqual(variant.stock, 13)
         self.assertEqual(len(answers), 4)
         self.assertEqual([a for a in answers if a != answers[0]], [])
+
+    def test_concurrent_fulfils_take_one_step(self):
+        user = staff_user()
+        _, secret = create_key(user, "plugin")
+        product, variant = make_stock(10)
+        for names, expected in (
+            (["same", "same"], [200, 200]),
+            (["one", "two"], [200, 409]),
+        ):
+            with self.subTest(names):
+                order = Order.objects.create(
+                    user=user,
+                    status="confirmed",
+                    payment_status="captured",
+                    total_amount=Decimal("10.00"),
+                )
+                order.items.create(
+                    product=product, variant=variant, quantity=1, price=Decimal("10.00")
+                )
+                keys = iter(names)
+                path = f"/api/v1/admin/orders/{order.pk}/fulfill/"
+
+                def call(keys=keys, path=path):
+                    return (
+                        key_client(secret)
+                        .post(
+                            path,
+                            {"to_status": "shipped"},
+                            format="json",
+                            HTTP_IDEMPOTENCY_KEY=next(keys),
+                        )
+                        .status_code
+                    )
+
+                self.assertEqual(sorted(self.race(call)), expected)
+                order.refresh_from_db()
+                self.assertEqual(order.status, "shipped")
+                self.assertEqual(
+                    OrderStatusEvent.objects.filter(order=order).count(), 1
+                )
 
     def test_no_key_survives_a_concurrent_mfa_disable(self):
         for attempt in range(10):

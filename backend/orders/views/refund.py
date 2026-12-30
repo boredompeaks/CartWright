@@ -189,8 +189,8 @@ def admin_order_refund(request, order_id):
             idempotency_key=idempotency_key,
             source="API",
         )
-        # A settled key replays whatever amount is resent; an integration is
-        # told instead. Browser callers keep the replay.
+        # A still-overdrawn attempt is answered before the key's amount is
+        # compared, so an integration's other amount is refused here.
         amount = body.get("amount")
         if receipt.replayed and isinstance(request.auth, ApiKey) and amount is not None:
             matching_amount(receipt.order, receipt.refund, amount)

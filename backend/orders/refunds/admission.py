@@ -92,8 +92,25 @@ def matching_amount(order, reservation, amount):
     return explicit_amount
 
 
-def _replay_processed(order, reservation):
-    """A keyed retry of a settled refund: same row, no gateway call."""
+def _refuse_other_reason(reservation, reason):
+    if _fingerprint_reason(reservation.reason) != _fingerprint_reason(reason):
+        raise RefundRefused(
+            "Idempotency-Key was used with a different reason",
+            code="conflict",
+        )
+
+
+def _replay_processed(order, reservation, *, amount, reason, key_is_identity):
+    """A keyed retry of a settled refund: same row, no gateway call.
+
+    A key a caller chose must come with the request it was chosen for. A key
+    derived from the record being refunded names that one refund by itself, and
+    its caller recomputes amount and reason, which the refund has since changed.
+    """
+    if not key_is_identity:
+        if amount is not None:
+            matching_amount(order, reservation, amount)
+        _refuse_other_reason(reservation, reason)
     logger.info(
         "Refund idempotency: refund %s replayed for order %s (Idempotency-Key)",
         reservation.id,
@@ -116,11 +133,7 @@ def _resume_pending(order, reservation, *, amount, reason, claim_issued):
     if amount is not None:
         matching_amount(order, reservation, amount)
     if reservation.gateway_refund_id is not None:
-        if _fingerprint_reason(reservation.reason) != _fingerprint_reason(reason):
-            raise RefundRefused(
-                "Idempotency-Key was used with a different reason",
-                code="conflict",
-            )
+        _refuse_other_reason(reservation, reason)
         if not claim_issued:
             return Reservation(
                 refund=reservation,
@@ -288,12 +301,14 @@ def reserve_refund(
     idempotency_key=None,
     expired_reopen_verified=False,
     claim_issued=True,
+    key_is_identity=False,
 ):
     """Reserve refundable balance for one gateway attempt.
 
     The one admission path. Locks the order, recomputes the balance and commits
-    a PENDING row. A keyed retry of a PROCESSED row replays it; of a PENDING row
-    is refused unless the provider already paid it; of a FAILED row reuses it.
+    a PENDING row. A keyed retry of a PROCESSED row replays it, and is refused if
+    it asks for another amount or reason unless ``key_is_identity``; of a PENDING
+    row is refused unless the provider already paid it; of a FAILED row reuses it.
 
     The gateway call happens after this returns, outside the transaction and the
     lock. A lapsed PENDING row is never resurrected: its outcome is unknown.
@@ -320,7 +335,13 @@ def reserve_refund(
         explicit_amount = None
         if reservation is not None:
             if reservation.status == Refund.Status.PROCESSED:
-                return _replay_processed(order, reservation)
+                return _replay_processed(
+                    order,
+                    reservation,
+                    amount=amount,
+                    reason=reason,
+                    key_is_identity=key_is_identity,
+                )
             if reservation.status == Refund.Status.PENDING:
                 return _resume_pending(
                     order,

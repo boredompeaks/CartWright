@@ -1299,6 +1299,36 @@ class RedriveApprovedReturnTests(RefundFSMBase):
         self.assertEqual(client.refund.create.call_count, 1)
         self.assertEqual(Refund.objects.filter(order=order).count(), 1)
 
+    def test_a_paid_but_unlinked_return_links_whatever_it_would_ask_for_now(self):
+        order = self.captured_order(total="900.00")
+        product = self.make_product(name="Rose Aurum", price="300.00")
+        line = OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=Decimal("300.00"),
+            quantity=3,
+            subtotal=Decimal("900.00"),
+        )
+        ret = self._approved_return(order)
+        ret.lines.create(order_item=line, quantity_returned=1)
+        paid = self.refund_row(
+            order,
+            # The lines ask for 300.00 today.
+            amount="250.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_UNLINKED",
+            idempotency_key=f"return-request-{ret.pk}",
+        )
+        client = self.gateway()
+
+        refund = redrive_approved_return_refund(ret, request=self.request_by())
+
+        self.assertEqual(refund.pk, paid.pk)
+        ret.refresh_from_db()
+        self.assertEqual(ret.refund_id, paid.pk)
+        client.refund.create.assert_not_called()
+
     def test_redrive_blocked_settle_overdrawn_stays_unlinked(self):
         # PR193-delta4 (P3): still-blocked settle_overdrawn replay must not
         # link the FAILED refund (which would block re-drive forever).

@@ -7,6 +7,24 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `POST admin/orders/{id}/fulfill/` takes `to_status`, the step the caller means.
+  Anything but the order's next step is a 409 that changes nothing.
+- `bulk-price` and `bulk-stock` take `?dry_run=true`: the same checks, current and
+  resulting values, and nothing written.
+- Signed-in (JWT) callers can send `Idempotency-Key` on the write routes that
+  accept API keys. A retry returns the first answer.
+
+### Changed
+
+- **API keys must send `to_status` to fulfil an order.** Without it the call is a
+  400.
+- A refund `Idempotency-Key` resent with another amount or reason is refused
+  (409) for every caller. Before, a settled refund was returned as if it matched.
+- `Idempotency-Key` on those write routes accepts letters, digits and `. _ : -`
+  only, as checkout already did.
+
 ## [1.0.0] - 2026-12-29
 
 The first tagged release. It adds tax and GST documents, cash on delivery, a
