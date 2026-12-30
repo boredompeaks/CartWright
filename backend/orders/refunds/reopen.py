@@ -259,6 +259,8 @@ def verify_expired_reopen(
             on_settled=on_settled,
         )
         if receipt is not None and not key_is_identity:
+            # A failed settlement outranks a mismatch: it needs an operator.
+            raise_if_settle_overdrawn(receipt)
             refuse_other_request(order, expired, amount=amount, reason=reason)
         return receipt, verified
 

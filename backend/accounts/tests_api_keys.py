@@ -868,6 +868,13 @@ class RetrySafetyTests(ApiTestCase):
         self.assertEqual(self.adjust("a b", client=self.client).status_code, 400)
         self.assertEqual(self.stock(), 13)
 
+    def test_a_blank_name_is_refused_rather_than_ignored(self):
+        self.api_login(self.user.username)
+        response = self.adjust("", client=self.client)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("1 to 128 characters", response.json()["error"])
+        self.assertEqual(self.stock(), 10)
+
     def test_the_other_stock_route_is_another_request(self):
         self.adjust("a")
         response = self.api.post(
