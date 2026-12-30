@@ -17,6 +17,7 @@ from accounts.mfa_messages import (  # noqa: F401
 )
 from common import totp
 from common.models import AuditEvent
+from common.roles import KEY_SCOPE_IMPLIES, KEY_SCOPES, UNSCOPED_KEY_SCOPES
 from orders.locking import lock_user
 
 MAX_FAILED_CODES = 5
@@ -240,9 +241,13 @@ class ApiKey(models.Model):
     """A staff member's credential for scripts and integrations.
 
     Only the SHA-256 of the key is stored; ``prefix`` is what people and the
-    audit trail call it by. The key has no authority of its own: its user's
-    roles are read on every request.
+    audit trail call it by. The key has no authority of its own: it can do what
+    both its scopes and its user's roles, read on every request, allow.
     """
+
+    class Mode(models.TextChoices):
+        LIVE = "live", "Live"
+        TEST = "test", "Test"
 
     # Read by common.idempotency: a retrying client must name each action.
     requires_idempotency_key = True
@@ -253,10 +258,25 @@ class ApiKey(models.Model):
         related_name="api_keys",
     )
     name = models.CharField(max_length=60)
-    prefix = models.CharField(max_length=12)
+    prefix = models.CharField(max_length=16)
     digest = models.CharField(max_length=64, unique=True)
-    # Reserved. A row that has a value is refused rather than given full access.
+    # Null on a key from 1.0.0, which refuses a row that has a value.
     scopes = models.JSONField(null=True, blank=True)
+    # Blank on a key from 1.0.0, which works in either mode.
+    # db_default: the previous release inserts rows without these during a deploy.
+    mode = models.CharField(
+        max_length=4, choices=Mode.choices, blank=True, default="", db_default=""
+    )
+    # Per refund and per 24 hours, in ``refund_currency``; set with refunds.create.
+    refund_limit = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    refund_daily_limit = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    refund_currency = models.CharField(
+        max_length=3, blank=True, default="", db_default=""
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()
     last_used_at = models.DateTimeField(null=True, blank=True)
@@ -268,6 +288,25 @@ class ApiKey(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.prefix})"
+
+    @property
+    def granted_scopes(self) -> frozenset[str]:
+        if self.scopes is None:
+            return UNSCOPED_KEY_SCOPES
+        if not isinstance(self.scopes, list):
+            return frozenset()
+        return frozenset(scope for scope in KEY_SCOPES if scope in self.scopes)
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """What the key itself allows; its user's roles must allow it too."""
+        granted = self.granted_scopes
+        implied = {
+            capability
+            for scope, capability in KEY_SCOPE_IMPLIES.items()
+            if scope in granted
+        }
+        return granted | implied
 
 
 class PendingEmailVerification(models.Model):

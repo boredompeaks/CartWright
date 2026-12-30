@@ -686,7 +686,9 @@ class RefundProviderRefusalTests(ReturnTestCase):
 
     REFUND_PATH = "/api/v1/admin/orders/{order_id}/refund/"
     REFUSAL_BODY = {
-        "error": "The payment gateway refused this refund",
+        "error": "The payment gateway refused this refund and no money moved. "
+        "Retry with the same Idempotency-Key, amount and reason, or use a new "
+        "key for a new refund.",
         "code": "conflict",
         "details": {},
     }

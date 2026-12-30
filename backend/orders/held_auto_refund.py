@@ -98,6 +98,7 @@ def _reserve_held_intent(order_pk, gateway_payment_id):
                 reason=REASON,
                 idempotency_key=_key(order_pk, gateway_payment_id),
                 claim_issued=False,
+                key_is_identity=True,
             )
 
     try:

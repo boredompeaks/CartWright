@@ -29,11 +29,14 @@ def issue_refund(
     idempotency_key=None,
     source="API",
     on_settled=None,
+    key_is_identity=False,
 ):
     """Issue a refund against a captured payment.
 
     ``idempotency_key`` is required, so one operator action never moves money
-    twice. ``on_settled(receipt)`` runs inside the settlement transaction.
+    twice. Reusing it for another amount or reason is refused, unless the key is
+    derived from the record being refunded (``key_is_identity``).
+    ``on_settled(receipt)`` runs inside the settlement transaction.
     Raises ``RefundRefused``, ``RefundGatewayRefused`` or ``RefundGatewayError``.
 
     A definitive refusal releases the reservation; an ambiguous outcome keeps the
@@ -64,6 +67,8 @@ def issue_refund(
         source=source,
         on_settled=on_settled,
         amount=amount,
+        reason=reason,
+        key_is_identity=key_is_identity,
     )
     if verified_receipt is not None:
         raise_if_settle_overdrawn(verified_receipt)
@@ -76,6 +81,7 @@ def issue_refund(
         reason=reason,
         idempotency_key=idempotency_key,
         expired_reopen_verified=expired_reopen_verified,
+        key_is_identity=key_is_identity,
     )
     if reservation.replayed:
         return RefundReceipt(

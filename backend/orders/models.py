@@ -1302,6 +1302,16 @@ class Refund(models.Model):
         related_name="order_refunds",
     )
 
+    # The staff API key that issued it, whose daily limit it counts against.
+    api_key = models.ForeignKey(
+        "accounts.ApiKey",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="refunds",
+        db_index=False,
+    )
+
     # Replay identity scoped to the order: a retry after a timeout collapses
     # onto the refund already produced rather than paying twice. NULLs stay
     # distinct, so keyless attempts are unaffected.
@@ -1335,6 +1345,9 @@ class Refund(models.Model):
             models.Index(
                 fields=["reserved_until"],
                 name="orders_refund_reserved_until",
+            ),
+            models.Index(
+                fields=["api_key", "updated_at"], name="orders_refund_api_key_idx"
             ),
         ]
 

@@ -28,7 +28,8 @@ from django.utils.http import urlsafe_base64_encode
 from rest_framework.test import APIClient
 
 from accounts import mfa_enrollment
-from accounts.api_keys import create_key
+from accounts.api_keys import CodeRefused, create_key, create_key_with_code
+from accounts.mfa_messages import MFA_APP_CODE_NEEDED
 from accounts.models import (
     ApiKey,
     FactorGeneration,
@@ -418,10 +419,47 @@ class RecoveryCodeTests(OnboardingCase):
     def test_the_api_key_page_does_not_count_a_recovery_code(self):
         client = self.admin(self.joiner)
         response = client.post(
-            "/admin/api-keys/", {"name": "x", "days": 30, "code": self.codes[0]}
+            "/admin/api-keys/",
+            {"name": "x", "days": 30, "scopes": ["orders.read"], "code": self.codes[0]},
         )
-        self.assertContains(response, "authenticator app")
+        self.assertEqual(response.context["form"].errors["code"], [MFA_APP_CODE_NEEDED])
         self.assertEqual(TOTPDevice.objects.get().failed_attempts, 0)
+
+    def test_a_key_over_the_api_or_shell_does_not_count_a_recovery_code(self):
+        client = APIClient()
+        client.force_authenticate(self.joiner)
+        body = {"name": "x", "scopes": ["orders.read"], "code": self.codes[0]}
+        response = client.post("/api/v1/admin/keys/", body, format="json")
+        self.assertContains(response, "authenticator app", status_code=400)
+        with self.assertRaisesMessage(CommandError, "authenticator app"):
+            call_command(
+                "api_keys",
+                "create",
+                "joiner",
+                "x",
+                "--scope=orders.read",
+                f"--code={self.codes[0]}",
+            )
+        self.assertEqual(TOTPDevice.objects.get().failed_attempts, 0)
+        self.assertEqual(RecoveryCode.objects.count(), 8)
+        self.assertFalse(ApiKey.objects.exists())
+
+    def test_no_key_when_the_factor_changes_after_its_code(self):
+        consume = TOTPDevice.consume_code
+
+        def then_changed(device, code, *args, **kwargs):
+            matched = consume(device, code, *args, **kwargs)
+            FactorGeneration.bump(device.user)
+            return matched
+
+        TOTPDevice.objects.update(last_used_counter=None)
+        code = totp.totp(TOTPDevice.objects.get().secret, totp.now())
+        with (
+            mock.patch.object(TOTPDevice, "consume_code", then_changed),
+            self.assertRaises(CodeRefused),
+        ):
+            create_key_with_code(self.joiner, code, "x", scopes=["orders.read"])
+        self.assertFalse(ApiKey.objects.exists())
 
     def test_sign_in_errors_say_how_to_get_back_in(self):
         for response in (self.post("login", self.proof()), self.login("000000")):
@@ -592,7 +630,7 @@ class ResetTests(OnboardingCase):
         response, _ = self.api_login("joiner", client=api)
         browser = self.admin(self.joiner)
         self.assertEqual(browser.get("/admin/").status_code, 200)
-        create_key(self.joiner, "script")
+        create_key(self.joiner, "script", scopes=["orders.read"])
 
         token = self.issue(action="reset")
 

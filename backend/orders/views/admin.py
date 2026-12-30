@@ -14,11 +14,9 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
 from accounts.api_key_auth import accepts_api_key
+from accounts.models import ApiKey
 from common.audit import log_api_action
-from common.idempotency import (
-    API_KEY_IDEMPOTENCY_PARAMETER,
-    idempotent_for_api_keys,
-)
+from common.idempotency import IDEMPOTENCY_PARAMETER, idempotent_write
 from common.models import AuditEvent
 from common.permissions import (
     HasOrdersCancel,
@@ -56,6 +54,7 @@ from ..state import (
 
 # Same page-number envelope and page-size cap as the customer history.
 from .order import HISTORY_PAGE_SIZE_QUERY_PARAM, _history_page_size
+from .order_filters import OrderFilters, filter_orders, refuse_unknown
 
 _ORDER_PAGE = inline_serializer(
     name="AdminOrderPage",
@@ -76,6 +75,17 @@ _ORDER_TRANSITION = inline_serializer(
         "status": enum_ref_field("OrderStatusEnum"),
     },
 )
+_FULFIL_REQUEST = inline_serializer(
+    name="AdminOrderFulfillRequest",
+    fields={
+        "to_status": enum_ref_field(
+            "OrderStatusEnum",
+            required=False,
+            help_text="The status this call should move the order to. Refused "
+            "(409) unless it is the order's next step. Required with an API key.",
+        )
+    },
+)
 _PAGE_PARAMS = [
     OpenApiParameter(
         name="page", type=int, location=OpenApiParameter.QUERY, required=False
@@ -91,16 +101,26 @@ _PAGE_PARAMS = [
 
 
 @extend_schema(
-    parameters=_PAGE_PARAMS,
-    responses={200: _ORDER_PAGE, 401: ERROR_ENVELOPE_REF, 403: ERROR_ENVELOPE_REF},
+    description="All filters given must match. Unknown query names and values that "
+    "cannot match are refused. In a URL, write the `+` of a time offset as `%2B`.",
+    parameters=[OrderFilters, *_PAGE_PARAMS],
+    responses={
+        200: _ORDER_PAGE,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+    },
 )
 @api_view(["GET"])
-@accepts_api_key
+@accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
     """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
     is the gate, so the queryset is unscoped unlike the customer list."""
-    orders = with_order_read_relations(Order.objects).order_by("-created_at", "-id")
+    refuse_unknown(request.query_params, "page", HISTORY_PAGE_SIZE_QUERY_PARAM)
+    orders = filter_orders(
+        with_order_read_relations(Order.objects), request.query_params
+    ).order_by("-created_at", "-id")
 
     paginator = Paginator(
         orders,
@@ -130,7 +150,7 @@ def admin_order_list(request):
     },
 )
 @api_view(["GET"])
-@accepts_api_key
+@accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
     """GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
@@ -144,6 +164,11 @@ def admin_order_detail(request, order_id):
     return Response(OrderSerializer(order).data)
 
 
+def _cancel_bookings(order):
+    for shipment in order.shipments.all():
+        shipping_lifecycle.cancel_shipment_booking(shipment)
+
+
 def _may_fulfil(user, order):
     """Whether ``user`` may advance ``order`` one fulfilment step. There are two
     authorities: ``orders.read`` (or superuser) is unscoped, while a caller
@@ -155,9 +180,23 @@ def _may_fulfil(user, order):
     )
 
 
+def _requested_status(request):
+    """``(to_status, error)``; None when a caller that may omit it did."""
+    body = request.data if isinstance(request.data, dict) else {}
+    if "to_status" not in body:
+        if isinstance(request.auth, ApiKey):
+            return None, "to_status is required"
+        return None, None
+    to_status = body["to_status"]
+    # An explicit null is refused, not read as "advance anyway".
+    if not isinstance(to_status, str) or not to_status:
+        return None, "to_status must be an order status"
+    return to_status, None
+
+
 @extend_schema(
-    request=None,
-    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+    request=_FULFIL_REQUEST,
+    parameters=[IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
         400: ERROR_ENVELOPE_REF,
@@ -168,15 +207,20 @@ def _may_fulfil(user, order):
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("orders.fulfill")
 @permission_classes([HasOrdersFulfill])
-@idempotent_for_api_keys
+@idempotent_write
 def admin_order_fulfill(request, order_id):
     """POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
-    lock, so concurrent calls cannot skip a step. Not idempotent unless the
-    caller is an API key, which must send ``Idempotency-Key``.
-    Callers holding only ``orders.fulfill`` are scoped to the fulfilment
-    queue, and an out-of-queue order gets the same 404 as an unknown id."""
+    lock, so concurrent calls cannot skip a step. ``to_status`` names the step
+    the caller means, so a repeated call is refused instead of taking the next
+    one; API keys must send it. Callers holding only ``orders.fulfill`` are
+    scoped to the fulfilment queue, and an out-of-queue order gets the same 404
+    as an unknown id."""
+    to_status, invalid = _requested_status(request)
+    if invalid:
+        return Response({"error": invalid}, status=status.HTTP_400_BAD_REQUEST)
+
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)
@@ -197,6 +241,17 @@ def admin_order_fulfill(request, order_id):
                 {
                     "error": f"Order cannot be fulfilled from status '{order.status}'",
                     "allowed": allowed,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if to_status is not None and to_status != target:
+            return Response(
+                {
+                    "error": f"Order cannot move to '{to_status}': it is "
+                    f"'{order.status}' and its next step is '{target}'",
+                    "status": order.status,
+                    "next_status": target,
                 },
                 status=status.HTTP_409_CONFLICT,
             )
@@ -266,7 +321,7 @@ def admin_order_fulfill(request, order_id):
 
 @extend_schema(
     request=None,
-    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+    parameters=[IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
         401: ERROR_ENVELOPE_REF,
@@ -276,9 +331,9 @@ def admin_order_fulfill(request, order_id):
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("orders.cancel")
 @permission_classes([HasOrdersCancel])
-@idempotent_for_api_keys
+@idempotent_write
 def admin_order_cancel(request, order_id):
     """POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only
     ``pending`` carries a cancel edge, so a paid order's money returns through
@@ -401,12 +456,10 @@ def admin_order_cancel(request, order_id):
         )
 
     if cod_unpaid_confirmed:
-        # Best-effort carrier cancellation after commit (the helper logs
-        # its own failures; a carrier refusal never un-cancels the order).
-        # The COD outcome hook also refuses to settle a cancelled order,
-        # so a parcel that still delivers cannot collect.
-        for shipment in order.shipments.all():
-            shipping_lifecycle.cancel_shipment_booking(shipment)
+        # Best-effort: a carrier refusal never un-cancels, and a cancelled COD
+        # order cannot collect. Runs after the outermost commit, which for a
+        # keyed call is the idempotency transaction, so no lock waits on it.
+        transaction.on_commit(lambda: _cancel_bookings(order), robust=True)
 
     return Response(
         {

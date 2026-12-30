@@ -556,6 +556,7 @@ def issue_refund_for_return(return_request, *, request):
         amount=amount,
         reason=reason,
         idempotency_key=_refund_key(return_request),
+        key_is_identity=True,
         source="admin",
     )
     if receipt.refund.status != Refund.Status.PROCESSED:
