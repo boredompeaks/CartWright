@@ -15,7 +15,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from rest_framework.request import Request
 
-from common.gateway_mode import api_key_mode
+from common.gateway_mode import install_mode
 from common.models import AuditEvent
 from common.money import quantize_money
 from common.permissions import user_has_capability
@@ -35,7 +35,11 @@ LAST_USED_GRANULARITY = timedelta(minutes=10)
 
 
 class KeyRefused(Exception):
-    pass
+    """``message`` is written for the person asking and safe to show them."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
 
 
 class CodeRefused(KeyRefused):
@@ -116,7 +120,7 @@ def create_key(
         if current.password != user.password or TOTPDevice.active_for(current) is None:
             raise KeyRefused("This account cannot create API keys.")
         grant = check_grant(current, scopes, refund_limit, refund_daily_limit)
-        mode = api_key_mode()
+        mode = install_mode()
         token = f"cw_{mode}_{secrets.token_urlsafe(32)}"
         refunds = grant.refund_limit is not None
         key = ApiKey.objects.create(

@@ -36,7 +36,7 @@ from accounts.tests_api_keys import (
     staff_user,
 )
 from common import totp
-from common.gateway_mode import api_key_mode
+from common.gateway_mode import install_mode
 from common.middleware import RequestIDFormatter
 from common.models import AuditEvent
 from common.permissions import user_has_capability
@@ -234,7 +234,7 @@ class ModeTests(ApiTestCase):
 
     def test_a_key_works_only_beside_the_gateway_keys_it_was_made_with(self):
         with override_settings(RAZORPAY_KEY_ID="rzp_live_x"):
-            self.assertEqual(api_key_mode(), "live")
+            self.assertEqual(install_mode(), "live")
             live = make_key(self.user)[1]
             self.assertTrue(live.startswith("cw_live_"))
             self.assertEqual(key_client(live).get(ORDERS).status_code, 200)

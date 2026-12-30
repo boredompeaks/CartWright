@@ -128,7 +128,9 @@ class ApiKeyListView(_StaffKeyView):
         try:
             key, secret = create_key_with_code(request.user, **fields)
         except KeyRefused as refusal:
-            return Response({"error": str(refusal)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"error": refusal.message}, status=status.HTTP_400_BAD_REQUEST
+            )
         return Response(
             {"key": secret, "api_key": ApiKeySerializer(key).data},
             status=status.HTTP_201_CREATED,

@@ -12,6 +12,6 @@ def razorpay_mode() -> str:
     return "unset"
 
 
-def api_key_mode() -> str:
-    """The mode of staff API keys here: live only beside a live gateway."""
+def install_mode() -> str:
+    """Live only beside live gateway keys. Staff API keys carry this mode."""
     return "live" if razorpay_mode() == "live" else "test"

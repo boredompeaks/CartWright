@@ -20,7 +20,7 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission
 from rest_framework.settings import api_settings
 
 from common.dry_run import is_dry_run
-from common.gateway_mode import api_key_mode
+from common.gateway_mode import install_mode
 from common.permissions import user_has_capability
 from common.roles import KEY_SCOPES
 from common.throttling import FailureThrottle
@@ -73,7 +73,7 @@ def _refusal(key):
         return "expired"
     if not may_hold_keys(key.user):
         return "owner"
-    if key.mode and key.mode != api_key_mode():
+    if key.mode and key.mode != install_mode():
         return "mode"
     return None
 

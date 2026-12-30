@@ -84,7 +84,7 @@ def _issue(request, form):
         _, secret = create_key_with_code(request.user, **fields)
     except KeyRefused as refusal:
         form.add_error(
-            "code" if isinstance(refusal, CodeRefused) else None, str(refusal)
+            "code" if isinstance(refusal, CodeRefused) else None, refusal.message
         )
         return None
     return secret
