@@ -215,7 +215,6 @@ def begin_enrollment(user, current, token, session_generation):
                 raise CodeRefused
             # Only the caller, who proved the factor, may finish the swap.
             end_user_sessions(user)
-            device.replacing = True
         elif device is not None and device.enabled:
             raise AlreadyEnrolled
         elif not (
@@ -225,6 +224,7 @@ def begin_enrollment(user, current, token, session_generation):
             raise TokenRefused
         if device is None:
             device = TOTPDevice(user=user)
+        device.replacing = device.replacing or device.enabled
         _rotate_secret(device)
         device.enabled = False
         device.confirmed_at = None
