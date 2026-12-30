@@ -9,6 +9,7 @@ from django.test import SimpleTestCase, TransactionTestCase, tag
 from django.test.client import RequestFactory
 from django.test.utils import CaptureQueriesContext
 
+from common import pressure
 from common.probe_cache import (
     COLD_WAIT_SECONDS,
     STALE_LIMIT_SECONDS,
@@ -49,7 +50,9 @@ class PublicHealthQueryTests(ApiTestCase):
         self.assertFalse([sql for sql in queries if "products_product" in sql])
 
     def test_body_holds_exactly_the_published_fields(self):
-        body = self.client.get("/health/").json()
+        # Load is judged from the whole process, so earlier tests would leak in.
+        with mock.patch.object(pressure, "current", return_value={"state": "busy"}):
+            body = self.client.get("/health/").json()
 
         self.assertEqual(
             body,
@@ -61,7 +64,7 @@ class PublicHealthQueryTests(ApiTestCase):
                     "shipping_configured": False,
                     "notification_outbox_healthy": True,
                 },
-                "load": "ok",
+                "load": "busy",
             },
         )
 
