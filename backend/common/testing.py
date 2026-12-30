@@ -34,7 +34,7 @@ from rest_framework.test import APIClient
 
 from accounts.models import MFAEnrollmentToken, TOTPDevice, secret_digest
 from cart.models import Cart
-from common import totp
+from common import probe_cache, totp
 from common.money import to_minor_units
 from common.permissions import requires_mfa
 from common.roles import ROLE_ADMIN
@@ -94,6 +94,7 @@ class ApiTestCase(TestCase):
         # alias carries the cooldown window, so it is reset too.
         cache.clear()
         caches["alerts"].clear()
+        probe_cache.reset_all()
 
     # ------------------------------------------------------------------
     # Factories

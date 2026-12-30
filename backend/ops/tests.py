@@ -34,6 +34,7 @@ from common.roles import (
 from common.testing import ApiTestCase
 from ops import alerts
 from ops import services as ops_services
+from ops.health_probe import public_health
 from ops.services import REVENUE_STATUSES, get_health, get_sales_series, get_stats
 
 TEST_PASSWORD = "S3cure-Passphrase!"
@@ -587,6 +588,7 @@ class HealthEndpointPreHeartbeatSchemaTests(TransactionTestCase):
                 "last_stamped_at",
                 side_effect=AssertionError("heartbeat queried on pre-0020 schema"),
             ) as stamped:
+                public_health.reset()
                 res = self.client.get("/health/")
             stamped.assert_not_called()
         finally:
