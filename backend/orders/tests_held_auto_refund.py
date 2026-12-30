@@ -2467,7 +2467,8 @@ class ClampPairingTests(WebhookTestCase):
         Refund.objects.filter(pk__in=[held.pk, staff.pk]).update(
             reserved_until=timezone.now() - timedelta(seconds=1)
         )
-        call_command("sweep_refund_reservations", stdout=StringIO())
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            call_command("sweep_refund_reservations", stdout=StringIO())
         staff.refresh_from_db()
         self.assertEqual(staff.status, Refund.Status.FAILED)
         self.assertEqual(staff.failure_code, Refund.FailureCode.RECONCILE_REQUIRED)

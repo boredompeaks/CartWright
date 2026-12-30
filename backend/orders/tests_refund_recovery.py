@@ -353,6 +353,7 @@ class SweepRaceTests(_Recovery, TransactionTestCase):
         self.assertEqual(
             sorted(out.getvalue().count("swept refund ") for out in outputs), [0, 1]
         )
+        drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(
             Refund.objects.get(order=order).failure_code, "reconcile_required"
