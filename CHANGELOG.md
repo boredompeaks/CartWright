@@ -46,6 +46,11 @@ All notable changes to Cartwright are recorded here. The format follows
   known key being refused is recorded. Log lines never show a key.
 - An API key may make 60 writes a minute, counted apart from its 120 reads.
 
+### Changed
+
+- Performance: `/health/` runs only the checks it publishes and each web process
+  reuses the answer for about 10 seconds. The body and status codes are unchanged.
+
 ### Fixed
 
 - A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
