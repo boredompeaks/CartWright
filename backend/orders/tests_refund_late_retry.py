@@ -30,7 +30,7 @@ from orders import recorded_refunds
 from orders.management.commands import (
     reconcile_refund_attempts as reconcile_command,
 )
-from orders.models import Refund
+from orders.models import Order, Refund
 from orders.provider import (
     REFUND_ATTEMPT_NOTE,
     ProviderRefundNotFound,
@@ -46,6 +46,7 @@ from orders.refunds import (
     settlement,
 )
 from orders.refunds import gateway as refund_gateway
+from orders.refunds.attribution import listed_attempt_refund
 from orders.tests_refund_reconcile import RefundInFlightBase
 from orders.tests_refund_recovery import STAFF, _Recovery
 from orders.tests_webhooks import WEBHOOK_SECRET, WebhookTestCase
@@ -298,6 +299,19 @@ class ResendTests(_Base):
         self.assertEqual(row.status, "processed")
         self.assertEqual(Refund.refunded_total(order), Decimal("800.00"))
 
+    def test_an_unnoted_amount_is_compared_in_the_orders_currency(self):
+        order = self.captured_order()
+        row = self.lost(order)
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+        self.provider.refunds[0] = RefundRecord(
+            **{**vars(self.provider.refunds[0]), "amount_minor": 600}
+            | {"currency": "JPY", "raw": {}}
+        )
+
+        with self.assertRaisesMessage(RefundGatewayError, "no attempt note"):
+            listed_attempt_refund(order, row)
+
     def test_a_first_attempt_does_not_list(self):
         self.provider.listing_error = ProviderUnavailable("down")
 
@@ -359,6 +373,8 @@ class EchoBeforeSweepTests(_Base):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertEqual([m for m in mail.outbox if m.to == [STAFF]], [], "it is done")
+        settled = AuditEvent.objects.get(event_type="refund.settled")
+        self.assertEqual(settled.detail["source_surface"], "SWEEP")
         self.assertEqual(
             self.refund(order, amount="300.00", key="next").replayed, False
         )
@@ -425,6 +441,40 @@ class EchoBeforeSweepTests(_Base):
 
         self.assertTrue(Refund.objects.filter(pk=other.pk).exists())
         self.assertEqual(row.status, "failed")
+
+    def test_only_a_notification_row_for_this_attempt_leads_to_a_listing(self):
+        order = self.captured_order()
+        self.reconcile_row(order, amount="300.00")
+        notified = {"status": "processed", "gateway_refund_id": "rfnd_N"}
+        asked = []
+        self.provider.on_list = lambda: asked.append(1)
+        for name, fields in {
+            "another order's": {**notified, "order": self.captured_order()},
+            "another amount": {**notified, "amount": Decimal("100.00")},
+            "not processed": {**notified, "status": "pending"},
+            "no gateway id": {"status": "processed"},
+        }.items():
+            with self.subTest(name):
+                other = Refund.objects.create(
+                    **{
+                        "order": order,
+                        "amount": Decimal("300.00"),
+                        "reason": name,
+                        "kind": Refund.Kind.PARTIAL,
+                        **fields,
+                    }
+                )
+                self.sweep()
+                self.assertEqual(asked, [])
+                other.delete()
+
+    def test_an_attempt_the_listing_clears_is_counted(self):
+        self.reconcile_row(self.captured_order())
+        out = StringIO()
+
+        call_command("reconcile_refund_attempts", stdout=out)
+
+        self.assertIn("adopted 0, verified absent 1", out.getvalue())
 
     def test_a_row_that_changed_under_the_sweep_is_left_for_the_next(self):
         order = self.captured_order()

@@ -240,11 +240,11 @@ def queue_refund_outcome_unknown(refunds, *, now):
 
     A new attempt on a refund already reported waits longer each time. Durable,
     so a mail outage delays it instead of losing it. Call inside a transaction
-    holding the rows. Returns how many refunds were reported.
+    holding the rows.
     """
     recipients = _recipients()
     if not refunds or not recipients:
-        return 0
+        return
     attempts = {
         refund.pk: (
             refund.gateway_attempted_at.isoformat()
@@ -268,7 +268,7 @@ def queue_refund_outcome_unknown(refunds, *, now):
         )
     ]
     if not fresh:
-        return 0
+        return
     shown = fresh[:NOTIFICATION_BACKLOG_LINE_LIMIT]
     context = {
         "count": len(fresh),
@@ -289,7 +289,6 @@ def queue_refund_outcome_unknown(refunds, *, now):
         REFUND_UNKNOWN_REPORTED_EVENT,
         [{"refund_id": r.pk, "attempted_at": attempts[r.pk]} for r in fresh],
     )
-    return len(fresh)
 
 
 def _refund_outcome_unknown_requests(context):
