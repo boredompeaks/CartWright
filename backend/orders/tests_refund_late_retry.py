@@ -41,6 +41,7 @@ from orders.provider import (
     RefundRecord,
 )
 from orders.refunds import (
+    RESERVATION_TTL,
     ExpiredRowChanged,
     RefundGatewayError,
     RefundGatewayRefused,
@@ -421,6 +422,247 @@ class RefusedRetryTests(_Base):
         row.refresh_from_db()
         self.assertEqual((row.status, row.amount), ("processed", Decimal("450.00")))
         self.assertEqual(self.booked(order), (2, Decimal("900.00")))
+
+    def refused_resend(self):
+        """Paid, answer lost, not yet listed, and the resend refused."""
+        order = self.captured_order()
+        row = self.lapsed_sweep(self.lost(order, amount="300.00"))
+        paid, self.provider.refunds = self.provider.refunds, []
+        self.refuse_once()
+        with self.assertRaises(RefundGatewayError) as raised:
+            self.refund(order, amount="300.00")
+        self.assertNotIsInstance(raised.exception, RefundGatewayRefused)
+        self.provider.refunds = paid
+        return order, row
+
+    def test_a_refused_resend_does_not_forget_the_unanswered_send(self):
+        order, row = self.refused_resend()
+        self.lapsed_sweep(row)
+
+        self.refund(order, amount="300.00")
+
+        self.assertEqual(len(self.provider.refunds), 1)
+        self.assertEqual(self.booked(order), (1, Decimal("300.00")))
+
+    def test_an_attempt_refused_after_an_unanswered_send_stays_undecided(self):
+        order, row = self.refused_resend()
+
+        row = self.lapsed_sweep(row)
+
+        self.assertEqual(row.failure_code, "reconcile_required")
+        with self.assertRaisesMessage(RefundRefused, "outcome is unknown"):
+            self.refund(order, amount="100.00", key="other")
+
+    def test_a_refusal_does_not_close_an_attempt_sent_again_meanwhile(self):
+        order = self.captured_order()
+        create = self.provider.create_refund
+
+        def refused_after_another_executor_sent(*args):
+            self.provider.create_refund = create
+            self.provider.lose_response = True
+            with self.assertRaises(RefundGatewayError):
+                execute_reserved_refund(
+                    self.request_by(), refund_id=Refund.objects.get(order=order).pk
+                )
+            raise ProviderRefundRefused("insufficient balance")
+
+        self.provider.create_refund = refused_after_another_executor_sent
+
+        with self.assertRaises(RefundGatewayError):
+            self.refund(order)
+
+        self.assertEqual(Refund.objects.get(order=order).status, "pending")
+
+    def test_a_send_is_not_made_on_an_outdated_view_of_earlier_sends(self):
+        order = self.captured_order()
+        row = self.lost(order)
+        self.provider.refunds.clear()
+        self.provider.on_list = lambda: Refund.objects.filter(pk=row.pk).update(
+            gateway_attempted_at=timezone.now()
+        )
+
+        with self.assertRaisesMessage(RefundRefused, "was not called"):
+            execute_reserved_refund(self.request_by(), refund_id=row.pk)
+
+        row.refresh_from_db()
+        self.assertEqual((self.provider.creates, row.claim_token), (1, None))
+
+    def test_an_unanswered_attempt_is_not_resized_and_sent(self):
+        """A smaller amount would rule out the refund that may be its own."""
+        order = self.captured_order()
+        row = self.lost(order)
+        self.provider.refunds[0] = RefundRecord(
+            **{**vars(self.provider.refunds[0]), "raw": {"notes": {}}}
+        )
+        self.delivery(order, self.provider.refunds[0])
+
+        with self.assertRaisesMessage(RefundRefused, "reconcile"):
+            execute_reserved_refund(self.request_by(), refund_id=row.pk)
+
+        row.refresh_from_db()
+        self.assertEqual(
+            (self.provider.creates, row.amount, row.claim_token),
+            (1, Decimal("600.00"), None),
+        )
+
+
+@tag("orders")
+class HeldUndecidedTests(_Base):
+    """A held refund the listing cannot decide stays open to the operator."""
+
+    def tick(self):
+        with mock.patch.object(
+            held_auto_refund, "_enqueue", execute_held_capture_refund
+        ):
+            held_auto_refund.reconcile_held_capture_refunds()
+
+    def unanswered(self):
+        order = self.captured_order()
+        self.provider.lose_response = True
+        execute_held_capture_refund(order.pk, order.razorpay_payment_id)
+        self.provider.lose_response = False
+        return order, Refund.objects.get(order=order)
+
+    def came_back_failed(self):
+        self.provider.refunds[0] = RefundRecord(
+            **{**vars(self.provider.refunds[0]), "status": "failed"}
+        )
+
+    def lapse_and_age(self, row):
+        """The hold has lapsed and a resend is due."""
+        self.lapse(row)
+        Refund.objects.filter(pk=row.pk).update(
+            gateway_attempted_at=timezone.now() - timedelta(hours=1)
+        )
+
+    def healed_then_recorded(self, row, *args):
+        self.lapse_and_age(row)
+        self.tick()
+        row.refresh_from_db()
+        self.assertEqual(
+            (row.status, row.failure_code), ("failed", "reconcile_required")
+        )
+        call_command(
+            "reconcile_refund_attempts",
+            "--refund",
+            str(row.pk),
+            *args,
+            stdout=StringIO(),
+        )
+        self.tick()
+        row.refresh_from_db()
+        self.assertEqual(self.provider.creates, 1)
+        self.assertIsNotNone(row.gateway_attempted_at)
+
+    def test_a_failed_refund_in_the_list_can_be_closed(self):
+        _, row = self.unanswered()
+        self.came_back_failed()
+
+        self.healed_then_recorded(row, "--no-money-moved")
+
+        self.assertEqual((row.status, row.failure_code), ("failed", "released"))
+
+    def test_a_paid_refund_beside_a_failed_one_can_be_recorded(self):
+        order, row = self.unanswered()
+        self.came_back_failed()
+        note = self.provider.refunds[0].raw["notes"][REFUND_ATTEMPT_NOTE]
+        paid = self.provider.pay(order.razorpay_payment_id, 90000, note=note)
+
+        self.healed_then_recorded(row, "--done", paid.id)
+
+        self.assertEqual(row.status, "processed")
+        self.assertEqual(self.booked(order), (1, Decimal("900.00")))
+
+    def test_without_a_listing_the_attempt_can_be_closed(self):
+        _, row = self.unanswered()
+        self.came_back_failed()
+        self.provider.list_refunds_for_payment = None
+
+        self.healed_then_recorded(row, "--no-money-moved")
+
+        self.assertEqual((row.status, row.failure_code), ("failed", "released"))
+
+    def test_without_a_listing_a_paid_refund_can_be_recorded(self):
+        order, row = self.unanswered()
+        self.provider.list_refunds_for_payment = None
+
+        self.healed_then_recorded(row, "--done", "rfnd_P1")
+
+        self.assertEqual(row.status, "processed")
+        self.assertEqual(self.booked(order), (1, Decimal("900.00")))
+
+    def test_a_resend_the_gateway_keeps_refusing_leaves_time_to_close_it(self):
+        order, row = self.unanswered()
+        self.provider.refunds.clear()
+
+        def refused(*args):
+            raise ProviderRefundRefused("insufficient balance")
+
+        self.provider.create_refund = refused
+        self.move_clock(timedelta(minutes=30))
+        self.tick()  # fails the lapsed row and resends it: refused, so held
+        self.move_clock(RESERVATION_TTL)
+        self.tick()
+
+        row.refresh_from_db()
+        self.assertEqual(
+            (row.status, row.failure_code), ("failed", "reconcile_required")
+        )
+        call_command(
+            "reconcile_refund_attempts",
+            "--refund",
+            str(row.pk),
+            "--no-money-moved",
+            stdout=StringIO(),
+        )
+
+    def test_a_held_refund_never_sent_needs_no_listing(self):
+        order = self.captured_order()
+        held_auto_refund._reserve_held_intent(order.pk, order.razorpay_payment_id)
+        row = Refund.objects.get(order=order)
+        self.provider.list_refunds_for_payment = None
+        self.lapse(row)
+
+        self.tick()
+
+        row.refresh_from_db()
+        self.assertEqual((row.status, self.provider.creates), ("processed", 1))
+
+    def test_an_echoed_attempt_beside_another_stays_open(self):
+        """Half the order is held, so another attempt's echo leaves a balance."""
+        order = self.captured_order()
+        other = Refund.objects.create(
+            order=order,
+            amount=Decimal("450.00"),
+            reason="another request",
+            kind=Refund.Kind.PARTIAL,
+            reserved_until=timezone.now() + timedelta(minutes=9),
+        )
+        self.provider.lose_response = True
+        execute_held_capture_refund(order.pk, order.razorpay_payment_id)
+        self.provider.lose_response = False
+        row = Refund.objects.get(order=order, idempotency_key__isnull=False)
+        self.came_back_failed()
+        paid = self.provider.pay(
+            order.razorpay_payment_id, 45000, note=f"refund-{other.pk}-order-{order.pk}"
+        )
+        other.delete()
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("450.00"),
+            reason="dashboard",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id=paid.id,
+        )
+        self.lapse_and_age(row)
+
+        self.tick()
+
+        row.refresh_from_db()
+        self.assertEqual(
+            (row.status, row.failure_code), ("failed", "reconcile_required")
+        )
 
 
 @tag("orders")
@@ -1441,6 +1683,43 @@ class LateRetryRaceTests(_LateRetry, TransactionTestCase):
         self.assertEqual(self.booked(order), (1, Decimal("600.00")))
         row.refresh_from_db()
         self.assertEqual(row.status, "processed")
+
+    def test_a_refusal_answered_while_a_second_executor_sends_keeps_the_hold(self):
+        order = self.captured_order()
+        sent_again = threading.Event()
+        in_create = threading.Event()
+        create = self.provider.create_refund
+        raised = []
+
+        def refuse_late(*args):
+            self.provider.create_refund = create
+            in_create.set()
+            sent_again.wait(timeout=15)
+            raise ProviderRefundRefused("insufficient balance")
+
+        self.provider.create_refund = refuse_late
+
+        def first():
+            try:
+                self.refund(order)
+            except Exception as exc:  # noqa: BLE001 -- asserted below
+                raised.append(type(exc))
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=first, daemon=True)
+        thread.start()
+        self.assertTrue(in_create.wait(timeout=15))
+        row = Refund.objects.get(order=order)
+        self.provider.lose_response = True
+        with self.assertRaises(RefundGatewayError):
+            execute_reserved_refund(self.request_by(), refund_id=row.pk)
+        sent_again.set()
+        thread.join(timeout=60)
+
+        row.refresh_from_db()
+        self.assertEqual(raised, [RefundGatewayError])
+        self.assertEqual(row.status, "pending")
 
     def test_two_operators_cannot_record_one_refund_on_two_attempts(self):
         order = self.captured_order()

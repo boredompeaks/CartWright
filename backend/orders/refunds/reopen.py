@@ -93,8 +93,6 @@ def recover_and_settle(
                 gateway_refund_id=gateway_refund_id,
                 reserved_until=timezone.now() + RESERVATION_TTL,
                 failure_code=None,
-                # No new provider call happens before this settle.
-                gateway_attempted_at=None,
                 reconciled_absent_at=None,
             )
             if updated != 1:
@@ -224,6 +222,17 @@ def _settle_verified(
         raise RefundGatewayError(detail) from None
 
 
+def _require_decisive_listing(request, order, expired, source):
+    """Refuse the reopen while the list cannot say what the attempt did."""
+    if expired.gateway_attempted_at is None:
+        return
+    try:
+        listed_attempt_refund(order, expired)
+    except RefundGatewayError as exc:
+        record_reopen_blocked(request, expired, order, str(exc), source)
+        raise
+
+
 def verify_expired_reopen(
     *,
     request,
@@ -234,6 +243,7 @@ def verify_expired_reopen(
     amount=None,
     reason="",
     key_is_identity=False,
+    keep_undecided_failed=False,
 ):
     """Check an unresolved row at the provider before any reopen.
 
@@ -247,6 +257,10 @@ def verify_expired_reopen(
     The network call must never park the order row. An echo is adopted only when
     its attempt note names this row. One naming another attempt is ignored; one
     with no note may be either, so nothing is sent.
+
+    ``keep_undecided_failed`` also asks the listing before allowing a reopen. An
+    unattended retry needs it: each reopen leaves the row PENDING, where no
+    operator command acts, and the next tick reopens it again.
     """
     order = Order.objects.filter(pk=order_id).first()
     if order is None:
@@ -281,11 +295,15 @@ def verify_expired_reopen(
         source,
     )
     if record is None:
+        if keep_undecided_failed:
+            _require_decisive_listing(request, order, expired, source)
         return None, True
     if echo_gateway_id and not record_is_owned_by(record, expired):
         # task: PR299-r5-ownership -- adopting another attempt's echo would settle
         # this row with its money and leave our own remainder unpaid.
         if record_attempt_note(record) is not None:
+            if keep_undecided_failed:
+                _require_decisive_listing(request, order, expired, source)
             return None, True
         detail = (
             f"gateway refund {echo_gateway_id} carries no attempt note and may be "

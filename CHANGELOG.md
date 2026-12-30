@@ -102,6 +102,12 @@ All notable changes to Cartwright are recorded here. The format follows
   `--no-money-moved`. The latter closes the attempt for good; a new refund needs
   a new `Idempotency-Key`.
 - A refund the gateway answers as failed is never recorded as paid.
+- A refusal of a resent refund no longer releases an attempt whose earlier send
+  went unanswered.
+- An automatic held-capture refund stays `failed`, open to the by-hand commands,
+  while the gateway's list cannot show what its attempt did. One sent with no
+  answer is resent 20 minutes after that send instead of 10.
+- A refund already sent is never shrunk to a smaller balance and sent again.
 - A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the

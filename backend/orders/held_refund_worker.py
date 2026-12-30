@@ -115,6 +115,7 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                     idempotency_key=key,
                     source=SOURCE,
                     key_is_identity=True,
+                    keep_undecided_failed=True,
                 )
             else:
                 logger.critical(

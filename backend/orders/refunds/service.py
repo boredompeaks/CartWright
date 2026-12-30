@@ -30,6 +30,7 @@ def issue_refund(
     source="API",
     on_settled=None,
     key_is_identity=False,
+    keep_undecided_failed=False,
 ):
     """Issue a refund against a captured payment.
 
@@ -69,6 +70,7 @@ def issue_refund(
         amount=amount,
         reason=reason,
         key_is_identity=key_is_identity,
+        keep_undecided_failed=keep_undecided_failed,
     )
     if verified_receipt is not None:
         raise_if_settle_overdrawn(verified_receipt)
@@ -172,6 +174,12 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
             if available <= Decimal("0.00"):
                 raise RefundRefused("Order has no refundable balance left")
             if quantize_money(row.amount) > available:
+                if row.gateway_attempted_at is not None:
+                    raise RefundRefused(
+                        "This refund was already sent and now exceeds the "
+                        "refundable balance; reconcile it instead of resending",
+                        code="conflict",
+                    )
                 # Re-admission resize: settle what is left, never stale.
                 row.amount = available
                 row.kind = Refund.Kind.FULL

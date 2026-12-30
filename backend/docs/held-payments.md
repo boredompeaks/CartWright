@@ -84,7 +84,11 @@ Check the dashboard again (step 2), then:
   the store blocks a second refund. A sweep every five minutes marks a lapsed
   attempt `reconcile_required`, settles it if the gateway has since notified the
   store and lists that refund as this attempt's, and mails `ALERT_RECIPIENTS`
-  what is left. An automatic (held-capture) refund also retries by itself. If a
+  what is left. An automatic (held-capture) refund also retries by itself, once
+  the gateway's refund list can show what the attempt did; until then it stays
+  `failed` / `reconcile_required`, where you can record it by hand. It resends
+  one whose last send went unanswered about 20 minutes after that send; in the
+  10 minutes before that the row is `failed` and can be recorded by hand. If a
   row stays `pending` past 15 minutes, the worker or beat is down: start it, or
   run the sweep yourself:
 
@@ -133,10 +137,14 @@ first column above). The refund the store asked for carries the note
 
   This closes the attempt for good: nothing sends it again, and its
   `Idempotency-Key` is refused. If the money is still owed, repeat step 3, which
-  makes a new refund. A return or refund request whose attempt was closed cannot
-  pay it: reject it and refund from the order. The command refuses while the
+  makes a new refund. The command refuses while the
   gateway shows the refund as not failed, or cannot be asked. Razorpay does not
   document `failed` as final: if in doubt, ask Razorpay first.
+
+  A return or refund request whose attempt was closed cannot pay it. Reject a
+  return, and have the customer file a new one: approving it makes a new refund,
+  and the goods have an open return to be received against. If the return window
+  has closed, or for a refund request, reject it and refund from the order.
 - It is still in progress: wait.
 - You cannot tell which: do not refund again; escalate.
 

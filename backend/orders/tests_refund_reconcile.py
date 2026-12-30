@@ -320,7 +320,8 @@ class AttemptEvidenceTests(RefundInFlightBase):
                 )
         self.assertEqual(
             caught.exception.message,
-            "The refund reservation is no longer PENDING; the gateway was not called",
+            "The refund reservation changed before it was sent; the gateway was not "
+            "called. Check the refund, then retry.",
         )
         gateway.assert_not_called()
         row = Refund.objects.get(pk=reservation.refund.pk)

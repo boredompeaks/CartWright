@@ -1415,7 +1415,9 @@ class HeldAutoRefundTests(WebhookTestCase):
             from datetime import timedelta
 
             Refund.objects.filter(pk=refund.pk).update(
-                reserved_until=timezone.now() - timedelta(minutes=1)
+                reserved_until=timezone.now() - timedelta(minutes=1),
+                # A resend of an unanswered attempt is due.
+                gateway_attempted_at=timezone.now() - timedelta(minutes=30),
             )
             call_command("sweep_refund_reservations", verbosity=0)
             refund.refresh_from_db()
@@ -1650,7 +1652,9 @@ class HeldAutoRefundTests(WebhookTestCase):
             self.assertEqual(len(CountingAdapter.created), 1)
             # Lapse -> sweep -> FAILED(expired) -> reconcile -> provider verify.
             Refund.objects.filter(pk=refund.pk).update(
-                reserved_until=timezone.now() - timedelta(minutes=1)
+                reserved_until=timezone.now() - timedelta(minutes=1),
+                # A resend of an unanswered attempt is due.
+                gateway_attempted_at=timezone.now() - timedelta(minutes=30),
             )
             call_command("sweep_refund_reservations", verbosity=0)
             refund.refresh_from_db()
