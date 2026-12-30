@@ -56,6 +56,7 @@ from orders.refunds import (
     issue_refund,
     parse_amount,
     refund_payment,
+    reserve_refund,
 )
 from orders.refunds import audit as refund_audit
 from orders.refunds import gateway as refund_gateway
@@ -1590,6 +1591,14 @@ class RefundReplayTests(RefundTestBase):
 
         client.refund.create.assert_called_once()
         self.assertEqual(Refund.refunded_total(order), Decimal("300.00"))
+        # A caller that says nothing about its key gets the strict rule.
+        with self.assertRaises(RefundRefused):
+            reserve_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                reason="Goodwill",
+                idempotency_key="refund-attempt-1",
+            )
 
     def test_an_oversized_idempotency_key_is_refused(self):
         order = self.captured_order()

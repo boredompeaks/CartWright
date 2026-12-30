@@ -599,6 +599,7 @@ class RetrySafetyTests(ApiTestCase):
             with self.subTest(name[:5]):
                 self.assertEqual(self.adjust(name).status_code, 400)
         self.assertEqual(self.stock(), 10)
+        self.assertEqual(self.adjust("x" * 128).status_code, 201)
 
     def order(self):
         order = Order.objects.create(

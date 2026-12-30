@@ -2,7 +2,7 @@
 
 The claim row and the write commit together, so a retry either replays the
 first answer or runs the write for the first time, never half of each. A
-concurrent duplicate waits on the unique constraint until the first one ends.
+concurrent duplicate waits on its user's row until the first one ends.
 """
 
 import hashlib
