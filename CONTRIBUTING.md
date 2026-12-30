@@ -90,7 +90,7 @@ it over the whole corpus and also trends comment/doc volume. The ledgers live in
 |---|---|
 | `backend-tests` | Django check, migration drift, OpenAPI drift, the PostgreSQL suite behind coverage 90 and the certified failure set, doc-claims, changelog figures, `scripts/tests`, ruff check + format, pre-commit, mypy (scope from `backend/pyproject.toml`), pip-audit (high/critical) |
 | `release-level` | the PR body's `Release-Level:` footer: present, one of `none`/`patch`/`minor`/`major`, at or above the path floor; `major` needs the owner's `semver:major-approved` label |
-| `secret-scan` | gitleaks on pushes and pull requests |
+| `secret-scan` | gitleaks on the commits of each push and pull request, and weekly on the full history ("Secret scanning" below) |
 | `ghcr-publish` | backend image build on backend-relevant pushes and PRs to the long-lived branches; publishes only from pushes |
 | `frontend-tests` | vitest and the production build; playwright only when `E2E_ENABLED` is set |
 
@@ -99,6 +99,37 @@ branch (`spec-comp`, `feat/add-frontend`, `main` by default), a green
 `secret-scan` on the same commit, and `DEPLOY_ENABLED` set. `release` builds
 and publishes the image from a `v*.*.*` tag. The scheduled workflows
 (`doc-claims-nightly`, `sqlite-nightly`, `mutation-weekly`) are never PR gates.
+
+## Secret scanning
+
+| When | What runs | Blocks |
+|---|---|---|
+| `git commit` | gitleaks on staged changes (`pip install pre-commit && pre-commit install`, from the repo root) | the commit |
+| `git push` | GitHub push protection (provider token formats it knows) | the push |
+| push and pull request | the `gitleaks` check, on every commit in the range | the merge |
+| weekly | gitleaks on the full history of every branch | nothing; the run fails |
+| pull request | GitGuardian, an independent second opinion | nothing |
+
+`.gitleaks.toml` is the one policy for the hook and the check. GitHub does not
+know this project's own formats (`cwk_`, `cw_live_`, `cw_test_` keys, or a
+password inside a database URL), so gitleaks is the gate for them.
+
+**A blocked push.** GitHub names the secret type, commit and file and gives a
+link. Remove the value from every commit that holds it (`git commit --amend`,
+or an interactive rebase for an older one) and push again. The link's bypass is
+for a documented dummy or a false positive, never a real credential.
+
+**A finding.** Assume the value is leaked if it was ever pushed: **rotate it
+first**, then remove it. A later commit does not remove it from history.
+
+**A false positive.** Add the exact value, as an escaped `^literal$` under an
+`[[allowlists]]` entry that says why, then run
+`python scripts/secret_scan_policy.py` to mirror it into `.gitguardian.yaml`
+(used by the `ggshield` CLI). A value that could be a real weak password goes
+under the reporting rule instead, limited to its file (`condition = "AND"` with
+`paths`). Inline `gitleaks:allow` comments are ignored. A maintainer closes a
+GitGuardian pull-request finding on its dashboard or with the check's Skip
+buttons. In tests, build credential-shaped values at run time.
 
 ## Type checking (mypy)
 

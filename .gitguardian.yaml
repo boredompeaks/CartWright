@@ -1,14 +1,45 @@
-# GitGuardian: documented TEST FIXTURES only, never a credential for a real
-# system. New entries must cite the file and the reason.
+# GENERATED from the allowlists in .gitleaks.toml.
+# Regenerate: python scripts/secret_scan_policy.py
+# Read by ggshield. GitGuardian's pull-request check does not document
+# reading it: close a finding there on the dashboard or with its Skip buttons.
 version: 2
-ignored-matches:
-  - name: "RFC 6238 App-B public SHA-1 test vector (not a credential)"
-    match: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-  - name: "seed_e2e documented test superadmin password (test-DB guarded command)"
-    match: "SuperAdmin#2026"
-  - name: "seed_e2e documented test customer password (test-DB guarded command)"
-    match: "Customer#2026"
-  - name: "seed_e2e seeded TOTP fixture (test-DB guarded command)"
-    match: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
-  - name: "local e2e fixture passwords (frontend/e2e/helpers.ts)"
-    match: "e2e-(Customer|Staff)-9"
+secret:
+  ignored_matches:
+    - name: 'Placeholder from the .env template'
+      match: 'change-me-to-a-long-random-string'
+    - name: 'Dummy credential set by CI, compose or the Dockerfile'
+      match: 'ci-dummy-secret'
+    - name: 'Dummy credential set by CI, compose or the Dockerfile'
+      match: 'ci_pg_only_not_a_secret'
+    - name: 'Dummy credential set by CI, compose or the Dockerfile'
+      match: 'collectstatic-build-only-not-a-real-secret'
+    - name: 'Dummy credential set by CI, compose or the Dockerfile'
+      match: 'test-only-dummy-key'
+    - name: 'Dummy credential set by CI, compose or the Dockerfile'
+      match: 'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE='
+    - name: 'Local-only database password quoted in a run report or test'
+      match: 'ci-dummy-pg-password'
+    - name: 'Local-only database password quoted in a run report or test'
+      match: 'pg1_local_test_only'
+    - name: 'Local-only database password quoted in a run report or test'
+      match: 'pg2a_local_test_only'
+    - name: 'Throwaway password of a test-database user'
+      match: 'Ev1l-Passphrase-9'
+    - name: 'Throwaway password of a test-database user'
+      match: 'An0ther-Pass-77'
+    - name: 'Self-labelled test fixture'
+      match: 'TESTINGONLYSECRET-DO-NOT-USE'
+    - name: 'Self-labelled test fixture'
+      match: 'TESTINGONLYPROBE-NOT-A-CREDENTIAL'
+    - name: 'Self-labelled test fixture'
+      match: '''TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE'''
+    - name: 'TOTP fixture: RFC 6238 App-B vector, a fragment of it, the base32 alphabet'
+      match: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+    - name: 'TOTP fixture: RFC 6238 App-B vector, a fragment of it, the base32 alphabet'
+      match: 'GEZDGNBV234567'
+    - name: 'TOTP fixture: RFC 6238 App-B vector, a fragment of it, the base32 alphabet'
+      match: 'MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U'
+    - name: 'Label, not a credential: a test case name or a task id'
+      match: 'gate0-second-2'
+    - name: 'Label, not a credential: a test case name or a task id'
+      match: 'PR193-delta2'

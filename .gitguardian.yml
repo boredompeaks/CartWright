@@ -1,7 +1,0 @@
-# GitGuardian false-positive allowlist. Exact-literal matches only, each with
-# a rationale; never add paths-ignore (the gitleaks backstop has no ignores).
-# "whatever-1A" is a dummy POSTed for the nonexistent user "ghost" to assert a
-# 401; not a real secret.
-matches-ignore:
-  - match: "whatever-1A"
-    name: "dummy test credential (test_audit_trail.py: unknown-user 401 assertion, incident 37439385)"

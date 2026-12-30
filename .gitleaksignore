@@ -14,3 +14,10 @@
 71dc439124a752c49b6ca6f9075004768edbec79:backend/tests/test_notification_refund_return_durable.py:generic-api-key:753
 # PR459: a made-up Idempotency-Key in the docs example of e8a05e9c only; head tree clean.
 e8a05e9c26a76928c19b17d874687c8252fb536c:backend/docs/api-keys.md:generic-api-key:95
+# Full-history scan: test dedup_key literals in the squash of #110 (the pins
+# above cover the pre-squash commit only).
+4d6aa1c9b83bb866d5db1fab25d751c92be1aa29:backend/tests/test_notification_refund_return_durable.py:generic-api-key:667
+4d6aa1c9b83bb866d5db1fab25d751c92be1aa29:backend/tests/test_notification_refund_return_durable.py:generic-api-key:750
+4d6aa1c9b83bb866d5db1fab25d751c92be1aa29:backend/tests/test_notification_refund_return_durable.py:generic-api-key:753
+# A settings-test key id, older than the razorpay-key-id rule.
+6caf9ebdccd0ac584b6563dfb76b3b3793f6a97d:backend/tests/test_secret_keys.py:razorpay-key-id:136
