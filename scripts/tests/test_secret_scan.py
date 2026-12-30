@@ -242,14 +242,16 @@ class DetectionTests(unittest.TestCase):
 
     def test_a_literal_default_is_reported(self):
         pw, key = value(20), value(50)
+        # Names are variables so these lines are not findings themselves.
+        pg, django = "POSTGRES_PASSWORD", "DJANGO_SECRET_KEY"
         self.assert_all_reported(
             {
-                "compose default": f"POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:-{pw}}}",
-                "shell default": f'export DJANGO_SECRET_KEY="${{DJANGO_SECRET_KEY:-{key}}}"',
-                "unset-only default": f"PGPASSWORD: ${{PGPASSWORD-{pw}}}",
-                "assigning default": f': "${{SECRET_KEY:={key}}}"',
-                "nested default": f"POSTGRES_PASSWORD=${{A:-${{B:-{pw}}}}}",
-                "text after a reference": f"POSTGRES_PASSWORD=${{A}}{pw}",
+                "compose default": f"{pg}: ${{{pg}:-{pw}}}",
+                "shell default": f'export {django}="${{{django}:-{key}}}"',
+                "unset-only default": f"{pg}: ${{{pg}-{pw}}}",
+                "assigning default": f': "${{{django}:={key}}}"',
+                "nested default": f"{pg}=${{A:-${{B:-{pw}}}}}",
+                "text after a reference": f"{pg}=${{A}}{pw}",
                 "url default": "postgres://shop:" + f"${{PW:-{pw}}}@db/x",
                 "url, default user": f"postgres://${{U:-shop}}:{pw}@db/x",
             }
