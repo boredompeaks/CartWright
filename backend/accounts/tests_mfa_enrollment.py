@@ -220,6 +220,11 @@ class EnrollmentTokenTests(OnboardingCase):
         )
         self.assertEqual(response.status_code, 403, response.data)
 
+    def test_a_customer_page_offers_no_mfa_actions(self):
+        customer = User.objects.create_user("buyer", password=PASSWORD)
+        response = self.admin(self.owner).get(f"/admin/auth/user/{customer.pk}/change/")
+        self.assertNotContains(response, action_url(customer, "reset"))
+
 
 class RecoveryCodeTests(OnboardingCase):
     def setUp(self):
