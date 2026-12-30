@@ -4,7 +4,10 @@
 
 {% block content %}
   {% if optional and not refusal %}
-    <p>Two-factor is optional for {{ target.username }}. They are asked for a code only once they have finished setting it up; without it they sign in with a password.</p>
+    <p>Two-factor is optional for {{ target.username }}. They are asked for a code only once they have finished setting it up; without it they sign in with a password. This also signs them out of the admin.</p>
+  {% endif %}
+  {% if not target.is_staff and not refusal %}
+    <p>{{ target.username }} is not staff, so no new token is issued.</p>
   {% endif %}
   {% if refusal %}
     <p class="errornote">{{ refusal }}</p>
