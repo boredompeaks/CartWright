@@ -470,6 +470,12 @@ paths:
                     access: eyJhbGciOiJIUzI1NiJ9.example.access-token
                     cart_id: 41
           description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: The account is busy. Retry after `Retry-After`.
   /api/v1/account/logout/:
     post:
       operationId: account_logout_create
@@ -747,7 +753,7 @@ paths:
     get:
       operationId: account_mfa_status_retrieve
       description: Says whether two-factor authentication is on for the signed-in
-        staff member.
+        staff member, and whether a device replacement is still unfinished.
       summary: Check two-factor status
       tags:
       - 'Admin: Sign-in'
@@ -758,7 +764,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MfaEnabledResponse'
+                $ref: '#/components/schemas/MfaStatusResponse'
           description: ''
         '403':
           content:
@@ -1027,6 +1033,12 @@ paths:
                     access: eyJhbGciOiJIUzI1NiJ9.example.access-token
                     cart_id: 41
           description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: The account is busy. Retry after `Retry-After`.
   /api/v1/account/token/refresh/:
     post:
       operationId: account_token_refresh_create
@@ -6115,6 +6127,19 @@ components:
       - otpauth_uri
       - qr_data_uri
       - secret
+    MfaStatusResponse:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: Sign-in asks for a code.
+        replacement_unfinished:
+          type: boolean
+          description: A new device was set up and never confirmed. Finish setup,
+            or ask an administrator to reset two-factor.
+      required:
+      - enabled
+      - replacement_unfinished
     MfaTrustRequest:
       type: object
       properties:

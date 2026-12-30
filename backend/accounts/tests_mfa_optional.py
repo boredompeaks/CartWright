@@ -1,10 +1,13 @@
 """Two-factor any active staff member may turn on, and is then held to."""
 
 import threading
+from io import StringIO
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth.models import Group, User
 from django.core.cache import cache
+from django.core.management import call_command
 from django.db import connection
 from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.utils.encoding import force_bytes
@@ -13,7 +16,8 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 
 from accounts import mfa_enrollment
-from accounts.models import ApiKey, MFAEnrollmentToken, TOTPDevice
+from accounts.login_backoff import AccountLoginBackoff
+from accounts.models import ApiKey, FactorGeneration, MFAEnrollmentToken, TOTPDevice
 from accounts.tests_mfa_enrollment import (
     BASE,
     PASSWORD,
@@ -283,7 +287,12 @@ class OptionalEnrollmentTests(DoorCase):
             "mfa/confirm", client, {"code": self.fresh_code(secret)}
         )
         self.assertEqual(confirm.status_code, 200, confirm.data)
+        self.assertFalse(TOTPDevice.objects.get().replacing)
         client = self.session(self.joiner, self.fresh_code(secret))
+        status = client.get(f"{BASE}/mfa/status/")
+        self.assertEqual(
+            status.data, {"enabled": True, "replacement_unfinished": False}
+        )
         off = self.with_code("mfa/disable", client, {"code": self.fresh_code(secret)})
         self.assertEqual(off.status_code, 200, off.data)
         self.assertEqual(self.sign_in(self.joiner).status_code, 200)
@@ -302,6 +311,87 @@ class OptionalEnrollmentTests(DoorCase):
         _, response = self.act("reset")
         self.assertEqual(response.status_code, 302, response.content)
         self.assertEqual(self.sign_in(self.joiner).status_code, 200)
+
+    def assert_two_factor_reported_on(self, client, way):
+        cache.clear()
+        status = client.get(f"{BASE}/mfa/status/")
+        self.assertEqual(status.data, {"enabled": True, "replacement_unfinished": True})
+        for path in ("mfa/disable", "mfa/trust", "mfa/recovery-codes"):
+            with self.subTest(path=path):
+                response = self.with_code(path, client, {"code": "123456"})
+                self.assertEqual(response.status_code, 400, response.data)
+                message = response.data["details"]["code"][0]
+                self.assertIn("still on", message)
+                self.assertIn(way, message)
+
+    def test_an_unfinished_replacement_is_not_reported_as_off(self):
+        client = self.carried(self.start_replacing())
+        self.assert_two_factor_reported_on(client, "Finish setup")
+        User.objects.filter(pk=self.joiner.pk).update(is_staff=False)
+        self.assert_two_factor_reported_on(client, "reset")
+
+    def leave_staff_mid_replacement(self):
+        self.start_replacing()
+        User.objects.filter(pk=self.joiner.pk).update(is_staff=False)
+
+    def test_a_former_staff_member_is_offered_reset_and_no_token(self):
+        self.leave_staff_mid_replacement()
+        page = self.admin(self.owner).get(f"/admin/auth/user/{self.joiner.pk}/change/")
+        self.assertContains(page, action_url(self.joiner, "reset"))
+        self.assertNotContains(page, action_url(self.joiner, "enrollment-token"))
+        url = action_url(self.joiner, "enrollment-token")
+        for method in ("get", "post"):
+            with self.subTest(method=method):
+                response = getattr(self.admin(self.owner), method)(url)
+                self.assertContains(response, "Use Reset MFA", status_code=403)
+                self.assertNotContains(response, 'name="generation"', status_code=403)
+        self.assertFalse(MFAEnrollmentToken.objects.exists())
+
+    def test_a_token_is_refused_if_staff_status_went_after_the_page_opened(self):
+        self.start_replacing()
+        generation = FactorGeneration.of(self.joiner)
+        User.objects.filter(pk=self.joiner.pk).update(is_staff=False)
+        with self.assertRaisesMessage(mfa_enrollment.Refused, "Use Reset MFA"):
+            mfa_enrollment.issue_token(self.owner, self.joiner, generation)
+        self.assertFalse(MFAEnrollmentToken.objects.exists())
+
+    def test_a_former_staff_member_is_told_at_sign_in_to_ask_for_a_reset(self):
+        self.leave_staff_mid_replacement()
+        for _ in range(settings.ACCOUNT_LOGIN_BACKOFF_THRESHOLD + 1):
+            staff_door = self.sign_in(self.joiner)
+        self.assertEqual(staff_door.status_code, 400, staff_door.data)
+        self.assertIn("reset your two-factor", staff_door.data["details"]["totp"][0])
+        self.assertEqual(AccountLoginBackoff().retry_after(self.joiner.username), 0)
+        shop_door = self.sign_in(self.joiner, "storefront/login")
+        self.assertEqual(shop_door.status_code, 403, shop_door.data)
+        self.assertIn("reset your two-factor", shop_door.data["error"])
+
+    def test_disable_after_an_older_release_confirmed_the_swap(self):
+        # It enables the device without knowing about `replacing`.
+        secret = self.enroll_joiner()
+        client = self.session(self.joiner, self.fresh_code(secret))
+        TOTPDevice.objects.update(replacing=True)
+        off = self.with_code("mfa/disable", client, {"code": self.fresh_code(secret)})
+        self.assertEqual(off.status_code, 200, off.data)
+        self.assertEqual(self.sign_in(self.joiner).status_code, 200)
+
+    def test_server_enrollment_finishes_a_superuser_replacement(self):
+        TOTPDevice.objects.create(user=self.owner, replacing=True, secret="A" * 32)
+        call_command("enroll_superuser_mfa", self.owner.username, stdout=StringIO())
+        self.assertFalse(TOTPDevice.objects.get(user=self.owner).replacing)
+
+    def test_what_a_password_sign_in_costs_without_a_device(self):
+        # account: queries at the staff door, at the shop door
+        for kind, expected in (("customer", (12, 9)), ("catalogue", (13, 10))):
+            user = account(kind, NONE, f"cost-{kind}")
+            for door, queries in zip(
+                ("login", "storefront/login"), expected, strict=True
+            ):
+                with self.subTest(kind=kind, door=door):
+                    self.sign_in(user, door)
+                    with self.assertNumQueries(queries):
+                        response = self.sign_in(user, door)
+                    self.assertEqual(response.status_code, 200, response.data)
 
     def test_gaining_a_sensitive_role_without_a_device_requires_one(self):
         self.joiner.groups.add(Group.objects.get_or_create(name=ROLE_FINANCE)[0])

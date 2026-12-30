@@ -42,7 +42,9 @@ All notable changes to Cartwright are recorded here. The format follows
   code at every sign-in, whatever its role; a former staff member who still has
   one signs in on the staff sign-in page until an admin resets it. Replacing a
   device keeps two-factor on: sign-in waits until the new one is confirmed or an
-  admin resets the account. Adds one column (`accounts.0012`); run the
+  admin resets the account. `mfa/status/` then answers `enabled: true` with the
+  new field `replacement_unfinished`. A former staff member in that state can
+  only be reset; no enrollment token is issued to them. Adds one column (`accounts.0012`); run the
   migration as usual.
 - `POST admin/orders/{id}/fulfill/` takes `to_status`, the step the caller means.
   Anything but the order's next step is a 409 that changes nothing.

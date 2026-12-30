@@ -8,8 +8,9 @@ is on is asked for it, however they came to have it.
 from django.db import transaction
 
 from common.locking import lock_user
-from common.permissions import requires_mfa
+from common.permissions import may_enroll_mfa, requires_mfa
 
+from .mfa_messages import MFA_ENROLLMENT_REQUIRED, MFA_RESET_REQUIRED
 from .models import TOTPDevice
 
 
@@ -27,3 +28,8 @@ def sign_in_factor(user):
         device = TOTPDevice.objects.filter(user=user).first()
     active = device if device is not None and device.is_active else None
     return (device is not None and device.is_on) or requires_mfa(user), active
+
+
+def no_device_message(user):
+    """What to tell someone who owes a code and has no device that can give one."""
+    return MFA_ENROLLMENT_REQUIRED if may_enroll_mfa(user) else MFA_RESET_REQUIRED

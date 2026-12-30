@@ -9,10 +9,13 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from products.serializers import ProductSerializer
 
 from . import mfa_trust
-from .mfa_messages import MFA_SIGN_IN_CODE_INVALID, MFA_SIGN_IN_CODE_REQUIRED
-from .mfa_policy import factor_applies, sign_in_factor
+from .mfa_messages import (
+    MFA_RESET_REQUIRED,
+    MFA_SIGN_IN_CODE_INVALID,
+    MFA_SIGN_IN_CODE_REQUIRED,
+)
+from .mfa_policy import factor_applies, no_device_message, sign_in_factor
 from .models import (
-    MFA_ENROLLMENT_REQUIRED,
     Address,
     FactorGeneration,
     PendingEmailVerification,
@@ -114,7 +117,8 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
         code_required, device = sign_in_factor(self.user)
         if code_required:
             if device is None:
-                raise serializers.ValidationError({"totp": [MFA_ENROLLMENT_REQUIRED]})
+                message = no_device_message(self.user)
+                raise serializers.ValidationError({"totp": [message]})
             if not mfa_trust.is_trusted_device(
                 self.context["request"], self.user, device
             ):
@@ -187,7 +191,10 @@ class StorefrontTokenObtainPairSerializer(TokenObtainPairSerializer):
 
     def validate(self, attrs):
         data = super().validate(attrs)
-        code_required, _ = sign_in_factor(self.user)
+        code_required, device = sign_in_factor(self.user)
         if code_required:
+            # The staff page cannot help someone only a reset can.
+            if device is None and no_device_message(self.user) == MFA_RESET_REQUIRED:
+                raise PermissionDenied(MFA_RESET_REQUIRED)
             raise PermissionDenied(MFA_STAFF_LOGIN_REQUIRED)
         return data

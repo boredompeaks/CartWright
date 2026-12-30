@@ -59,7 +59,7 @@ from products.models import Product, ProductImage, ProductVariant
 
 from . import mfa_enrollment, mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
-from .mfa_messages import MFA_APP_CODE_NEEDED
+from .mfa_messages import MFA_APP_CODE_NEEDED, MFA_RESET_REQUIRED
 from .models import (
     MFA_CODE_INVALID,
     MFA_ENROLLMENT_REQUIRED,
@@ -102,6 +102,16 @@ _MESSAGE_RESPONSE = inline_serializer(
 _ENABLED_RESPONSE = inline_serializer(
     name="MfaEnabledResponse",
     fields={"enabled": serializers.BooleanField()},
+)
+_STATUS_RESPONSE = inline_serializer(
+    name="MfaStatusResponse",
+    fields={
+        "enabled": serializers.BooleanField(help_text="Sign-in asks for a code."),
+        "replacement_unfinished": serializers.BooleanField(
+            help_text="A new device was set up and never confirmed. Finish setup, "
+            "or ask an administrator to reset two-factor."
+        ),
+    },
 )
 _EMAIL_REQUEST = inline_serializer(
     name="AccountEmailRequest",
@@ -605,30 +615,28 @@ class LoginView(TokenObtainPairView):
             details = exc.detail if isinstance(exc, DRFValidationError) else {}
             if not (
                 isinstance(details, dict)
-                and details.get("totp") == [MFA_ENROLLMENT_REQUIRED]
+                and details.get("totp")
+                in ([MFA_ENROLLMENT_REQUIRED], [MFA_RESET_REQUIRED])
             ):
                 backoff.record_failure(username)
             self._record_login(request, succeeded=False)
             raise
         backoff.record_success(username)
-        self._record_login(request, succeeded=True)
+        user = self._serializer.user
+        self._record_login(request, succeeded=True, user=user)
         # The guest basket follows the signed-in account; none mints nothing.
-        user = self._logged_in_user(request)
-        if user is not None:
-            cart = merge_session_cart_into_user_cart(request, user)
-            if cart is not None:
-                response.data["cart_id"] = cart.pk
+        cart = merge_session_cart_into_user_cart(request, user)
+        if cart is not None:
+            response.data["cart_id"] = cart.pk
         return _set_refresh_cookie(response)
 
-    @staticmethod
-    def _logged_in_user(request):
-        # The username lookup is safe: the serializer already validated that exact name.
-        payload = request.data if isinstance(request.data, dict) else {}
-        username = str(payload.get("username", "") or "")
-        return User.objects.filter(username=username).first()
+    def get_serializer(self, *args, **kwargs):
+        # Kept for the user it authenticated.
+        self._serializer = super().get_serializer(*args, **kwargs)
+        return self._serializer
 
     @staticmethod
-    def _record_login(request, succeeded):
+    def _record_login(request, succeeded, user=None):
         # request.data may be a non-dict JSON body.
         payload = request.data if isinstance(request.data, dict) else {}
         username = str(payload.get("username", "") or "")
@@ -636,7 +644,7 @@ class LoginView(TokenObtainPairView):
             AuditEvent.EventType.AUTH_LOGIN
             if succeeded
             else AuditEvent.EventType.AUTH_LOGIN_FAILED,
-            actor=User.objects.filter(username=username).first(),
+            actor=user or User.objects.filter(username=username).first(),
             detail={"username": username},
         )
 
@@ -1413,6 +1421,19 @@ def _keep_signed_in(request, user):
     return carry
 
 
+def _no_active_device(user):
+    """The refusal for an action that needs a working authenticator."""
+    message = "Multi-factor authentication is not enabled."
+    if TOTPDevice.is_on_for(user):
+        way = (
+            "Finish setup, or ask an administrator to reset it."
+            if may_enroll_mfa(user)
+            else "Ask an administrator to reset it."
+        )
+        message = f"Two-factor is still on: a replacement is unfinished. {way}"
+    return Response({"code": [message]}, status=status.HTTP_400_BAD_REQUEST)
+
+
 class MFAStatusView(APIView):
     # Never returns the secret.
 
@@ -1421,9 +1442,13 @@ class MFAStatusView(APIView):
     throttle_scope = "auth"
 
     @api_docs.mfa_status
-    @extend_schema(responses={200: _ENABLED_RESPONSE, 403: ERROR_ENVELOPE_REF})
+    @extend_schema(responses={200: _STATUS_RESPONSE, 403: ERROR_ENVELOPE_REF})
     def get(self, request):
-        return Response({"enabled": TOTPDevice.active_for(request.user) is not None})
+        device = TOTPDevice.objects.filter(user=request.user).first()
+        on = device is not None and device.is_on
+        return Response(
+            {"enabled": on, "replacement_unfinished": on and not device.is_active}
+        )
 
 
 class MFASetupView(APIView):
@@ -1630,10 +1655,7 @@ class MFADisableView(APIView):
             user=request.user, enabled=True, confirmed_at__isnull=False
         ).first()
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _no_active_device(request.user)
         code = _body_value(request, "code")
         if refusal := _app_code_refusal(code):
             return refusal
@@ -1681,10 +1703,7 @@ class MFARecoveryCodesView(APIView):
     def post(self, request):
         device = TOTPDevice.active_for(request.user)
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _no_active_device(request.user)
         code = _body_value(request, "code")
         if refusal := _app_code_refusal(code):
             return refusal
@@ -1729,10 +1748,7 @@ class MFATrustDeviceView(APIView):
         generation = FactorGeneration.of(request.user)
         device = TOTPDevice.active_for(request.user)
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _no_active_device(request.user)
         code = _body_value(request, "code")
         if refusal := _app_code_refusal(code):
             return refusal

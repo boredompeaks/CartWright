@@ -20,7 +20,8 @@ Create and revoke keys under **API keys** in the admin (`/admin/api-keys/`).
   key never works beside test ones.
 - Creating a key needs multi-factor authentication on your account and a fresh
   code. If your role does not require it, you can still turn it on: ask an
-  administrator for an enrollment token. You are then asked for a code at every
+  administrator for an enrollment token, then follow
+  [the enrollment steps](../../INTEGRATION.md#staff-second-factor). You are then asked for a code at every
   sign-in.
 - The key is shown once. Only a hash and the first 16 characters are kept.
 - It expires after 90 days unless you choose otherwise (at most 365).

@@ -727,7 +727,7 @@ class MFAEnrollmentTests(ApiTestCase):
         self.auth(token)
         res = self.client.get("/api/v1/account/mfa/status/")
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.data, {"enabled": True})
+        self.assertEqual(res.data, {"enabled": True, "replacement_unfinished": False})
 
     def test_device_str_names_the_user_without_secret(self):
         device = enroll_via_model(self.boss)
@@ -854,7 +854,9 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
                     self.assertIsNotNone(token, res.data)
                     res = client.get(self.STATUS)
                     self.assertEqual(res.status_code, 200, res.data)
-                    self.assertEqual(res.data, {"enabled": True})
+                    self.assertEqual(
+                        res.data, {"enabled": True, "replacement_unfinished": False}
+                    )
                     res = client.post(
                         self.TRUST, {"code": code_after(device)}, format="json"
                     )

@@ -37,6 +37,7 @@ from orders.models import Order
 from .mfa_enrollment import (
     Refused,
     issue_token,
+    refusal_to_issue_token,
     refusal_to_manage,
     reset_mfa,
     send_token_email,
@@ -65,15 +66,17 @@ SELF_EDIT_MESSAGE = "You can't change your own roles or permissions. Ask another
 # Carries a new token across the redirect: signed, read once, never server-side.
 MFA_TOKEN_COOKIE = "mfa_new_token"
 
-# URL slug -> (service, button label, what the confirmation page says).
+# URL slug -> (why not, service, button label, what the confirmation page says).
 MFA_ACTIONS = {
     "enrollment-token": (
+        refusal_to_issue_token,
         issue_token,
         "Issue enrollment token",
         "Any earlier token for this account stops working, and they are signed out "
         "of older admin sessions.",
     ),
     "reset": (
+        refusal_to_manage,
         reset_mfa,
         "Reset MFA",
         "Removes their device and recovery codes, revokes their API keys, ends "
@@ -488,9 +491,12 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             '<a href="{}">{}</a>',
             (
                 (reverse("admin:auth_user_mfa", args=[obj.pk, action]), label)
-                for action, (_, label, _) in MFA_ACTIONS.items()
+                for action, (_, _, label, _) in MFA_ACTIONS.items()
+                if action != "enrollment-token" or may_enroll_mfa(obj)
             ),
         )
+        if not may_enroll_mfa(obj):
+            state = f"{state} They are not staff: Reset MFA removes it."
         if _mfa_is_optional(obj):
             state = f"{state} Two-factor is optional for this account."
         return format_html("<p>{}</p><p>{}</p>", state, links)
@@ -511,8 +517,8 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         target = self.get_object(request, str(object_id))
         if target is None:
             raise Http404
-        perform, label, warning = MFA_ACTIONS[action]
-        refusal = refusal_to_manage(request.user, target)
+        refusal_to, perform, label, warning = MFA_ACTIONS[action]
+        refusal = refusal_to(request.user, target)
         if request.method == "POST" and not refusal:
             try:
                 token = perform(request.user, target, request.POST.get("generation"))

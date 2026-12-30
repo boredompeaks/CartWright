@@ -2,6 +2,12 @@
 
 from config.api_docs import operation
 from config.api_tags import ADMIN_SIGN_IN, STORE_ACCOUNT, STORE_CATALOGUE
+from config.openapi import ERROR_ENVELOPE_REF
+
+from .serializers import (
+    MFATokenObtainPairSerializer,
+    StorefrontTokenObtainPairSerializer,
+)
 
 _ACCESS = {"access": "eyJhbGciOiJIUzI1NiJ9.example.access-token", "cart_id": 41}
 _ADDRESS = {
@@ -14,6 +20,7 @@ _ADDRESS = {
     "phone": "9000000000",
     "is_default": True,
 }
+_SIGN_IN_BUSY = "The account is busy. Retry after `Retry-After`."
 _EMAIL = {"email": "asha@example.com"}
 _CODE = {"code": "123456"}
 _THROTTLED = "Too many attempts. Wait for the `Retry-After` time."
@@ -104,6 +111,8 @@ storefront_login = operation(
     "and must use `account/login/`.",
     sends={"username": "asha_example", "password": "correct-horse-battery-example"},
     returns=_ACCESS,
+    responses={200: StorefrontTokenObtainPairSerializer, 409: ERROR_ENVELOPE_REF},
+    errors={409: _SIGN_IN_BUSY},
 )
 login = operation(
     ADMIN_SIGN_IN,
@@ -119,6 +128,8 @@ login = operation(
         "totp": "123456",
     },
     returns=_ACCESS,
+    responses={200: MFATokenObtainPairSerializer, 409: ERROR_ENVELOPE_REF},
+    errors={409: _SIGN_IN_BUSY},
 )
 refresh = operation(
     STORE_ACCOUNT,
@@ -269,7 +280,8 @@ api_key_revoke = operation(
 mfa_status = operation(
     ADMIN_SIGN_IN,
     "Check two-factor status",
-    "Says whether two-factor authentication is on for the signed-in staff member.",
+    "Says whether two-factor authentication is on for the signed-in staff member, "
+    "and whether a device replacement is still unfinished.",
     errors={403: _NOT_STAFF},
 )
 mfa_setup = operation(

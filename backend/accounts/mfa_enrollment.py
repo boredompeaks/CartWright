@@ -48,6 +48,12 @@ ALREADY_ENROLLED = (
 )
 
 
+TOKEN_USELESS = (
+    "This account is not staff, so it can't set up an authenticator. Use Reset MFA: "
+    "it removes their two-factor and they sign in with their password."
+)
+
+
 class Refused(Exception):
     """The message is safe to show and says what to do next."""
 
@@ -89,6 +95,13 @@ def refusal_to_manage(actor, target):
     return None
 
 
+def refusal_to_issue_token(actor, target):
+    refusal = refusal_to_manage(actor, target)
+    if refusal is None and not may_enroll_mfa(target):
+        return TOKEN_USELESS
+    return refusal
+
+
 def _outranks(target, actor):
     roles = target.groups.filter(name__in=STAFF_ROLES).values_list("name", flat=True)
     return any(not user_may_assign_role(actor, role) for role in roles) or bool(
@@ -115,6 +128,8 @@ def issue_token(actor, target, generation):
     """A new token for a staff member with no device; the old one dies."""
     with transaction.atomic():
         target = _lock_manageable(actor, target, generation)
+        if not may_enroll_mfa(target):
+            raise Refused(TOKEN_USELESS)
         if TOTPDevice.active_for(target) is not None:
             raise Refused("They already have a device. Use Reset MFA instead.")
         # So a second submit of the same page cannot kill the token just sent.

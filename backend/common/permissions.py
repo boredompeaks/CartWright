@@ -68,10 +68,20 @@ def user_has_capability(user: User | AnonymousUser | None, capability: str) -> b
     A user signed in with an API key also needs it among the key's scopes. The
     check is here so that no caller of this function can forget it.
     """
+    return user_has_any_capability(user, frozenset({capability}))
+
+
+def user_has_any_capability(
+    user: User | AnonymousUser | None, capabilities: frozenset[str]
+) -> bool:
+    """:func:`user_has_capability` for any of several, reading the roles once."""
     key = getattr(user, "acting_api_key", None)
-    if key is not None and capability not in key.capabilities:
+    if key is not None:
+        capabilities &= key.capabilities
+    if not capabilities:
         return False
-    return bool(get_user_roles(user) & CAPABILITY_ROLES.get(capability, frozenset()))
+    roles = get_user_roles(user)
+    return any(roles & CAPABILITY_ROLES.get(name, frozenset()) for name in capabilities)
 
 
 class CapabilityPermission(BasePermission):
@@ -280,12 +290,9 @@ def requires_mfa(user: User | AnonymousUser | None) -> bool:
     """
     if not (user and user.is_authenticated):
         return False
-    # A capability is HELD when any of the user's roles appears in its
-    # ``CAPABILITY_ROLES`` row; intersecting the role names with the
-    # capability names would compare two different namespaces.
-    return is_privileged(user) or any(
-        user_has_capability(user, capability)
-        for capability in MFA_REQUIRED_CAPABILITIES
+    # ``is_privileged``'s two arms, joined to the set so roles are read once.
+    return user.is_superuser or user_has_any_capability(
+        user, MFA_REQUIRED_CAPABILITIES | {"staff.manage"}
     )
 
 
