@@ -1,0 +1,9 @@
+The gateway never confirmed these refunds, so the money may or may not have
+moved. Each order refuses other refunds until this is resolved.
+
+{% for row in rows %}- order {{ row.order }}: refund {{ row.refund }}, amount {{ row.amount }}
+{% endfor %}
+For an API refund, send the same request again with the same Idempotency-Key.
+Otherwise, or if that cannot be done, run for each order:
+
+  manage.py reconcile_refund_attempts --order ORDER_ID
