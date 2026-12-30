@@ -547,6 +547,10 @@ jobs:
 
       - name: pre-commit run --all-files
         if: steps.changes.outputs.real == 'true'
+        # The gitleaks hook scans staged changes, of which CI has none; the
+        # required `gitleaks` check covers CI.
+        env:
+          SKIP: gitleaks
         run: pre-commit run --all-files --show-diff-on-failure
 
       # Scoped to common/, orders/state.py and the money-path order modules
