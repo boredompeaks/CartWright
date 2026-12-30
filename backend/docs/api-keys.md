@@ -85,10 +85,13 @@ All those given must match.
 | `q` | part of the order number, in any letter case |
 
 A value that does not exist, a blank one or a repeated filter is a `400`, never an
-empty or unfiltered list. So is any other query parameter from a key, apart from
-`page` and `page_size`. Give times an offset, such as `2026-12-01T00:00:00Z`;
+empty or unfiltered list. So is any query name other than these filters, `page`,
+`page_size` and `format`. Give times an offset, such as `2026-12-01T00:00:00Z`;
 without one they are read in the server's time zone. In a URL, write the `+` of an
 offset as `%2B`.
+
+When acting on a filtered list changes it (fulfilling every `unfulfilled` order,
+say), the rows move up: read page 1 again instead of going on to page 2.
 
 ### Retrying safely
 

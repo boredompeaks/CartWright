@@ -101,6 +101,8 @@ _PAGE_PARAMS = [
 
 
 @extend_schema(
+    description="All filters given must match. Unknown query names and values that "
+    "cannot match are refused. In a URL, write the `+` of a time offset as `%2B`.",
     parameters=[OrderFilters, *_PAGE_PARAMS],
     responses={
         200: _ORDER_PAGE,
@@ -115,9 +117,7 @@ _PAGE_PARAMS = [
 def admin_order_list(request):
     """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
     is the gate, so the queryset is unscoped unlike the customer list."""
-    # Keys only: a signed-in client may already send names this list ignores.
-    if isinstance(request.auth, ApiKey):
-        refuse_unknown(request.query_params, "page", HISTORY_PAGE_SIZE_QUERY_PARAM)
+    refuse_unknown(request.query_params, "page", HISTORY_PAGE_SIZE_QUERY_PARAM)
     orders = filter_orders(
         with_order_read_relations(Order.objects), request.query_params
     ).order_by("-created_at", "-id")

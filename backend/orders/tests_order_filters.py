@@ -3,6 +3,8 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+from django.test import override_settings
+
 from accounts.tests_api_keys import key_client, make_key, staff_user
 from common.testing import ApiTestCase
 from orders.models import Order
@@ -110,17 +112,54 @@ class OrderFilterTests(ApiTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("status", response.json()["details"])
 
-    def test_a_misspelt_filter_from_a_key_is_refused(self):
-        for name in ("fulfillment_status", "order_number", "created_since", "Status"):
-            with self.subTest(name):
-                response = self.api.get(LIST, {name: "unfulfilled"})
-                self.assertEqual(response.status_code, 400)
-                self.assertIn(name, response.json()["details"])
+    def test_a_date_outside_the_calendar_is_refused_in_any_server_zone(self):
+        for zone, value in [
+            ("Asia/Kolkata", "0001-01-01"),
+            ("Asia/Kolkata", "0001-01-01T00:00:00+05:30"),
+            ("America/New_York", "9999-12-31T23:00:00"),
+            ("America/New_York", "9999-12-31T23:00:00-05:00"),
+        ]:
+            for name in ("created_after", "created_before"):
+                with self.subTest(zone=zone, name=name, value=value):
+                    with override_settings(TIME_ZONE=zone):
+                        response = self.api.get(LIST, {name: value})
+                    self.assertEqual(response.status_code, 400, response.content)
+                    self.assertIn("out of range", response.json()["details"][name][0])
 
-    def test_a_signed_in_client_may_send_other_names(self):
+    def refusal(self, name, value):
+        response = self.api.get(LIST, {name: value})
+        self.assertEqual(response.status_code, 400, response.content)
+        return response.json()["details"][name][0]
+
+    def test_a_bad_choice_lists_the_allowed_values(self):
+        for name, allowed in [
+            ("status", "pending, confirmed, shipped, delivered, cancelled"),
+            ("payment_status", "partially_refunded"),
+            ("fulfilment_status", "unfulfilled, partially_fulfilled, fulfilled"),
+        ]:
+            with self.subTest(name):
+                self.assertIn(allowed, self.refusal(name, "shiped"))
+
+    def test_a_plus_that_arrived_as_a_space_says_how_to_send_it(self):
+        for value in ("2026-12-01T00:00:00 05:30", "2026-12-01T00:00 0530"):
+            with self.subTest(value):
+                self.assertIn("%2B", self.refusal("created_after", value))
+        self.assertNotIn("%2B", self.refusal("created_after", "2026-13-01 05:30"))
+
+    def test_a_misspelt_filter_is_refused_for_every_caller(self):
         self.api_login(self.user.username)
-        response = self.client.get(LIST, {"_": "1", "status": "shipped"})
-        self.assertEqual(response.json()["count"], 2)
+        for client in (self.api, self.client):
+            for name in ("fulfillment_status", "order_number", "Status", "_"):
+                with self.subTest(client=client, name=name):
+                    response = client.get(LIST, {name: "unfulfilled"})
+                    self.assertEqual(response.status_code, 400, response.content)
+                    message = response.json()["details"][name][0]
+                    for known in ("fulfilment_status", "created_before", "page_size"):
+                        self.assertIn(known, message)
+
+    def test_paging_and_format_names_are_not_filters_to_refuse(self):
+        params = {"page": 1, "page_size": 5, "format": "json"}
+        self.assertEqual(self.found(**params), [4, 3, 2, 1])
 
     def test_paging_counts_the_filtered_orders(self):
         params = {"payment_status": "captured", "page_size": 1, "page": 2}

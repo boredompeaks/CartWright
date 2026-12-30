@@ -30,6 +30,8 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Changed
 
+- **`GET admin/orders/` no longer ignores query names.** A parameter that used to
+  be ignored may now filter the list, and an unknown one is a 400.
 - **API keys made in 1.0.0 can no longer issue refunds or delete products.** Their
   other uses keep working until they expire. For refunds, create a key with the
   `refunds.create` scope and its limits.

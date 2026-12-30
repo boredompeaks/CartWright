@@ -1410,9 +1410,8 @@ paths:
   /api/v1/admin/orders/:
     get:
       operationId: admin_orders_retrieve
-      description: |-
-        GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
-        is the gate, so the queryset is unscoped unlike the customer list.
+      description: All filters given must match. Unknown query names and values that
+        cannot match are refused. In a URL, write the `+` of a time offset as `%2B`.
       parameters:
       - in: query
         name: created_after

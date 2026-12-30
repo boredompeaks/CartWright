@@ -1,6 +1,9 @@
 """The query filters of the staff order list."""
 
+import re
+
 from rest_framework import serializers
+from rest_framework.settings import api_settings
 
 from ..models import Order
 from ..state import (
@@ -9,24 +12,47 @@ from ..state import (
     STATUS_CHOICES,
 )
 
+# A time followed by a space and an offset: the "+" was decoded on the way in.
+_SPACED_OFFSET = re.compile(r":\d{2}(\.\d+)? \d{2}(:?\d{2})?$")
+
+
+class _FilterTime(serializers.DateTimeField):
+    default_error_messages = {
+        "spaced_offset": 'In a URL, write the "+" of a time offset as %2B.',
+        "overflow": "Date is out of range. Use one nearer to today.",
+    }
+
+    def to_internal_value(self, value):
+        if _SPACED_OFFSET.search(value):
+            self.fail("spaced_offset")
+        try:
+            return super().to_internal_value(value)
+        except OverflowError:
+            # DRF lets a time with no offset overflow while localizing it.
+            self.fail("overflow")
+
+
+def _one_of(choices):
+    allowed = ", ".join(value for value, _ in choices)
+    message = f'"{{input}}" is not a valid choice. Use one of: {allowed}.'
+    return serializers.ChoiceField(
+        choices=choices, required=False, error_messages={"invalid_choice": message}
+    )
+
 
 class OrderFilters(serializers.Serializer):
     """Every filter given must match. A value that cannot match is refused, so a
     typo never reads as "there are none" and a blank never reads as "all"."""
 
-    status = serializers.ChoiceField(choices=STATUS_CHOICES, required=False)
-    payment_status = serializers.ChoiceField(
-        choices=PAYMENT_STATUS_CHOICES, required=False
-    )
-    fulfilment_status = serializers.ChoiceField(
-        choices=FULFILMENT_STATUS_CHOICES, required=False
-    )
-    created_after = serializers.DateTimeField(
+    status = _one_of(STATUS_CHOICES)
+    payment_status = _one_of(PAYMENT_STATUS_CHOICES)
+    fulfilment_status = _one_of(FULFILMENT_STATUS_CHOICES)
+    created_after = _FilterTime(
         required=False,
         help_text="Created at or after this ISO 8601 time. Without an offset it is "
         "read in the server's time zone.",
     )
-    created_before = serializers.DateTimeField(
+    created_before = _FilterTime(
         required=False,
         help_text="Created before this ISO 8601 time, not at it.",
     )
@@ -34,6 +60,7 @@ class OrderFilters(serializers.Serializer):
         required=False,
         max_length=Order._meta.get_field("order_number").max_length,
         help_text="Part of the order number, in any letter case.",
+        error_messages={"blank": "Give part of an order number, or leave q out."},
     )
 
     LOOKUPS = {
@@ -54,13 +81,15 @@ class OrderFilters(serializers.Serializer):
         return attrs
 
 
-def refuse_unknown(query_params, *others):
+def refuse_unknown(query_params, *paging):
     """A misspelt filter would otherwise be ignored and return every order."""
-    unknown = sorted(set(query_params) - set(OrderFilters.LOOKUPS) - set(others))
+    known = [*OrderFilters.LOOKUPS, *paging]
+    unknown = sorted(
+        set(query_params) - set(known) - {api_settings.URL_FORMAT_OVERRIDE}
+    )
     if unknown:
-        raise serializers.ValidationError(
-            {name: ["is not a filter here"] for name in unknown}
-        )
+        message = f"Unknown filter. Use one of: {', '.join(known)}."
+        raise serializers.ValidationError({name: [message] for name in unknown})
 
 
 def filter_orders(orders, query_params):
@@ -70,7 +99,7 @@ def filter_orders(orders, query_params):
     ]
     if repeated:
         raise serializers.ValidationError(
-            {name: ["may be given only once"] for name in repeated}
+            {name: ["may be given only once; send one value"] for name in repeated}
         )
     # A plain dict: from a QueryDict, DRF would drop a blank value unread.
     filters = OrderFilters(data=query_params.dict())
