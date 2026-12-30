@@ -40,9 +40,8 @@
         <td>{{ key.last_used_at|default:"Never" }}</td>
         <td>{{ key.expires_at }}</td>
         <td>
-          {% if key.revoked_at %}Revoked
-          {% else %}
-            {% if key.expires_at <= now %}Expired{% else %}Active{% endif %}
+          {{ key.status|capfirst }}
+          {% if not key.revoked_at %}
             <form method="post" action="{% url 'backoffice:api_key_revoke' key.pk %}">
               {% csrf_token %}
               <input type="submit" value="Revoke">

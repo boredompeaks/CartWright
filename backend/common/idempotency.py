@@ -106,7 +106,7 @@ def idempotent_write(view):
         if request.method in SAFE_METHODS or is_dry_run(view, request):
             return view(request, *args, **kwargs)
         key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
-        if not key:
+        if key is None:
             if not getattr(request.auth, "requires_idempotency_key", False):
                 return view(request, *args, **kwargs)
             return _error(

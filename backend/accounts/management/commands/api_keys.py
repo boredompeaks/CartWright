@@ -9,6 +9,7 @@ from accounts.api_keys import (
     DEFAULT_LIFETIME_DAYS,
     KeyRefused,
     create_key_with_code,
+    key_status,
     revoke_key,
 )
 from accounts.models import ApiKey
@@ -58,7 +59,7 @@ class Command(BaseCommand):
         name = options["name"]
         if len(name) > ApiKey._meta.get_field("name").max_length:
             raise CommandError("That name is too long.")
-        code = options["code"] or input("Authenticator code: ").strip()
+        code = options["code"] or self._ask_for_code()
         try:
             key, secret = create_key_with_code(
                 user,
@@ -74,18 +75,24 @@ class Command(BaseCommand):
         self.stderr.write(f"Key {key.pk} created. It is shown only here:")
         self.stdout.write(secret)
 
+    def _ask_for_code(self):
+        # input()'s own prompt goes to stdout, which KEY=$(...) captures.
+        self.stderr.write("Authenticator code: ", ending="", style_func=str)
+        self.stderr.flush()
+        try:
+            return input().strip()
+        except EOFError as error:
+            raise CommandError("No authenticator code: pass --code.") from error
+
     def _list(self, options):
         keys = ApiKey.objects.select_related("user")
         if options["username"]:
             keys = keys.filter(user__username=options["username"])
         for key in keys:
-            state = (
-                "revoked" if key.revoked_at else f"expires {key.expires_at:%Y-%m-%d}"
-            )
             scopes = ",".join(sorted(key.granted_scopes))
             self.stdout.write(
                 f"{key.pk}  {key.prefix}  {key.user.username}  {key.name}  "
-                f"{scopes}  {state}"
+                f"{scopes}  {key_status(key)}"
             )
 
     def _revoke(self, options):

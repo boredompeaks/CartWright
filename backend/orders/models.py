@@ -1309,6 +1309,7 @@ class Refund(models.Model):
         null=True,
         blank=True,
         related_name="refunds",
+        db_index=False,
     )
 
     # Replay identity scoped to the order: a retry after a timeout collapses
@@ -1344,6 +1345,9 @@ class Refund(models.Model):
             models.Index(
                 fields=["reserved_until"],
                 name="orders_refund_reserved_until",
+            ),
+            models.Index(
+                fields=["api_key", "updated_at"], name="orders_refund_api_key_idx"
             ),
         ]
 

@@ -1,7 +1,7 @@
 """What one API key may do: its scopes, its mode, who may make it and what is kept."""
 
-import builtins
 import logging
+import sys
 from datetime import timedelta
 from decimal import Decimal
 from io import StringIO
@@ -140,6 +140,37 @@ class ScopeTests(ApiTestCase):
         api = self.client_with("orders.read")
         self.user.groups.set([Group.objects.get_or_create(name=ROLE_INVENTORY)[0]])
         self.assertEqual(api.get(ORDERS).status_code, 403)
+
+    def test_a_refusal_names_what_is_missing_and_what_to_do(self):
+        api = self.client_with("orders.read")
+        lacking = api.post(f"{ORDERS}1/cancel/", HTTP_IDEMPOTENCY_KEY="a")
+        self.assertEqual(lacking.status_code, 403)
+        self.assertIn("orders.cancel scope", lacking.json()["error"])
+        self.assertIn("create a new key", lacking.json()["error"])
+
+        self.user.groups.set([Group.objects.get_or_create(name=ROLE_INVENTORY)[0]])
+        demoted = api.get(ORDERS)
+
+        self.assertEqual(demoted.status_code, 403)
+        self.assertIn("Your role does not allow orders.read.", demoted.json()["error"])
+        refused = AuditEvent.objects.filter(event_type="auth.api_key_refused")
+        self.assertEqual(refused.order_by("pk").last().detail["reason"], "role")
+
+    @override_settings(
+        CACHES={
+            "default": {
+                "BACKEND": "django.core.cache.backends.redis.RedisCache",
+                "LOCATION": "redis://127.0.0.1:1/0",
+            }
+        }
+    )
+    def test_a_scope_refusal_stays_a_refusal_with_the_cache_down(self):
+        api = self.client_with("orders.read")
+        with self.assertLogs("accounts.api_keys", "WARNING") as logs:
+            answer = api.post(f"{ORDERS}1/cancel/", HTTP_IDEMPOTENCY_KEY="a")
+        self.assertEqual(answer.status_code, 403)
+        self.assertIn("orders.cancel", answer.json()["error"])
+        self.assertIn("reason=scope", logs.output[0])
 
     def test_a_capability_checked_inside_a_view_is_limited_too(self):
         """Stock is private to staff who may adjust it."""
@@ -548,11 +579,50 @@ class KeyCommandTests(ApiTestCase):
                 self.run_command(*args)
         self.assertFalse(ApiKey.objects.exists())
 
-    def test_it_asks_for_the_code_when_none_is_given(self):
+    def test_it_asks_for_the_code_without_touching_stdout(self):
+        """``KEY=$(manage.py api_keys create ...)`` must hold the key alone."""
         code = totp.totp(TEST_TOTP_SECRET, totp.now())
-        with patch.object(builtins, "input", return_value=code):
+        out, err = StringIO(), StringIO()
+        with (
+            patch.object(sys, "stdin", StringIO(f"{code}\n")),
+            patch.object(sys, "stdout", out),
+        ):
+            call_command(
+                "api_keys",
+                "create",
+                "operator",
+                "n",
+                "--scope=orders.read",
+                stdout=out,
+                stderr=err,
+            )
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertTrue(out.getvalue().startswith("cw_test_"))
+        self.assertIn("Authenticator code: ", err.getvalue())
+
+    def test_no_code_to_read_is_explained(self):
+        with (
+            patch.object(sys, "stdin", StringIO()),
+            self.assertRaises(CommandError) as raised,
+        ):
             self.run_command("create", "operator", "n", "--scope=orders.read")
-        self.assertEqual(ApiKey.objects.count(), 1)
+        self.assertIn("--code", str(raised.exception))
+
+    def test_the_owner_sees_why_a_key_is_refused(self):
+        secret = make_key(self.user)[1]
+        self.client.force_login(self.user)
+        with override_settings(RAZORPAY_KEY_ID="rzp_live_x"):
+            why = "test key, this store runs live"
+            self.assertIn(why, self.run_command("list"))
+            self.assertContains(self.client.get("/admin/api-keys/"), why, html=False)
+            answer = key_client(secret).get(ORDERS)
+            self.assertEqual(answer.json()["error"], "Invalid API key.")
+        self.assertIn("active, expires", self.run_command("list"))
+        ApiKey.objects.update(expires_at=timezone.now())
+        self.assertIn("  expired ", self.run_command("list"))
+        User.objects.filter(pk=self.user.pk).update(is_staff=False)
+        ApiKey.objects.update(expires_at=timezone.now() + timedelta(days=1))
+        self.assertIn("refused: the owner", self.run_command("list"))
 
 
 class KeyPageScopeTests(ApiTestCase):
@@ -562,6 +632,7 @@ class KeyPageScopeTests(ApiTestCase):
         user = staff_user("clerk", role=ROLE_SUPPORT)
         self.client.force_login(user)
         page = self.client.get(self.URL)
+        self.assertContains(page, "name, email, phone and address")
         self.assertContains(page, 'value="orders.read"')
         self.assertNotContains(page, 'value="refunds.create"')
         self.assertNotContains(page, " checked")

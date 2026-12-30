@@ -913,6 +913,13 @@ class RetrySafetyTests(ApiTestCase):
         self.assertEqual(self.adjust("a b", client=self.client).status_code, 400)
         self.assertEqual(self.stock(), 13)
 
+    def test_a_blank_name_is_refused_rather_than_ignored(self):
+        self.api_login(self.user.username)
+        response = self.adjust("", client=self.client)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("1 to 128 characters", response.json()["error"])
+        self.assertEqual(self.stock(), 10)
+
     def test_the_other_stock_route_is_another_request(self):
         self.adjust("a")
         response = self.api.post(
@@ -937,8 +944,14 @@ class RetrySafetyTests(ApiTestCase):
         ):
             self.adjust("a")
         self.assertEqual(records_at_lock, [0])
+        # SQLite emits no row locks, so only PostgreSQL can show this one.
         if connection.vendor == "postgresql":
-            self.assertTrue(any("FOR NO KEY UPDATE" in q["sql"] for q in queries))
+            self.assertTrue(
+                any(
+                    'FROM "auth_user"' in q["sql"] and "FOR NO KEY UPDATE" in q["sql"]
+                    for q in queries
+                )
+            )
 
     def test_a_dry_run_needs_no_name_and_leaves_no_trace(self):
         audits = AuditEvent.objects.count()
@@ -966,7 +979,13 @@ class RetrySafetyTests(ApiTestCase):
         self.assertFalse(IdempotencyRecord.objects.exists())
 
     def test_a_dry_run_flag_does_not_excuse_other_writes(self):
-        for query in ("dry_run=true", "dry_run=false", "dryRun=true", "dry-run=1"):
+        for query in (
+            "dry_run=true",
+            "dry_run=false",
+            "dryRun=true",
+            "dry-run=1",
+            "dry_run%20=true",
+        ):
             with self.subTest(query):
                 response = self.api.post(
                     f"{ADJUST}?{query}",
@@ -977,6 +996,36 @@ class RetrySafetyTests(ApiTestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertIn("not supported here", response.json()["error"])
                 self.assertEqual(self.stock(), 10)
+
+    def test_a_preview_flag_in_the_body_does_not_write(self):
+        adjustment = {"product_id": self.product.pk, "delta": 3, "reason": "restock"}
+        order = Order.objects.create(
+            user=self.make_user(),
+            status="confirmed",
+            payment_status="captured",
+            total_amount=Decimal("500.00"),
+            razorpay_payment_id="pay_1",
+        )
+        gateway = self.razorpay_mock()
+        refund = f"/api/v1/admin/orders/{order.pk}/refund/"
+        for path, body, format_, name in [
+            (ADJUST, adjustment, "json", "dry_run"),
+            (ADJUST, adjustment, "multipart", "Dry-Run "),
+            (refund, {"reason": "Damaged"}, "json", "dry_run"),
+            (refund, {"reason": "Damaged"}, "multipart", "dryRun"),
+        ]:
+            with self.subTest(path=path, format=format_):
+                response = self.api.post(
+                    path,
+                    {**body, name: "true"},
+                    format=format_,
+                    HTTP_IDEMPOTENCY_KEY="preview",
+                )
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertIn("not supported here", response.json()["error"])
+        gateway.refund.create.assert_not_called()
+        self.assertFalse(Refund.objects.exists())
+        self.assertEqual(self.stock(), 10)
 
     def test_bulk_stock_and_price_replay(self):
         stock = {

@@ -20,7 +20,6 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission
 from rest_framework.settings import api_settings
 
 from common.dry_run import is_dry_run
-from common.gateway_mode import install_mode
 from common.permissions import user_has_capability
 from common.roles import KEY_SCOPES
 from common.throttling import FailureThrottle
@@ -28,9 +27,9 @@ from common.throttling import FailureThrottle
 from .api_keys import (
     LAST_USED_GRANULARITY,
     key_digest,
-    may_hold_keys,
     record_refusal,
     record_use,
+    unusable_reason,
 )
 from .models import ApiKey
 
@@ -65,19 +64,6 @@ def _find_key(parts):
     )
 
 
-def _refusal(key):
-    """Why ``key`` cannot be used now, or None. Recorded, never told the caller."""
-    if key.revoked_at is not None:
-        return "revoked"
-    if key.expires_at <= timezone.now():
-        return "expired"
-    if not may_hold_keys(key.user):
-        return "owner"
-    if key.mode and key.mode != install_mode():
-        return "mode"
-    return None
-
-
 def _touch(key):
     """Coarse on purpose: at most one write per key per interval."""
     now = timezone.now()
@@ -93,7 +79,7 @@ class ApiKeyAuthentication(BaseAuthentication):
         # The key is checked first, so other people's bad keys on a shared
         # address cannot lock a good one out.
         key = _find_key(parts)
-        refusal = None if key is None else _refusal(key)
+        refusal = None if key is None else unusable_reason(key)
         if key is None or refusal:
             failures = ApiKeyFailureThrottle()
             if failures.blocked(request):
@@ -127,11 +113,19 @@ class KeyScopePermission(BasePermission):
         if scope == PUBLIC:
             return True
         if scope is None:
-            reason, message = "method", "API keys cannot do this."
+            reason, message = "method", "API keys cannot do this: sign in instead."
         elif scope not in key.capabilities:
-            reason, message = "scope", f"This API key lacks the {scope} scope."
+            reason = "scope"
+            message = (
+                f"This API key lacks the {scope} scope. Scopes cannot be added to "
+                "a key: create a new key with it."
+            )
         elif not user_has_capability(request.user, scope):
-            reason, message = "role", "Your role does not allow this."
+            reason = "role"
+            message = (
+                f"Your role does not allow {scope}. Ask a staff administrator "
+                "for a role that does."
+            )
         else:
             return True
         record_refusal(key, reason, request)

@@ -1,6 +1,7 @@
 """Issuing and revoking staff API keys."""
 
 import hashlib
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import timedelta
@@ -23,6 +24,8 @@ from common.roles import KEY_SCOPES
 from orders.locking import lock_user
 
 from .models import ApiKey, TOTPDevice
+
+logger = logging.getLogger(__name__)
 
 # The marker (``cw_live_`` or ``cw_test_``) and eight characters of the secret.
 # common.redact and .gitleaks.toml know the markers, and 1.0.0's ``cwk_``.
@@ -48,6 +51,33 @@ class CodeRefused(KeyRefused):
 
 def may_hold_keys(user):
     return user.is_active and user.is_staff and not user.is_superuser
+
+
+def unusable_reason(key):
+    """Why ``key`` cannot sign in now, or None."""
+    if key.revoked_at is not None:
+        return "revoked"
+    if key.expires_at <= timezone.now():
+        return "expired"
+    if not may_hold_keys(key.user):
+        return "owner"
+    if key.mode and key.mode != install_mode():
+        return "mode"
+    return None
+
+
+def key_status(key):
+    """For the owner's pages only: a caller presenting a dead key learns nothing."""
+    reason = unusable_reason(key)
+    if reason == "revoked":
+        return "revoked"
+    if reason == "expired":
+        return f"expired {key.expires_at:%Y-%m-%d}"
+    if reason == "owner":
+        return "refused: the owner is inactive, not staff or a superuser"
+    if reason == "mode":
+        return f"refused: {key.mode} key, this store runs {install_mode()}"
+    return f"active, expires {key.expires_at:%Y-%m-%d}"
 
 
 def key_digest(raw):
@@ -279,7 +309,13 @@ def record_use(request: Request) -> None:
 def record_refusal(key: ApiKey, reason: str, request: Request) -> None:
     """Record a known key being turned away, at most once a minute per reason."""
     marker = f"api-key-refused:{key.pk}:{reason}"
-    if cache.add(marker, 1, REFUSAL_RECORD_SECONDS):
+    try:
+        first = cache.add(marker, 1, REFUSAL_RECORD_SECONDS)
+    except Exception:
+        # Without the cache nothing holds the ledger to one row a minute.
+        logger.warning("api_key_refusal_unrecorded key=%s reason=%s", key.pk, reason)
+        return
+    if first:
         _record(
             "auth.api_key_refused",
             key.user,

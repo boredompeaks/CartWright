@@ -6,7 +6,6 @@ from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404, redirect, render
-from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_POST
@@ -17,6 +16,7 @@ from accounts.api_keys import (
     CodeRefused,
     KeyRefused,
     create_key_with_code,
+    key_status,
     may_hold_keys,
     revoke_key,
     visible_keys,
@@ -24,9 +24,14 @@ from accounts.api_keys import (
 from accounts.models import ApiKey, TOTPDevice
 from common.onboarding import staff_only
 from common.permissions import user_has_capability
-from common.roles import KEY_SCOPES
+from common.roles import KEY_SCOPE_NOTES, KEY_SCOPES
 
 from .capability_labels import capability_label
+
+
+def _scope_choice(scope):
+    label, note = capability_label(scope), KEY_SCOPE_NOTES.get(scope)
+    return f"{label} ({note})" if note else label
 
 
 class ApiKeyForm(forms.Form):
@@ -35,7 +40,7 @@ class ApiKeyForm(forms.Form):
     def __init__(self, user, data=None):
         super().__init__(data)
         self.fields["scopes"].choices = [
-            (scope, capability_label(scope))
+            (scope, _scope_choice(scope))
             for scope in sorted(KEY_SCOPES)
             if user_has_capability(user, scope)
         ]
@@ -110,6 +115,7 @@ def api_keys(request):
     keys = list(visible_keys(user))
     for key in keys:
         key.labels = [capability_label(scope) for scope in sorted(key.granted_scopes)]
+        key.status = key_status(key)
     context = admin.site.each_context(request)
     context.update(
         {
@@ -119,7 +125,6 @@ def api_keys(request):
             "eligible": eligible,
             "has_mfa": device is not None,
             "keys": keys,
-            "now": timezone.now(),
         }
     )
     return render(request, "backoffice/api_keys.html", context)
