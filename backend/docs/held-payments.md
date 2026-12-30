@@ -81,9 +81,10 @@ Check the dashboard again (step 2), then:
   (for example gateway balance, or a partial refund as in step 2) and repeat
   step 3.
 - `pending`, or `failed` / `reconcile_required`: the outcome is unknown and the
-  store blocks a second refund. A daily sweep turns an old `pending` row into
-  `failed` / `reconcile_required`. For a `pending` row, wait 10 minutes and run
-  the sweep yourself:
+  store blocks a second refund. A sweep runs every five minutes, turns a
+  `pending` row older than 10 minutes into `failed` / `reconcile_required` and
+  mails `ALERT_RECIPIENTS`. If a row stays `pending` past 15 minutes, the worker
+  or beat is down: start it, or run the sweep yourself:
 
   ```sh
   docker compose exec backend python manage.py sweep_refund_reservations
