@@ -256,6 +256,10 @@ class ResendTests(_Base):
         self.assertEqual(self.booked(order), (2, Decimal("600.00")))
         row.refresh_from_db()
         self.assertEqual((row.status, row.gateway_refund_id), ("failed", None))
+        blocked = AuditEvent.objects.get(event_type="payment.refund_reopen_blocked")
+        self.assertIsNotNone(blocked.actor)
+        self.assertEqual(blocked.detail["refund_id"], row.pk)
+        self.assertIn("rfnd_P1 carries no attempt note", blocked.detail["detail"])
 
     def test_a_notification_naming_another_attempt_does_not_stop_the_retry(self):
         order = self.captured_order()
