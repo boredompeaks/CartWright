@@ -25,7 +25,7 @@ from accounts.api_keys import (
     visible_keys,
 )
 from accounts.models import ApiKey
-from common.roles import KEY_SCOPES
+from common.roles import KEY_SCOPE_NOTES, KEY_SCOPES
 from config.openapi import ERROR_ENVELOPE_REF
 
 
@@ -65,7 +65,10 @@ class ApiKeyCreateSerializer(serializers.Serializer):
         child=serializers.CharField(),
         allow_empty=False,
         max_length=len(KEY_SCOPES),
-        help_text="Any of: " + ", ".join(sorted(KEY_SCOPES)) + ".",
+        help_text="Any of: "
+        + ", ".join(sorted(KEY_SCOPES))
+        + ". "
+        + " ".join(f"{scope} {note}." for scope, note in KEY_SCOPE_NOTES.items()),
     )
     refund_limit = serializers.DecimalField(
         max_digits=10, decimal_places=2, allow_null=True, default=None

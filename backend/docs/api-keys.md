@@ -71,7 +71,59 @@ Keys work only on these routes under `/api/v1`. Everywhere else, including
 
 A key without the scope gets a `403` that names it. No key can delete a product,
 and no scope exists for customers, staff, settings or platform configuration.
+`orders.read` still returns personal data: each order carries the customer's name,
+phone and address, and a guest's email. Give it only to a tool that may hold that.
 Changing a variant's stock through a product edit needs `inventory.adjust` too.
+
+### Example: a refund bot
+
+On the server, create a key for a finance or admin user who has MFA set up. The
+command asks for their authenticator code and prints only the key on stdout:
+
+```sh
+KEY=$(python manage.py api_keys create asha "refund bot" \
+  --scope orders.read --scope refunds.create \
+  --refund-limit 500 --refund-daily-limit 2000)
+```
+
+Scopes and limits are fixed for the life of the key. Then refund part of order
+1042, naming the action so a retry cannot pay twice:
+
+```sh
+curl -X POST https://store.example/api/v1/admin/orders/1042/refund/ \
+  -H "Authorization: ApiKey $KEY" \
+  -H "Idempotency-Key: refund-1042-damaged-item" \
+  -H "Content-Type: application/json" \
+  -d '{"amount": "250.00", "reason": "Item arrived damaged"}'
+```
+
+`201` means refunded; `200` means this `Idempotency-Key` had already refunded it.
+On a timeout, a `502` or a `429`, send the same request again with the same value.
+A refusal carries `error` saying which of these it is:
+
+| Status | `error` says | What to do |
+|---|---|---|
+| 400 | `Idempotency-Key` or reason missing, `Name the amount` | Add it and resend |
+| 400 | above the limit per refund, or another currency | A signed-in person issues it |
+| 401 | `Invalid API key.` | The owner looks up the key under **API keys** or `manage.py api_keys list`, which say why it is refused, then creates a new one |
+| 403 | lacks the `refunds.create` scope | Create a new key with it |
+| 403 | your role does not allow `refunds.create` | A staff administrator gives the owner a role that does |
+| 409 | above what is left for 24 hours | Retry later, or a signed-in person issues it |
+| 409 | no refund limits, or the key was revoked | Create a new key |
+| 409 | different amount or reason | Resend the original, or use a new value for a new refund |
+| 409 | anything else about the order or an earlier attempt | Read the order first; do not resend blindly |
+
+### Keys made in 1.0.0
+
+A `cwk_` key keeps reading and writing until it expires, in either gateway mode.
+Its owner has to:
+
+- create a new key to refund (no 1.0.0 key can), and send `amount`;
+- delete products signed in: no key can;
+- send `to_status` to fulfil;
+- send an `Idempotency-Key` in the format below, and no `dry_run` except on the
+  two bulk routes;
+- stay within 60 writes a minute.
 
 ### Retrying safely
 
@@ -147,4 +199,4 @@ once a minute for each reason. Reads only update "last used", to within ten
 minutes.
 
 Keys are masked in log lines and error reports. Secret scanners can match
-`cw(k|_live|_test)_[A-Za-z0-9_-]{43}`.
+`cw(?:k|_live|_test)_[A-Za-z0-9_-]{43}`.

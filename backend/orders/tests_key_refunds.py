@@ -4,9 +4,11 @@ import itertools
 import threading
 from datetime import timedelta
 from decimal import Decimal
+from io import StringIO
 from unittest import mock, skipUnless
 
 import razorpay
+from django.core.management import call_command
 from django.db import connection
 from django.test import TransactionTestCase
 from django.utils import timezone
@@ -17,7 +19,7 @@ from accounts.tests_api_keys import key_client, make_key, staff_user
 from common.models import AuditEvent
 from common.testing import ApiSettings, ApiTestCase
 from orders.models import Order, Refund
-from orders.refunds import admission, key_limits
+from orders.refunds import admission, gateway, key_limits
 
 
 def paid_order(user, number=1, total="1000.00", **fields):
@@ -162,6 +164,36 @@ class KeyRefundTests(ApiTestCase):
         self.assertEqual(refund(self.api, self.order, "100.00").status_code, 201)
         self.assertEqual(refund(self.api, self.order, "50.00", "b").status_code, 201)
         self.assertEqual(refund(self.api, self.order, "0.01", "c").status_code, 409)
+
+    def test_a_key_that_retries_someone_elses_refused_refund_pays_for_it(self):
+        works = self.gateway.create.side_effect
+        self.gateway.create.side_effect = razorpay.errors.BadRequestError("no")
+        self.api_login(self.user.username)
+        refused = refund(self.client, self.order, "100.00", "shared")
+        self.assertEqual(refused.status_code, 409)
+        self.gateway.create.side_effect = works
+
+        retried = refund(self.api, self.order, "100.00", "shared")
+
+        self.assertEqual(retried.status_code, 201)
+        self.assertEqual(Refund.objects.get().api_key, self.key)
+        self.assertEqual(refund(self.api, self.order, "50.01").status_code, 409)
+
+    def test_a_retry_of_its_own_unresolved_refund_is_not_counted_twice(self):
+        works = self.gateway.create.side_effect
+        self.gateway.create.side_effect = razorpay.errors.ServerError("lost")
+        self.assertEqual(refund(self.api, self.order, "100.00").status_code, 502)
+        Refund.objects.update(reserved_until=timezone.now() - timedelta(seconds=1))
+        call_command("sweep_refund_reservations", stdout=StringIO())
+        self.assertEqual(
+            Refund.objects.get().failure_code, Refund.FailureCode.RECONCILE_REQUIRED
+        )
+        self.gateway.create.side_effect = works
+
+        with mock.patch.object(gateway, "fetch_refund", return_value=None):
+            retried = refund(self.api, self.order, "100.00")
+
+        self.assertEqual(retried.status_code, 201, retried.content)
 
     def test_a_retry_of_a_settled_refund_spends_nothing(self):
         codes = [refund(self.api, self.order, "100.00").status_code for _ in range(3)]

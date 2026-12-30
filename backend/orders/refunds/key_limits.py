@@ -30,7 +30,9 @@ def lock_acting_key(request, amount):
         )
     key = ApiKey.objects.select_for_update(no_key=True).filter(pk=acting.pk).first()
     if key is None or key.revoked_at is not None:
-        raise RefundRefused("This API key was revoked", code="conflict")
+        raise RefundRefused(
+            "This API key was revoked: create a new one", code="conflict"
+        )
     return key
 
 
@@ -63,22 +65,27 @@ def refuse_over_key_limits(key, order, amount, *, reused_pk=None):
     ``reused_pk`` is the row a retry reopens, whose money is this same money.
     """
     if key.refund_limit is None or key.refund_daily_limit is None:
-        raise RefundKeyLimit("This API key has no refund limits, so it cannot refund")
+        raise RefundKeyLimit(
+            "This API key has no refund limits, so it cannot refund: create a new "
+            "key with them"
+        )
     currency = key.refund_currency
     if order.currency != currency:
         raise RefundKeyLimit(
-            f"This API key's refund limits are in {currency}, not {order.currency}",
+            f"This API key's refund limits are in {currency}, not {order.currency}: "
+            "issue this refund signed in",
             code="invalid",
         )
     if amount > key.refund_limit:
         raise RefundKeyLimit(
             f"Refund of {amount} is above this API key's limit of "
-            f"{key.refund_limit} {currency} per refund",
+            f"{key.refund_limit} {currency} per refund: issue this refund signed in",
             code="invalid",
         )
     left = key.refund_daily_limit - _spent(key, timezone.now(), reused_pk)
     if amount > left:
         raise RefundKeyLimit(
             f"Refund of {amount} is above what this API key has left of its "
-            f"{key.refund_daily_limit} {currency} for 24 hours"
+            f"{key.refund_daily_limit} {currency} for 24 hours: retry later or "
+            "issue it signed in"
         )

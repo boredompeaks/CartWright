@@ -90,8 +90,8 @@ MFA_REQUIRED_CAPABILITIES = frozenset(
     }
 )
 
-# What a staff API key may be given. Everything else, above all customer data and
-# the staff, settings and platform capabilities, never reaches a key.
+# What a staff API key may be given. The customer, staff, settings and platform
+# capabilities never reach a key; order reads still carry the buyer's details.
 KEY_SCOPES = frozenset(
     {
         "orders.read",
@@ -103,6 +103,11 @@ KEY_SCOPES = frozenset(
         "reports.read",
     }
 )
+
+# Shown where a scope is chosen.
+KEY_SCOPE_NOTES = {
+    "orders.read": "includes each customer's name, email, phone and address",
+}
 
 # Editing a product needs the staff view of it.
 KEY_SCOPE_IMPLIES = {"products.write": "products.read"}

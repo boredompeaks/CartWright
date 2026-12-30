@@ -3,6 +3,14 @@
 from django.db import migrations, models
 
 
+class WidenField(migrations.AlterField):
+    """Reversing keeps the wider column, which 1.0.0 reads as before."""
+
+    def database_backwards(self, app_label, schema_editor, from_state, to_state):
+        # Narrowing fails on PostgreSQL once a new key's prefix is stored.
+        pass
+
+
 class Migration(migrations.Migration):
     dependencies = [
         ("accounts", "0009_apikey"),
@@ -39,7 +47,7 @@ class Migration(migrations.Migration):
                 blank=True, decimal_places=2, max_digits=10, null=True
             ),
         ),
-        migrations.AlterField(
+        WidenField(
             model_name="apikey",
             name="prefix",
             field=models.CharField(max_length=16),

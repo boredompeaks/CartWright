@@ -4117,7 +4117,8 @@ components:
           items:
             type: string
           description: 'Any of: inventory.adjust, orders.cancel, orders.fulfill, orders.read,
-            products.write, refunds.create, reports.read.'
+            products.write, refunds.create, reports.read. orders.read includes each
+            customer''s name, email, phone and address.'
           maxItems: 7
         refund_limit:
           type: string
