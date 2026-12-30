@@ -40,7 +40,7 @@ from accounts.models import (
 )
 from accounts.sessions import blacklist_user_refresh_tokens
 from accounts.tokens import password_reset_token_generator
-from common import totp
+from common import db_timeouts, totp
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_FINANCE, ROLE_SUPERADMIN
 from common.testing import TEST_TOTP_SECRET, ApiTestCase
@@ -904,7 +904,7 @@ class ConcurrencyTests(FrozenClock, TransactionTestCase):
         def paused_finish(*args):
             checked.set()
             # Times out when the reset is rightly waiting for this transaction.
-            reset_done.wait(timeout=2)
+            reset_done.wait(timeout=5)
             return real(*args)
 
         def confirm():
@@ -927,7 +927,12 @@ class ConcurrencyTests(FrozenClock, TransactionTestCase):
                 reset_done.set()
                 connection.close()
 
-        with mock.patch.object(mfa_enrollment, "finish_enrollment", paused_finish):
+        # The waiting reset must outlast the pause, not the route's lock timeout.
+        patient = (("/api/v1/account/", (15000, 10000)),)
+        with (
+            mock.patch.object(db_timeouts, "PATH_TIMEOUTS", patient),
+            mock.patch.object(mfa_enrollment, "finish_enrollment", paused_finish),
+        ):
             threads = [threading.Thread(target=f) for f in (confirm, reset_password)]
             for thread in threads:
                 thread.start()
