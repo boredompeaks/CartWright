@@ -415,6 +415,15 @@ class SavedFilterSpecTests(ApiTestCase):
         self.assertIn("Dropped One", body)
         self.assertNotIn("Kept One", body)
 
+    def test_a_view_that_would_filter_nothing_is_not_saved(self):
+        for spec in ("q=", "q=+++", "q=&status__exact="):
+            with self.subTest(spec=spec):
+                res = save_view(self.client, ORDER_SAVE, "Blank", spec)
+                self.assertContains(res, "Nothing to save")
+                self.assertFalse(SavedFilter.objects.exists())
+        save_view(self.client, ORDER_SAVE, "Open", "q=&status__exact=pending")
+        self.assertEqual(SavedFilter.objects.get().params, {"status__exact": "pending"})
+
     def test_the_save_form_carries_the_selection_on_screen(self):
         res = self.client.get(f"{ORDER_CHANGELIST}?status__exact=pending&p=2")
         self.assertEqual(res.status_code, 200)

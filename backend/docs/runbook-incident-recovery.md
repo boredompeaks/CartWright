@@ -67,11 +67,14 @@ look them up in the payment events admin.
 2. `dj showmigrations`. Unapplied migrations mean the database is behind the
    code. Rehearse on a restored copy before migrating.
 3. Read the order (`/admin/orders/order/?q=<order number>`) and its status
-   history (`/admin/orders/orderstatusevent/?q=<order number>`). Then read
+   history (`/admin/orders/orderstatusevent/?q=<order number>`). Open the order
+   and note the id in its address (`/admin/orders/order/<id>/change/`). Then read
    `/admin/audit-log/?date=YYYY-MM-DD` (also `actor=<username>` or
-   `type=<event type>`). The audit log has no order-number or `request_id`
-   filter; both show in its entries. Find a request's log lines with
-   `docker compose logs backend worker | grep <request_id>`.
+   `type=<event type>`). It has no order filter and names an order as
+   `Order #<id>`, not by order number. An entry made by a web request shows
+   `Request <request id>` under Details;
+   `docker compose logs backend | grep <request id>` finds what that request
+   logged.
 4. Orders that took money but never settled:
    `dj shell -c 'from orders.models import Order; print(list(Order.objects.filter(razorpay_payment_id__isnull=False, status="pending").values_list("order_number", flat=True)))'`
 5. Compare the gateway with the store (last 24 h by default, or `--since` and

@@ -114,11 +114,10 @@ def current_spec(request):
 def apply_saved_filter(model_admin, request):
     """Fold the requested saved filter into ``request.GET``, returning it or None.
 
-    A foreign, malformed or repeated marker is no filter, and a parameter already
-    on the URL wins so re-applying the same marker is idempotent.
+    A foreign or malformed marker is no filter, and a parameter already on the
+    URL wins so re-applying the same marker is idempotent.
     """
-    asked = request.GET.getlist(APPLY_PARAM)
-    raw = asked[0] if len(asked) == 1 else ""
+    raw = request.GET.get(APPLY_PARAM, "")
     # Stripped unconditionally: the changelist reads every unrecognised query
     # key as a lookup and would bounce the operator to ``?e=1``.
     params = request.GET.copy()
@@ -213,7 +212,8 @@ def clean_spec(model_admin, request, raw_spec):
     spec = {}
     for key in candidate:
         values = candidate.getlist(key)
-        if key in NON_SPEC_PARAMS or len(values) != 1:
+        # A blank value (an empty search box) filters nothing.
+        if key in NON_SPEC_PARAMS or len(values) != 1 or not values[0].strip():
             continue
         if _changelist_accepts(model_admin, request, key, values[0]):
             spec[key] = values[0]
@@ -298,7 +298,7 @@ class SavedFilterMixin:
         context = dict(extra_context or {})
         # Gated on the changelist's own permission, which Django re-checks below.
         if self.has_view_or_change_permission(request):
-            asked = request.GET.getlist(APPLY_PARAM)
+            asked = APPLY_PARAM in request.GET
             active = apply_saved_filter(self, request)
             problem = _view_problem(asked, active)
             if problem:
