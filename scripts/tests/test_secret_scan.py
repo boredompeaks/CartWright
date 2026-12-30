@@ -35,7 +35,7 @@ def value(length: int, alphabet: str = ALNUM) -> str:
     return "".join(_random.choice(alphabet) for _ in range(length))
 
 
-def project_secrets() -> dict[str, str]:
+def project_samples() -> dict[str, str]:
     """One realistic line per kind of secret this project handles."""
     lines = {
         f"api key {marker}": f"Authorization: Bearer {marker}{value(43)}"
@@ -131,8 +131,8 @@ class DetectionTests(unittest.TestCase):
         missed = [name for i, name in enumerate(cases) if i not in found]
         self.assertEqual(missed, [])
 
-    def test_every_kind_of_project_secret_is_reported(self):
-        self.assert_all_reported(project_secrets())
+    def test_every_kind_of_project_credential_is_reported(self):
+        self.assert_all_reported(project_samples())
 
     def test_documented_dummies_are_not_reported(self):
         lines = [
@@ -195,10 +195,10 @@ class HistoryScanTests(unittest.TestCase):
         self.git("commit", "-q", "-m", name)
         return self.git("rev-parse", "HEAD")
 
-    def leak(self, name: str = "app.env", suffix: str = "") -> str:
-        secret = value(24)
-        self.commit(name, f"RAZORPAY_KEY_SECRET={secret}{suffix}\n")
-        return secret
+    def plant(self, name: str = "app.env", suffix: str = "") -> str:
+        planted = value(24)
+        self.commit(name, f"RAZORPAY_KEY_SECRET={planted}{suffix}\n")
+        return planted
 
     def scan(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -210,25 +210,25 @@ class HistoryScanTests(unittest.TestCase):
             check=False,
         )
 
-    def assert_leak(self, result, secret: str) -> None:
+    def assert_leak(self, result, planted: str) -> None:
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertNotIn(planted, result.stdout + result.stderr)
 
     def test_a_secret_removed_by_a_later_commit_is_still_reported(self):
-        secret = self.leak()
+        planted = self.plant()
         head = self.commit("app.env", "RAZORPAY_KEY_SECRET=\n")
         result = self.scan("range", self.base, head)
-        self.assert_leak(result, secret)
+        self.assert_leak(result, planted)
         self.assertIn(":app.env:cartwright-env-secret:1", result.stdout)
         self.assertEqual(self.scan("range", head, head).returncode, 0)
 
     def test_a_secret_on_a_merged_side_branch_is_reported(self):
         self.git("switch", "-qc", "side")
-        secret = self.leak()
+        planted = self.plant()
         self.git("switch", "-q", "main")
         self.commit("other", "x\n")
         self.git("merge", "-q", "--no-ff", "--no-edit", "side")
-        self.assert_leak(self.scan("range", self.base, "HEAD"), secret)
+        self.assert_leak(self.scan("range", self.base, "HEAD"), planted)
 
     def test_a_secret_added_while_resolving_a_merge_is_reported(self):
         self.git("switch", "-qc", "side")
@@ -237,19 +237,19 @@ class HistoryScanTests(unittest.TestCase):
         before = self.commit("app.env", "main\n")
         with self.assertRaises(subprocess.CalledProcessError):
             self.git("merge", "side")
-        secret = self.leak()
-        self.assert_leak(self.scan("range", before, "HEAD"), secret)
+        planted = self.plant()
+        self.assert_leak(self.scan("range", before, "HEAD"), planted)
 
     def test_attributes_and_inline_comments_cannot_hide_a_secret(self):
         self.commit(".gitattributes", "*.env binary\n")
-        secret = self.leak(suffix="  # gitleaks:allow")
-        self.assert_leak(self.scan("range", self.base, "HEAD"), secret)
+        planted = self.plant(suffix="  # gitleaks:allow")
+        self.assert_leak(self.scan("range", self.base, "HEAD"), planted)
 
     def test_an_unknown_base_scans_the_whole_history(self):
-        secret = self.leak()
+        planted = self.plant()
         for base in ("0" * 40, "f" * 40):
             with self.subTest(base[0]):
-                self.assert_leak(self.scan("range", base, "HEAD"), secret)
+                self.assert_leak(self.scan("range", base, "HEAD"), planted)
 
     def test_a_common_word_is_allowed_only_where_a_test_uses_it(self):
         word = "hunter" + "2"
@@ -264,9 +264,9 @@ class HistoryScanTests(unittest.TestCase):
 
     def test_the_full_scan_covers_other_branches(self):
         self.git("switch", "-qc", "side")
-        secret = self.leak()
+        planted = self.plant()
         self.git("switch", "-q", "main")
-        self.assert_leak(self.scan("all"), secret)
+        self.assert_leak(self.scan("all"), planted)
 
     def test_a_scanner_error_fails(self):
         self.assertEqual(self.scan("range", self.base, "nope").returncode, 1)
