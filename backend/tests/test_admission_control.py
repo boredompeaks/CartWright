@@ -1563,6 +1563,7 @@ class SettingsWiringTests(SimpleTestCase):
             ("1.5", "1.5 4 6 24"),
             ("1.9", "1.9 4 7 30"),
             ("2.0", "2 4 8 32"),
+            ("5.7", "5.7 5 22 39"),
         )
         for quota, expected in cases:
             with self.subTest(quota=quota):

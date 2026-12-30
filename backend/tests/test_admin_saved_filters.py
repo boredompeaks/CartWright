@@ -268,6 +268,43 @@ class SavedFilterApplyTests(ApiTestCase):
         self.assertContains(res, "Nothing was changed.")
         self.assertEqual(Product.objects.count(), 1)
 
+    def test_an_unreadable_marker_warns_instead_of_failing(self):
+        pk = self.saved.pk
+        for raw in ("%C2%B2", "9" * 19, "9" * 5000, "", f"{pk}&{APPLY_PARAM}="):
+            with self.subTest(raw=raw[:30]):
+                body = self._listing(f"{ORDER_CHANGELIST}?{APPLY_PARAM}={raw}")
+                self.assertIn("was not applied", body)
+
+    def test_a_view_that_narrows_less_than_saved_warns_and_refuses_actions(self):
+        self.client.force_login(make_role_user(ROLE_ADMIN, "apply-chief"))
+        self.make_product(name="Kept Rose")
+        damaged = ({}, {"q": ""}, {"q": 5}, {"q": "Rose", "p": 2}, ["q"])
+        cases = [("empty", ""), ("repeated", f"99999&{APPLY_PARAM}=")]
+        for number, params in enumerate(damaged):
+            saved = SavedFilter.objects.create(
+                user=User.objects.get(username="apply-chief"),
+                content_type=content_type_of(Product),
+                name=f"damaged {number}",
+                params=params,
+            )
+            cases.append((str(params), str(saved.pk)))
+        for label, raw in cases:
+            with self.subTest(label):
+                url = f"{PRODUCT_CHANGELIST}?{APPLY_PARAM}={raw}"
+                warned = self.client.get(url).context["messages"]
+                self.assertIn("saved view", " ".join(map(str, warned)))
+                res = self.client.post(url, self._delete_all(), follow=True)
+                self.assertContains(res, "Nothing was changed.")
+                self.assertEqual(Product.objects.count(), 1)
+
+    def _delete_all(self):
+        return {
+            "action": "delete_selected",
+            "select_across": "1",
+            "_selected_action": [str(Product.objects.get().pk)],
+            "post": "yes",
+        }
+
     def test_a_saved_filter_cannot_reach_rows_the_user_cannot_list(self):
         self.client.force_login(make_role_user(ROLE_MARKETING, "apply-marketing"))
         res = self.client.get(f"{ORDER_CHANGELIST}?{APPLY_PARAM}={self.saved.pk}")

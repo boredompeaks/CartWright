@@ -14,8 +14,9 @@ from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.models import CHANGE
 from django.contrib.admin.options import ActionLocation
-from django.contrib.admin.views.main import ERROR_FLAG
+from django.contrib.admin.views.main import ERROR_FLAG, PAGE_VAR
 from django.db import transaction
+from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
 
@@ -92,7 +93,18 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 "A filter in the address was not valid, so this is the full list. "
                 "Choose your filters again.",
             )
-        return super().changelist_view(request, extra_context)
+        response = super().changelist_view(request, extra_context)
+        refused = f"{request.path}?{ERROR_FLAG}=1"
+        if ERROR_FLAG in request.GET or getattr(response, "url", None) != refused:
+            return response
+        if request.method == "POST":
+            messages.warning(request, "Nothing was changed.")
+        if PAGE_VAR in request.GET:
+            # Django treats a page past the end as a bad filter and drops them all.
+            params = request.GET.copy()
+            del params[PAGE_VAR]
+            return HttpResponseRedirect(f"{request.path}?{params.urlencode()}")
+        return response
 
     def _holds_capability(self, request, capability):
         """Superuser bypass first (Django's own, preserved verbatim),

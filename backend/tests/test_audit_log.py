@@ -328,6 +328,8 @@ class AuditEventAuditLogReadTests(ApiTestCase):
             ("date=%3Cb%3Ex", "&lt;b&gt;x", "YYYY-MM-DD"),
             ("dat=2026-01-01", "dat", "is not a filter"),
             ("type=catalogue.created&user=bob", "user", "is not a filter"),
+            ("actor=a%00b", "actor", "NUL byte"),
+            ("type=%00", "type", "NUL byte"),
         )
         for query, named, hint in cases:
             with self.subTest(query=query):

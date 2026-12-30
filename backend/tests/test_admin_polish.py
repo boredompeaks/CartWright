@@ -3,6 +3,7 @@
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.contrib import admin
 from django.contrib.auth.models import User
@@ -11,6 +12,7 @@ from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
 from products.models import Product
+from shipping.models import ShippingMethod, ShippingRate
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 
@@ -181,6 +183,50 @@ class ActiveFilterTests(TestCase):
             with self.subTest(query=query):
                 res = self.client.get(url + query)
                 self.assertNotContains(res, "this is the full list")
+
+
+class RefusedChangeListTests(TestCase):
+    def setUp(self):
+        self.client.force_login(make_superuser("polish-refused"))
+        make_product(name="Active Rose", is_active=True)
+        self.url = reverse("admin:products_product_changelist")
+
+    def test_a_refused_action_says_nothing_was_changed(self):
+        res = self.client.post(
+            f"{self.url}?is_active__exact=2",
+            {
+                "action": "delete_selected",
+                "select_across": "1",
+                "_selected_action": [str(Product.objects.get().pk)],
+                "post": "yes",
+            },
+            follow=True,
+        )
+        self.assertContains(res, "Nothing was changed.")
+        self.assertEqual(Product.objects.count(), 1)
+
+    def test_a_page_past_the_end_keeps_the_filters_and_blames_none(self):
+        # Django only checks the page number of a list that has a second page.
+        make_product(name="Second Rose", is_active=True)
+        paged = patch.object(admin.site._registry[Product], "list_per_page", 1)
+        paged.start()
+        self.addCleanup(paged.stop)
+        res = self.client.get(f"{self.url}?is_active__exact=1&p=99", follow=True)
+        self.assertEqual(res.redirect_chain, [(f"{self.url}?is_active__exact=1", 302)])
+        self.assertNotContains(res, "was not valid")
+
+    def test_a_bad_filter_on_a_late_page_is_still_reported(self):
+        res = self.client.get(f"{self.url}?is_active__exact=2&p=99", follow=True)
+        self.assertContains(res, "this is the full list")
+
+    def test_a_one_choice_filter_is_not_dropped(self):
+        method = ShippingMethod.objects.create(code="only", name="Only")
+        ShippingRate.objects.create(method=method, amount=Decimal("5.00"))
+        url = reverse("admin:shipping_shippingrate_changelist")
+        for value, shown in ((method.pk, 1), (method.pk + 1, 0)):
+            with self.subTest(value=value):
+                res = self.client.get(f"{url}?method__id__exact={value}")
+                self.assertEqual(res.context["cl"].result_count, shown)
 
 
 class ChangeListPolishTests(TestCase):

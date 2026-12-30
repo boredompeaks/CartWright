@@ -66,8 +66,12 @@ look them up in the payment events admin.
 1. `curl -s <store-url>/health/`
 2. `dj showmigrations`. Unapplied migrations mean the database is behind the
    code. Rehearse on a restored copy before migrating.
-3. Read `/admin/audit-log/` (filter by order number or `request_id`) and the
-   order's status history.
+3. Read the order (`/admin/orders/order/?q=<order number>`) and its status
+   history (`/admin/orders/orderstatusevent/?q=<order number>`). Then read
+   `/admin/audit-log/?date=YYYY-MM-DD` (also `actor=<username>` or
+   `type=<event type>`). The audit log has no order-number or `request_id`
+   filter; both show in its entries. Find a request's log lines with
+   `docker compose logs backend worker | grep <request_id>`.
 4. Orders that took money but never settled:
    `dj shell -c 'from orders.models import Order; print(list(Order.objects.filter(razorpay_payment_id__isnull=False, status="pending").values_list("order_number", flat=True)))'`
 5. Compare the gateway with the store (last 24 h by default, or `--since` and

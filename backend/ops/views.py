@@ -244,6 +244,10 @@ def _audit_query(params):
     unknown = sorted(set(params) - set(AUDIT_QUERY_PARAMS))
     if unknown:
         return None, f'"{unknown[0]}" is not a filter. Use actor, type or date.'
+    for name in ("actor", "type"):
+        # PostgreSQL refuses to compare text with a NUL byte.
+        if "\0" in params.get(name, ""):
+            return None, f"The {name} filter holds a NUL byte. Remove it."
     raw_date = params.get("date")
     if not raw_date:
         return None, None
@@ -267,8 +271,8 @@ def audit_log(request):
     Action, ``detail`` (incl. ``object_repr``) and ``request_id`` are Details.
     Filters: ``actor`` (exact username), ``type`` (exact ``event_type`` value),
     ``date`` (``YYYY-MM-DD`` on ``created_at``). A malformed or impossible date,
-    or an unknown query name, is a 400 that names it and lists no entries, so an
-    unfiltered trail is never mistaken for a filtered one.
+    a NUL byte or an unknown query name is a 400 that names it and lists no
+    entries, so an unfiltered trail is never mistaken for a filtered one.
 
     Decision (#186): ``AuditEvent`` is the sole source for this page, and
     every money/order-state writer feeds it at write time — the refund

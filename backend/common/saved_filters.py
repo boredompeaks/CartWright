@@ -114,16 +114,17 @@ def current_spec(request):
 def apply_saved_filter(model_admin, request):
     """Fold the requested saved filter into ``request.GET``, returning it or None.
 
-    A foreign or malformed pk is simply no filter, and a parameter already on the
-    URL wins so re-applying the same marker is idempotent.
+    A foreign, malformed or repeated marker is no filter, and a parameter already
+    on the URL wins so re-applying the same marker is idempotent.
     """
-    raw = request.GET.get(APPLY_PARAM, "")
+    asked = request.GET.getlist(APPLY_PARAM)
+    raw = asked[0] if len(asked) == 1 else ""
     # Stripped unconditionally: the changelist reads every unrecognised query
     # key as a lookup and would bounce the operator to ``?e=1``.
     params = request.GET.copy()
     params.pop(APPLY_PARAM, None)
     saved = _owned_filter(model_admin, request, raw) if raw else None
-    if saved is not None:
+    if saved is not None and isinstance(saved.params, dict):
         for key, value in saved.params.items():
             # A hand-edited row may hold a non-string; skip it because
             # QueryDict takes strings.
@@ -135,13 +136,33 @@ def apply_saved_filter(model_admin, request):
 
 def _owned_filter(model_admin, request, raw):
     """The caller's own saved filter named by ``raw``, or ``None``."""
-    if not raw.isdigit():
+    # ``isdigit`` admits "²", and a long run of digits overflows the column.
+    if not raw.isdecimal() or len(raw) > 18:
         return None
     return SavedFilter.objects.filter(
         pk=int(raw),
         user=request.user,
         content_type=content_type_for(model_admin),
     ).first()
+
+
+def _view_problem(asked, saved):
+    """Why a view named in the address was not applied in full, or None."""
+    if not asked:
+        return None
+    if saved is None:
+        return "That saved view does not exist or is not yours, so it was not applied."
+    params = saved.params
+    if (
+        isinstance(params, dict)
+        and any(params.values())
+        and all(isinstance(value, str) for value in params.values())
+    ):
+        return None
+    return (
+        "That saved view is damaged, so the list is wider than the view. "
+        "Delete it and save it again."
+    )
 
 
 def saved_filter_context(model_admin, request, active):
@@ -277,16 +298,14 @@ class SavedFilterMixin:
         context = dict(extra_context or {})
         # Gated on the changelist's own permission, which Django re-checks below.
         if self.has_view_or_change_permission(request):
-            asked_for_view = bool(request.GET.get(APPLY_PARAM))
+            asked = request.GET.getlist(APPLY_PARAM)
             active = apply_saved_filter(self, request)
-            if asked_for_view and active is None:
+            problem = _view_problem(asked, active)
+            if problem:
                 # A bulk action must not run on a wider list than was chosen.
                 refused = request.method == "POST"
                 messages.warning(
-                    request,
-                    "That saved view does not exist or is not yours, so it was not "
-                    "applied. Choose your filters again."
-                    + (" Nothing was changed." if refused else ""),
+                    request, problem + (" Nothing was changed." if refused else "")
                 )
                 if refused:
                     return redirect(changelist_url(self))
