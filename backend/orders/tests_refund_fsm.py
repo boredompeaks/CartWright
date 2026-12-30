@@ -996,7 +996,7 @@ class ExpiredReopenAmountTests(RefundFSMBase):
             )
         )
 
-    def test_explicit_amount_mismatch_blocks_the_clean_settle(self):
+    def test_explicit_amount_mismatch_is_refused_after_the_settle(self):
         order = self.captured_order()
         row = self._expired_row(order)
         adapter = self._adapter(order)
@@ -1008,20 +1008,24 @@ class ExpiredReopenAmountTests(RefundFSMBase):
                     self.request_by(),
                     order_id=order.pk,
                     amount=Decimal("100.00"),
-                    reason="Retry",
+                    reason="Damaged in transit",
                     source="test",
                     idempotency_key="fsm-expired-bind",
                 )
         self.assertEqual(caught.exception.code, "conflict")
         self.assertEqual(
             caught.exception.message,
-            "Idempotency-Key was used with a different amount",
+            "Idempotency-Key was used with a different amount. To retry that "
+            "refund, send its original amount and reason; use a new "
+            "Idempotency-Key for a new refund.",
         )
+        # The provider had paid, so the ledger says so even though we refuse.
+        self.assertEqual(adapter.create_calls, [])
         row.refresh_from_db()
-        self.assertEqual(row.status, "failed")
-        self.assertEqual(row.failure_code, "reservation_expired")
+        self.assertEqual(row.status, "processed")
+        self.assertEqual(row.amount, Decimal("900.00"))
         order.refresh_from_db()
-        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.payment_status, "refunded")
 
     def test_explicit_amount_match_settles_without_new_gateway_call(self):
         order = self.captured_order()
@@ -1034,7 +1038,7 @@ class ExpiredReopenAmountTests(RefundFSMBase):
                 self.request_by(),
                 order_id=order.pk,
                 amount=Decimal("900.00"),
-                reason="Retry",
+                reason="Damaged in transit",
                 source="test",
                 idempotency_key="fsm-expired-bind",
             )
@@ -1298,6 +1302,36 @@ class RedriveApprovedReturnTests(RefundFSMBase):
         )
         self.assertEqual(client.refund.create.call_count, 1)
         self.assertEqual(Refund.objects.filter(order=order).count(), 1)
+
+    def test_a_paid_but_unlinked_return_links_whatever_it_would_ask_for_now(self):
+        order = self.captured_order(total="900.00")
+        product = self.make_product(name="Rose Aurum", price="300.00")
+        line = OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=Decimal("300.00"),
+            quantity=3,
+            subtotal=Decimal("900.00"),
+        )
+        ret = self._approved_return(order)
+        ret.lines.create(order_item=line, quantity_returned=1)
+        paid = self.refund_row(
+            order,
+            # The lines ask for 300.00 today.
+            amount="250.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_UNLINKED",
+            idempotency_key=f"return-request-{ret.pk}",
+        )
+        client = self.gateway()
+
+        refund = redrive_approved_return_refund(ret, request=self.request_by())
+
+        self.assertEqual(refund.pk, paid.pk)
+        ret.refresh_from_db()
+        self.assertEqual(ret.refund_id, paid.pk)
+        client.refund.create.assert_not_called()
 
     def test_redrive_blocked_settle_overdrawn_stays_unlinked(self):
         # PR193-delta4 (P3): still-blocked settle_overdrawn replay must not
@@ -1641,7 +1675,7 @@ class Round2PinTests(RefundFSMBase):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
-                reason="Retry",
+                reason="Damaged in transit",
                 source="test",
                 idempotency_key="fsm-hook-bind",
                 on_settled=lambda r: seen.append(r.refund.pk),
@@ -1747,7 +1781,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 receipt = issue_refund(
                     self.request_by(),
                     order_id=order.pk,
-                    reason="Retry after lost response",
+                    reason="Full refund lost response",
                     source="test",
                     idempotency_key="lost-full-1",
                 )
@@ -1791,7 +1825,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 issue_refund(
                     self.request_by(),
                     order_id=order.pk,
-                    reason="Retry after lost response",
+                    reason="Full refund lost response",
                     source="test",
                     idempotency_key="lost-full-1",
                 )
@@ -1831,7 +1865,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 issue_refund(
                     self.request_by(),
                     order_id=order.pk,
-                    reason="Retry after lost response",
+                    reason="Full refund lost response",
                     source="test",
                     idempotency_key="lost-full-1",
                 )
@@ -1880,7 +1914,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
-                reason="Retry after lost response",
+                reason="Full refund lost response",
                 source="test",
                 idempotency_key="lost-full-1",
             )
@@ -1944,7 +1978,7 @@ class Round3PinTests(RefundFSMBase):
                 issue_refund(
                     self.request_by(),
                     order_id=order.pk,
-                    reason="Retry",
+                    reason="Lost full",
                     source="test",
                     idempotency_key="lost-keyed-1",
                 )
@@ -2174,7 +2208,7 @@ class Round3PinTests(RefundFSMBase):
             reserve_refund(
                 self.request_by(),
                 order_id=order.pk,
-                reason="Retry",
+                reason="expired",
                 idempotency_key="fsm-default-attest",
             )
         self.assertEqual(
@@ -2187,7 +2221,7 @@ class Round3PinTests(RefundFSMBase):
         reservation = reserve_refund(
             self.request_by(),
             order_id=order.pk,
-            reason="Retry",
+            reason="expired",
             idempotency_key="fsm-default-attest",
             expired_reopen_verified=True,
         )

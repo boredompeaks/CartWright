@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal, InvalidOperation
 from functools import reduce
 from operator import or_
@@ -45,10 +46,12 @@ from common.audit import (
     log_mutation,
     model_field_changes,
 )
-from common.idempotency import (
-    API_KEY_IDEMPOTENCY_PARAMETER,
-    idempotent_for_api_keys,
+from common.dry_run import (
+    DRY_RUN_PARAMETER,
+    dry_run_requested,
+    supports_dry_run,
 )
+from common.idempotency import IDEMPOTENCY_PARAMETER, idempotent_write
 from common.models import AuditEvent
 from common.money import quantize_money
 from common.parsers import ObjectJSONParser
@@ -488,7 +491,7 @@ def _catalogue_payload(request):
             "with multipart form data."
         ),
         request=_ProductWriteSerializer,
-        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             201: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
@@ -503,7 +506,7 @@ def _catalogue_payload(request):
 @permission_classes([HasProductsWriteOrReadOnly])
 # Form bodies cannot carry `variants`, which create requires.
 @parser_classes([ObjectJSONParser])
-@idempotent_for_api_keys
+@idempotent_write
 def product_list(request):
 
     if request.method == "GET":
@@ -648,7 +651,7 @@ def _save_product_update(request, serializer):
     ),
     put=extend_schema(
         request=_ProductWriteSerializer,
-        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
@@ -660,7 +663,7 @@ def _save_product_update(request, serializer):
     ),
     patch=extend_schema(
         request=_ProductWriteSerializer,
-        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
@@ -671,7 +674,7 @@ def _save_product_update(request, serializer):
         },
     ),
     delete=extend_schema(
-        parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             204: None,
             401: ERROR_ENVELOPE_REF,
@@ -684,7 +687,7 @@ def _save_product_update(request, serializer):
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
 @accepts_api_key
 @permission_classes([HasProductsWriteOrReadOnly])
-@idempotent_for_api_keys
+@idempotent_write
 def product_detail(request, slug):
 
     try:
@@ -826,7 +829,7 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
 
 @extend_schema(
     request=_INVENTORY_ADJUST_REQUEST,
-    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+    parameters=[IDEMPOTENCY_PARAMETER],
     responses={
         201: _INVENTORY_ADJUST_RESPONSE,
         400: ERROR_ENVELOPE_REF,
@@ -839,7 +842,7 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
 @api_view(["POST"])
 @accepts_api_key
 @permission_classes([HasInventoryAdjust])
-@idempotent_for_api_keys
+@idempotent_write
 def inventory_adjust(request):
     """POST /admin/inventory/adjustments: thin REST wrapper over ``adjust_stock``.
 
@@ -933,6 +936,10 @@ _BULK_STOCK_ITEM_FIELDS = frozenset(
 )
 
 
+# Neither NUL nor a lone surrogate can be written to a PostgreSQL text column.
+_UNSTORABLE_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
 def _positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -959,12 +966,33 @@ def _bulk_unknown_fields(item, index, allowed):
     return None
 
 
+def _sole_active(variants):
+    return next(row for row in variants if row.is_active)
+
+
+def _bulk_price_preview(prepared, variants_by_product):
+    return [
+        {
+            "product_id": product.pk,
+            "current_price": _money_or_none(
+                _sole_active(variants_by_product[product.pk]).price
+            ),
+            "resulting_price": _money_or_none(price),
+        }
+        for product, price in prepared
+    ]
+
+
+def _dry_run_response(result_key, preview):
+    """The real answer's shape with nothing in it, plus what would change."""
+    return Response({result_key: [], "dry_run": True, "preview": preview})
+
+
 def _apply_bulk_prices(request, prepared, variants_by_product):
     """Set-wise price update for validated, locked price-only items."""
     products, repriced, audit_rows = [], [], []
     for product, price in prepared:
-        variants = variants_by_product[product.pk]
-        target = next(row for row in variants if row.is_active)
+        target = _sole_active(variants_by_product[product.pk])
         repriced.append(target)
         changes = [("price", target.price, price)] if target.price != price else []
         target.price = price
@@ -989,7 +1017,7 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
 
 @extend_schema(
     request=BulkPriceRequestSerializer,
-    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+    parameters=[IDEMPOTENCY_PARAMETER, DRY_RUN_PARAMETER],
     responses={
         200: BulkPriceResponseSerializer,
         400: ERROR_ENVELOPE_REF,
@@ -1001,13 +1029,15 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
 @api_view(["POST"])
 @accepts_api_key
 @permission_classes([HasProductsWrite])
-@idempotent_for_api_keys
+@idempotent_write
+@supports_dry_run
 def bulk_price(request):
     """POST /admin/products/bulk-price: all-or-nothing price update.
 
     Targets are locked and validated as a set and written in bulk; an invalid
-    item refuses the whole batch.
+    item refuses the whole batch. ``?dry_run=true`` stops before the write.
     """
+    dry_run = dry_run_requested(request)
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
         return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
@@ -1084,14 +1114,18 @@ def bulk_price(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             prepared.append((product, price))
+        if dry_run:
+            preview = _bulk_price_preview(prepared, variants_by_product)
+            return _dry_run_response("updated", preview)
         updated = _apply_bulk_prices(request, prepared, variants_by_product)
     return Response({"updated": updated}, status=status.HTTP_200_OK)
 
 
 @extend_schema(
     request=BulkStockRequestSerializer,
-    parameters=[API_KEY_IDEMPOTENCY_PARAMETER],
+    parameters=[IDEMPOTENCY_PARAMETER, DRY_RUN_PARAMETER],
     responses={
+        200: BulkStockResponseSerializer,
         201: BulkStockResponseSerializer,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
@@ -1102,15 +1136,17 @@ def bulk_price(request):
 @api_view(["POST"])
 @accepts_api_key
 @permission_classes([HasInventoryAdjust])
-@idempotent_for_api_keys
+@idempotent_write
+@supports_dry_run
 def bulk_stock(request):
     """POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
 
     Locks the catalogue aggregate advisory lock, then every selected product row
     ascending and every variant row ascending; targets and new levels are
     validated in memory and written in bulk, so a refusal writes nothing and a
-    failure rolls the whole batch back.
+    failure rolls the whole batch back. ``?dry_run=true`` stops before the write.
     """
+    dry_run = dry_run_requested(request)
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
         return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
@@ -1164,6 +1200,15 @@ def bulk_stock(request):
         if not isinstance(note, str):
             return Response(
                 {"error": f"items[{index}].note must be a string"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # Refused here so a preview answers as the write would.
+        if _UNSTORABLE_TEXT.search(note):
+            return Response(
+                {
+                    "error": f"items[{index}].note cannot contain null or "
+                    "surrogate characters"
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
         note_limit = StockMovement._meta.get_field("note").max_length
@@ -1249,15 +1294,21 @@ def bulk_stock(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             targets.add(key)
-            resolved.append((row, products[product_id], variant))
+            resolved.append(
+                (
+                    products[product_id],
+                    variant,
+                    row["delta"],
+                    row["reason"],
+                    row["note"],
+                )
+            )
         try:
+            if dry_run:
+                preview = Product.preview_bulk_adjust(resolved, variants_by_product)
+                return _dry_run_response("adjusted", preview)
             movements = Product.bulk_adjust_stock(
-                request.user,
-                [
-                    (product, variant, row["delta"], row["reason"], row["note"])
-                    for row, product, variant in resolved
-                ],
-                variants_by_product,
+                request.user, resolved, variants_by_product
             )
         except StockAdjustmentRefused as refused:
             return Response(

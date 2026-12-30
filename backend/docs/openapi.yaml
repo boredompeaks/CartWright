@@ -1235,9 +1235,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       tags:
       - admin
       requestBody:
@@ -1388,9 +1391,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       - in: path
         name: order_id
         schema:
@@ -1437,18 +1443,22 @@ paths:
       operationId: admin_orders_fulfill_create
       description: |-
         POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
-        lock, so concurrent calls cannot skip a step. Not idempotent unless the
-        caller is an API key, which must send ``Idempotency-Key``.
-        Callers holding only ``orders.fulfill`` are scoped to the fulfilment
-        queue, and an out-of-queue order gets the same 404 as an unknown id.
+        lock, so concurrent calls cannot skip a step. ``to_status`` names the step
+        the caller means, so a repeated call is refused instead of taking the next
+        one; API keys must send it. Callers holding only ``orders.fulfill`` are
+        scoped to the fulfilment queue, and an out-of-queue order gets the same 404
+        as an unknown id.
       parameters:
       - in: header
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       - in: path
         name: order_id
         schema:
@@ -1456,6 +1466,17 @@ paths:
         required: true
       tags:
       - admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminOrderFulfillRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/AdminOrderFulfillRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/AdminOrderFulfillRequest'
       security:
       - jwtAuth: []
       - apiKeyAuth: []
@@ -1532,8 +1553,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: Required operator action id; a keyed retry collapses onto the
-          refund it already produced.
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required, one per refund: 1 to 128 characters from A-Z a-z 0-9
+          . _ : - (no spaces). A retry with the same amount and reason returns the
+          refund it already produced; another amount or reason is refused (409). Omitting
+          amount means the amount the key already has.'
         required: true
       - in: path
         name: order_id
@@ -1613,15 +1638,25 @@ paths:
         POST /admin/products/bulk-price: all-or-nothing price update.
 
         Targets are locked and validated as a set and written in bulk; an invalid
-        item refuses the whole batch.
+        item refuses the whole batch. ``?dry_run=true`` stops before the write.
       parameters:
       - in: header
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
+      - in: query
+        name: dry_run
+        schema:
+          type: boolean
+        description: With `true`, validate and return current and resulting values
+          without changing store data. Needs no `Idempotency-Key`. Send it once; any
+          other query parameter is refused.
       tags:
       - admin
       requestBody:
@@ -1679,15 +1714,25 @@ paths:
         Locks the catalogue aggregate advisory lock, then every selected product row
         ascending and every variant row ascending; targets and new levels are
         validated in memory and written in bulk, so a refusal writes nothing and a
-        failure rolls the whole batch back.
+        failure rolls the whole batch back. ``?dry_run=true`` stops before the write.
       parameters:
       - in: header
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
+      - in: query
+        name: dry_run
+        schema:
+          type: boolean
+        description: With `true`, validate and return current and resulting values
+          without changing store data. Needs no `Idempotency-Key`. Send it once; any
+          other query parameter is refused.
       tags:
       - admin
       requestBody:
@@ -1706,6 +1751,12 @@ paths:
       - jwtAuth: []
       - apiKeyAuth: []
       responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkStockResponse'
+          description: ''
         '201':
           content:
             application/json:
@@ -2318,9 +2369,11 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: Required submission key (max 128 chars); a missing or blank key
-          is refused 400, and a retry with the same key collapses onto the order it
-          placed.
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required submission key: 1 to 128 characters from A-Z a-z 0-9
+          . _ : - (no spaces). A missing or blank key is refused 400, and a retry
+          with the same key collapses onto the order it placed.'
         required: true
       tags:
       - store
@@ -2960,9 +3013,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       tags:
       - store
       requestBody:
@@ -3039,9 +3095,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       - in: path
         name: slug
         schema:
@@ -3108,9 +3167,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       - in: path
         name: slug
         schema:
@@ -3176,9 +3238,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       - in: path
         name: slug
         schema:
@@ -3324,9 +3389,12 @@ paths:
         name: Idempotency-Key
         schema:
           type: string
-        description: 'Required with an API key: one value per intended action. A retry
-          with the same body returns the first result; a different request under the
-          same value is refused (409).'
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 'Required with an API key, optional otherwise: one value per
+          intended action, 1 to 128 characters from A-Z a-z 0-9 . _ : - (no spaces).
+          A retry with the same body returns the first result; a different request
+          under the same value is refused (409).'
       tags:
       - store
       requestBody:
@@ -3727,6 +3795,14 @@ components:
       - id
       - line1
       - postal_code
+    AdminOrderFulfillRequest:
+      type: object
+      properties:
+        to_status:
+          allOf:
+          - $ref: '#/components/schemas/OrderStatusEnum'
+          description: The status this call should move the order to. Refused (409)
+            unless it is the order's next step. Required with an API key.
     AdminOrderPage:
       type: object
       properties:
@@ -3862,6 +3938,20 @@ components:
       required:
       - price
       - product_id
+    BulkPricePreview:
+      type: object
+      properties:
+        product_id:
+          type: integer
+        current_price:
+          type: string
+          nullable: true
+        resulting_price:
+          type: string
+      required:
+      - current_price
+      - product_id
+      - resulting_price
     BulkPriceRequest:
       type: object
       properties:
@@ -3878,6 +3968,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/BulkPriceUpdated'
+        dry_run:
+          type: boolean
+        preview:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkPricePreview'
+          description: 'Only with `dry_run`: nothing was written.'
       required:
       - updated
     BulkPriceUpdated:
@@ -3938,6 +4035,26 @@ components:
       - delta
       - product_id
       - reason
+    BulkStockPreview:
+      type: object
+      properties:
+        product_id:
+          type: integer
+        variant_id:
+          type: integer
+          nullable: true
+        delta:
+          type: integer
+        current_stock:
+          type: integer
+        resulting_stock:
+          type: integer
+      required:
+      - current_stock
+      - delta
+      - product_id
+      - resulting_stock
+      - variant_id
     BulkStockRequest:
       type: object
       properties:
@@ -3954,6 +4071,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/BulkStockAdjusted'
+        dry_run:
+          type: boolean
+        preview:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkStockPreview'
+          description: 'Only with `dry_run`: nothing was written.'
       required:
       - adjusted
     Cart:

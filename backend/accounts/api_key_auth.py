@@ -15,6 +15,7 @@ from rest_framework.exceptions import AuthenticationFailed, Throttled
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.settings import api_settings
 
+from common.dry_run import is_dry_run
 from common.throttling import FailureThrottle
 
 from .api_keys import LAST_USED_GRANULARITY, key_digest, may_hold_keys, record_use
@@ -121,13 +122,16 @@ def accepts_api_key(view):
     """Let an ``@api_view`` function take a key, and audit what keys write.
 
     Goes directly under ``@api_view``. The record is made after permission and
-    throttle checks have passed.
+    throttle checks have passed. Every write route a key can reach comes through
+    here, so this is where a preview the route cannot give is refused.
     """
 
     @wraps(view)
     def handler(request, *args, **kwargs):
-        if isinstance(request.auth, ApiKey) and request.method not in SAFE_METHODS:
-            record_use(request)
+        if request.method not in SAFE_METHODS:
+            preview = is_dry_run(view, request)
+            if isinstance(request.auth, ApiKey) and not preview:
+                record_use(request)
         return view(request, *args, **kwargs)
 
     defaults = api_settings.DEFAULT_AUTHENTICATION_CLASSES

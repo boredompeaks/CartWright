@@ -28,6 +28,7 @@ from django.utils import timezone
 from orders import held_auto_refund, held_refund_worker, lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
+    _reserve_held_intent,
     auto_refund_held_capture,
     reconcile_held_capture_refunds,
     reconcile_held_intent,
@@ -46,6 +47,7 @@ from orders.provider import (
     RefundRecord,
 )
 from orders.refunds import execute_reserved_refund, issue_refund, reserve_refund
+from orders.refunds import gateway as refund_gateway
 from orders.refunds import settlement as refund_settlement
 from orders.state import precondition_failures
 from orders.tests_webhooks import WEBHOOK_SECRET, WEBHOOK_URL, WebhookTestCase
@@ -384,14 +386,23 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(Refund.objects.count(), 1)
         self._drain(order.pk)
         # Duplicate emit + replayed task after settle: still one create.
-        with self._capture_enqueue():
-            with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
-                auto_refund_held_capture(_event(order.pk))
-        self._drain(order.pk)
+        with self.assertNoLogs("orders.held_auto_refund", level="CRITICAL"):
+            with self._capture_enqueue():
+                with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+                    auto_refund_held_capture(_event(order.pk))
+            self._drain(order.pk)
+        self.assertTrue(_reserve_held_intent(order.pk, "pay_TEST9").replayed)
         self.assertEqual(client_mock.refund.create.call_count, 1)
         self.assertEqual(Refund.objects.count(), 1)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
+
+    def test_the_row_derived_key_replays_a_row_recorded_under_other_wording(self):
+        order, _client_mock = self._stock_held_via_verify(flag=True)
+        self._drain(order.pk)
+        Refund.objects.filter(order=order).update(reason="Earlier wording")
+
+        self.assertTrue(_reserve_held_intent(order.pk, "pay_TEST9").replayed)
 
     def test_provider_refusal_loud_no_half_state_retry_succeeds(self):
         order, _client_mock = self._stock_held_via_verify(flag=False)
@@ -430,6 +441,24 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(len(CountingAdapter.create_calls()), 2)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
+
+    def test_a_failed_intent_still_retries_after_its_reason_text_changes(self):
+        order = self._stamped_held_order("pay_REWORD1", "held-reworded")
+        row = Refund.objects.create(
+            order=order,
+            amount=order.total_amount,
+            reason="Wording from an earlier release",
+            idempotency_key=f"held-capture-{order.pk}-pay_REWORD1",
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+        )
+        adapter = CountingAdapter()
+
+        with patch.object(refund_gateway, "get_provider_adapter", return_value=adapter):
+            execute_held_capture_refund(order.pk, "pay_REWORD1")
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.PROCESSED)
 
     def test_exhausted_balance_refused_loud_no_second_provider_call(self):
         order, client_mock = self._stock_held_via_verify(flag=True)

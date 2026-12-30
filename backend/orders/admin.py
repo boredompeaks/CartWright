@@ -1549,6 +1549,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             amount=amount,
             reason=note,
             idempotency_key=f"{REQUEST_KEY_PREFIX}{request_pk}",
+            key_is_identity=True,
             source="admin",
             on_settled=on_settled,
         )

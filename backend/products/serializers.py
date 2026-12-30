@@ -49,8 +49,18 @@ class BulkPriceUpdatedSerializer(serializers.Serializer):
     price = serializers.CharField(allow_null=True)
 
 
+class BulkPricePreviewSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    current_price = serializers.CharField(allow_null=True)
+    resulting_price = serializers.CharField()
+
+
 class BulkPriceResponseSerializer(serializers.Serializer):
     updated = BulkPriceUpdatedSerializer(many=True)
+    dry_run = serializers.BooleanField(required=False)
+    preview = BulkPricePreviewSerializer(
+        many=True, required=False, help_text="Only with `dry_run`: nothing was written."
+    )
 
 
 class BulkStockItemSerializer(serializers.Serializer):
@@ -77,8 +87,20 @@ class BulkStockAdjustedSerializer(serializers.Serializer):
     note = serializers.CharField()
 
 
+class BulkStockPreviewSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    variant_id = serializers.IntegerField(allow_null=True)
+    delta = serializers.IntegerField()
+    current_stock = serializers.IntegerField()
+    resulting_stock = serializers.IntegerField()
+
+
 class BulkStockResponseSerializer(serializers.Serializer):
     adjusted = BulkStockAdjustedSerializer(many=True)
+    dry_run = serializers.BooleanField(required=False)
+    preview = BulkStockPreviewSerializer(
+        many=True, required=False, help_text="Only with `dry_run`: nothing was written."
+    )
 
 
 class ProductImageSerializer(serializers.ModelSerializer):
