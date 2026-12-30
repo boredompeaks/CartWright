@@ -17,6 +17,7 @@ from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
 from accounts.tests_api_keys import make_key, staff_user
+from common import notifications
 from common.models import AuditEvent
 from common.notifications import drain_notifications
 from orders.management.commands import (
@@ -34,6 +35,7 @@ from orders.refunds import (
     RefundRefused,
     execute_reserved_refund,
     key_limits,
+    settlement,
 )
 from orders.refunds import gateway as refund_gateway
 from orders.tests_refund_reconcile import RefundInFlightBase
@@ -236,9 +238,7 @@ class ResendTests(_Base):
     def test_a_death_between_the_listing_and_the_settle_is_recovered(self):
         order = self.captured_order()
         row = self.lapsed_sweep(self.lost(order))
-        with mock.patch(
-            "orders.refunds.settlement.settle_refund", side_effect=SystemExit
-        ):
+        with mock.patch.object(settlement, "settle_refund", side_effect=SystemExit):
             with self.assertRaises(SystemExit):
                 self.refund(order)
         row.refresh_from_db()
@@ -369,9 +369,7 @@ class EchoBeforeSweepTests(_Base):
         order = self.captured_order()
         row = self.echoed(order)
         self.lapse(row)
-        with mock.patch(
-            "orders.refunds.settlement.settle_refund", side_effect=SystemExit
-        ):
+        with mock.patch.object(settlement, "settle_refund", side_effect=SystemExit):
             with self.assertRaises(SystemExit):
                 self.sweep()
         self.assertEqual(self.booked(order), (2, Decimal("600.00")))
@@ -403,8 +401,8 @@ class StaffMailTests(_Base):
 
     def test_a_mail_failure_delays_the_alert_without_losing_it(self):
         row = self.lost(self.captured_order())
-        with mock.patch(
-            "common.notifications.send_mail", side_effect=OSError("smtp down")
+        with mock.patch.object(
+            notifications, "send_mail", side_effect=OSError("smtp down")
         ):
             self.lapsed_sweep(row)
             self.assertEqual(self.staff_mail(), [])
@@ -417,7 +415,7 @@ class StaffMailTests(_Base):
     def test_a_queueing_failure_leaves_the_row_for_the_next_sweep(self):
         row = self.lost(self.captured_order())
         self.lapse(row)
-        with mock.patch("common.notifications.enqueue_durable", return_value=None):
+        with mock.patch.object(notifications, "enqueue_durable", return_value=None):
             with self.assertRaises(CommandError):
                 self.sweep()
         self.assertEqual(
