@@ -1402,6 +1402,24 @@ class RefundExpiredReopenTests(RefundTestBase):
                     self.recover(order, adapter, **request)
                 self.assertTrue(self.recover(order, adapter).replayed)
 
+    def test_a_paid_refund_the_ledger_cannot_absorb_outranks_a_mismatch(self):
+        order = self.captured_order()
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="Booked since",
+            status=Refund.Status.PROCESSED,
+        )
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order))
+
+        with self.assertRaisesMessage(RefundGatewayError, "settle_overdrawn"):
+            self.recover(order, adapter, reason="Goodwill")
+
+        self.assertEqual(adapter.create_calls, [])
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, Refund.FailureCode.SETTLE_OVERDRAWN)
+
     def test_a_row_derived_key_recovers_whatever_it_recomputes(self):
         order = self.captured_order()
         self.expired_row(order)
