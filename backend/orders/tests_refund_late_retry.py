@@ -256,6 +256,22 @@ class ResendTests(_Base):
         row.refresh_from_db()
         self.assertEqual((row.status, row.gateway_refund_id), ("failed", None))
 
+    def test_a_notification_naming_another_attempt_does_not_stop_the_retry(self):
+        order = self.captured_order()
+        row = self.lost(order, amount="300.00")
+        self.provider.refunds.clear()
+        foreign = self.provider.pay(
+            order.razorpay_payment_id, 30000, note="refund-0-order-0"
+        )
+        self.delivery(order, foreign)
+        self.lapsed_sweep(row)
+
+        receipt = self.refund(order, amount="300.00")
+
+        self.assertEqual(self.provider.creates, 2)
+        self.assertNotEqual(receipt.refund.gateway_refund_id, foreign.id)
+        self.assertEqual(self.booked(order), (2, Decimal("600.00")))
+
     def test_money_paid_during_the_listing_cannot_unbook_the_attempt(self):
         order = self.captured_order()
         row = self.lapsed_sweep(self.lost(order))
@@ -627,6 +643,9 @@ class StaffMailTests(_Base):
         self.sweep()
         self.sweep()
         self.assertEqual(len(self.staff_mail()), 3, "once for that attempt")
+        self.move_clock(timedelta(days=30))
+        self.sweep()
+        self.assertEqual(len(self.staff_mail()), 3, "never again for that attempt")
 
     def test_an_attempt_verified_absent_is_not_mailed(self):
         row = self.reconcile_row(self.captured_order())
