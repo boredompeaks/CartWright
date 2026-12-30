@@ -81,16 +81,18 @@ Check the dashboard again (step 2), then:
   (for example gateway balance, or a partial refund as in step 2) and repeat
   step 3.
 - `pending`, or `failed` / `reconcile_required`: the outcome is not known yet and
-  the store blocks a second refund. Usually you do nothing: a sweep every five
-  minutes settles whatever it can prove from the gateway, and mails
-  `ALERT_RECIPIENTS` what it could not. If a row stays `pending` past 15 minutes,
-  the worker or beat is down: start it, or run the sweep yourself:
+  the store blocks a second refund. A sweep every five minutes marks a lapsed
+  attempt `reconcile_required`, settles it if the gateway has since notified the
+  store and lists that refund as this attempt's, and mails `ALERT_RECIPIENTS`
+  what is left. Nothing else is settled without you. If a row stays `pending`
+  past 15 minutes, the worker or beat is down: start it, or run the sweep
+  yourself:
 
   ```sh
   docker compose exec backend python manage.py sweep_refund_reservations
   ```
 
-  If you got the mail, ask the gateway (the first command writes nothing):
+  Then ask the gateway (the first command writes nothing):
 
   ```sh
   docker compose exec backend python manage.py reconcile_refund_attempts --order ORDER_ID --dry-run
@@ -104,10 +106,36 @@ Check the dashboard again (step 2), then:
   | `adopted gateway refund` | the money moved and is now recorded: step 4 |
   | `verified absent at the gateway` | no money moved: repeat step 3 |
   | `younger than the absence grace window` | wait two minutes, run it again |
-  | any other `operator review` | do not refund again; escalate |
+  | `gateway refund listing failed` | run it again later; if your gateway adapter cannot list refunds, record it by hand |
+  | `operator review` | record it by hand |
 
-  If the order is gone from the step 1 list, nothing more is needed. If the
-  gateway cannot list refunds, every step here waits: try again when it can.
+  If the order is gone from the step 1 list, nothing more is needed.
+
+### Recording a refund by hand
+
+Open the payment on the gateway dashboard. `ID` is the refund row's number (the
+first column above). The refund the store asked for carries the note
+`refund_attempt = refund-ID-order-ORDER_ID`, if your gateway shows notes.
+
+- The dashboard shows this attempt's refund as processed:
+
+  ```sh
+  docker compose exec backend python manage.py reconcile_refund_attempts --refund ID --done GATEWAY_REFUND_ID
+  ```
+
+  Then step 4.
+- The dashboard shows no refund for this attempt, or shows it `failed` and no
+  money left your account:
+
+  ```sh
+  docker compose exec backend python manage.py reconcile_refund_attempts --refund ID --no-money-moved
+  ```
+
+  Then repeat step 3, which makes a new refund. Razorpay does not document
+  `failed` as final: if in doubt, ask Razorpay first. Resending a released
+  failed refund's own `Idempotency-Key` sends nothing.
+- It is still in progress: wait.
+- You cannot tell which: do not refund again; escalate.
 
 ## 5. The gateway has money but the store does not show the order as paid
 

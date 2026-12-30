@@ -1,15 +1,13 @@
 """Deciding whether an earlier attempt's money can be attributed to a row."""
 
-from django.db.models import Q
 from django.utils import timezone
 
 import orders.refunds.gateway as gateway
-from common.money import quantize_money
 
 from ..models import Refund
 from ..provider import REFUND_ATTEMPT_NOTE
 from .amounts import minor_units
-from .errors import RefundGatewayError
+from .errors import ListingInconclusive, RefundGatewayError
 from .gateway import gateway_refund_key
 
 
@@ -87,35 +85,14 @@ def record_is_owned_by(record, refund):
     return record_attempt_note(record) == gateway_refund_key(refund)
 
 
-def echo_may_belong_to_another(order, echo, *, exclude_pk):
-    """True when another attempt could have issued the echo.
-
-    A swept ``reconcile_required`` row may have moved money too, so any attempt
-    that committed a gateway call counts. A known gateway id decides; otherwise
-    amount plus attempt time. A PROCESSED row with another id cannot own it.
-    """
-    others = (
-        Refund.objects.filter(order=order)
-        .exclude(pk__in=[exclude_pk, echo.pk])
-        .filter(
-            Q(gateway_refund_id__isnull=False) | Q(gateway_attempted_at__isnull=False)
-        )
-        .order_by("pk")
-    )
-    for other in others:
-        if other.gateway_refund_id:
-            if other.gateway_refund_id == echo.gateway_refund_id:
-                return True
-            continue
-        if other.status == Refund.Status.PROCESSED:
-            continue
-        if other.gateway_attempted_at is None:
-            continue
-        if quantize_money(other.amount) != quantize_money(echo.amount):
-            continue
-        if echo.created_at >= other.gateway_attempted_at:
-            return True
-    return False
+def amount_rules_out(record, *, currency, expected_minor):
+    """True only when the record's amount or currency is readable and differs."""
+    amount = record.amount_minor
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        return False
+    if not isinstance(record.currency, str):
+        return False
+    return (amount, record.currency.upper()) != (expected_minor, str(currency).upper())
 
 
 def record_settles_row(record, order, expired, gateway_refund_id):
@@ -140,23 +117,37 @@ def record_settles_row(record, order, expired, gateway_refund_id):
 def listed_attempt_refund(order, refund):
     """The id of the refund the provider already made for this attempt, or None.
 
-    Raises ``RefundGatewayError`` when the listing cannot answer, so the caller
-    never sends again on a guess. A listing may lag a refund just created; the
-    idempotency key covers that window.
+    None means a resend is safe. Raises ``RefundGatewayError`` when the listing
+    cannot say, so the caller never sends again on a guess. A listing may lag a
+    refund just created; the idempotency key covers that window.
     """
     try:
         records = gateway.list_refunds(order.razorpay_payment_id)
     except Exception as exc:
         raise RefundGatewayError(f"refund listing failed: {exc}") from exc
     named = [record for record in records if record_is_owned_by(record, refund)]
-    if not named:
-        return None
     if len(named) == 1 and record_settles_row(named[0], order, refund, named[0].id):
         return named[0].id
-    ids = ", ".join(str(record.id) for record in named)
-    raise RefundGatewayError(
-        f"gateway refund(s) {ids} name this attempt but cannot settle it"
-    )
+    if named:
+        ids = ", ".join(str(record.id) for record in named)
+        raise ListingInconclusive(
+            f"gateway refund(s) {ids} name this attempt but cannot settle it"
+        )
+    expected_minor = minor_units(refund.amount, order.currency)
+    unnoted = [
+        str(record.id)
+        for record in records
+        if record_attempt_note(record) is None
+        and not amount_rules_out(
+            record, currency=order.currency, expected_minor=expected_minor
+        )
+    ]
+    if unnoted:
+        raise ListingInconclusive(
+            f"gateway refund(s) {', '.join(unnoted)} carry no attempt note and may "
+            "be this attempt's"
+        )
+    return None
 
 
 def attach_gateway_id(expired, gateway_refund_id):

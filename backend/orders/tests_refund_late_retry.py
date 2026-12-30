@@ -13,13 +13,20 @@ from unittest import mock
 from django.core import mail
 from django.core.management import CommandError, call_command
 from django.db import connection
-from django.test import TransactionTestCase, override_settings, tag
+from django.test import (
+    SimpleTestCase,
+    TransactionTestCase,
+    override_settings,
+    tag,
+)
 from django.utils import timezone
 
 from accounts.tests_api_keys import make_key, staff_user
 from common import notifications
+from common.backoff import repeat_due
 from common.models import AuditEvent
 from common.notifications import drain_notifications
+from orders import recorded_refunds
 from orders.management.commands import (
     reconcile_refund_attempts as reconcile_command,
 )
@@ -31,6 +38,7 @@ from orders.provider import (
     RefundRecord,
 )
 from orders.refunds import (
+    ExpiredRowChanged,
     RefundGatewayError,
     RefundRefused,
     execute_reserved_refund,
@@ -127,6 +135,13 @@ class _LateRetry(_Recovery):
         )
         self.assertEqual(response.status_code, 200)
 
+    def move_clock(self, by):
+        """Let ``by`` pass for the rest of the test; audit rows are append-only."""
+        real = timezone.now
+        patcher = mock.patch.object(timezone, "now", lambda: real() + by)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def booked(self, order):
         """(rows, rupees the ledger counts as refunded)."""
         return (
@@ -200,7 +215,7 @@ class ResendTests(_Base):
         row = self.lapsed_sweep(self.lost(order, amount="300.00"))
         payment = order.razorpay_payment_id
         self.provider.refunds.clear()
-        self.provider.pay(payment, 30000, note=None)
+        self.provider.pay(payment, 10000, note=None)
         self.provider.pay(payment, 30000, note="refund-0-order-0")
 
         receipt = self.refund(order, amount="300.00")
@@ -208,6 +223,64 @@ class ResendTests(_Base):
         self.assertEqual(self.provider.creates, 2)
         self.assertEqual(receipt.refund.pk, row.pk)
         self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_P3")
+
+    def test_an_unnoted_refund_of_the_same_amount_sends_nothing(self):
+        # A dashboard refund, or an adapter that lists but never writes the note.
+        order = self.captured_order()
+        row = self.lapsed_sweep(self.lost(order))
+        self.provider.refunds.clear()
+        self.provider.pay(order.razorpay_payment_id, 60000, note=None)
+
+        with self.assertRaisesMessage(RefundGatewayError, "no attempt note"):
+            self.refund(order)
+
+        self.assertEqual(self.provider.creates, 1)
+        self.assertEqual(self.booked(order)[1], Decimal("0.00"))
+        row.refresh_from_db()
+        self.assertIsNone(row.gateway_refund_id)
+
+    def test_an_unnoted_notification_is_not_adopted_by_a_retry(self):
+        order = self.captured_order()
+        row = self.lost(order)
+        self.provider.refunds.clear()
+        self.delivery(
+            order, self.provider.pay(order.razorpay_payment_id, 60000, note=None)
+        )
+        self.lapsed_sweep(row)
+
+        with self.assertRaisesMessage(RefundGatewayError, "no attempt note"):
+            self.refund(order)
+
+        self.assertEqual(self.provider.creates, 1)
+        self.assertEqual(self.booked(order), (2, Decimal("600.00")))
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.gateway_refund_id), ("failed", None))
+
+    def test_money_paid_during_the_listing_cannot_unbook_the_attempt(self):
+        order = self.captured_order()
+        row = self.lapsed_sweep(self.lost(order))
+
+        def meanwhile():
+            self.provider.on_list = None
+            Refund.objects.create(
+                order=order,
+                amount=Decimal("300.00"),
+                reason="reserved by another request",
+                kind=Refund.Kind.PARTIAL,
+                idempotency_key="other",
+                reserved_until=timezone.now() + timedelta(minutes=9),
+            )
+            self.delivery(
+                order, self.provider.pay(order.razorpay_payment_id, 20000, note=None)
+            )
+
+        self.provider.on_list = meanwhile
+
+        self.refund(order)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "processed")
+        self.assertEqual(Refund.refunded_total(order), Decimal("800.00"))
 
     def test_a_first_attempt_does_not_list(self):
         self.provider.listing_error = ProviderUnavailable("down")
@@ -303,6 +376,83 @@ class EchoBeforeSweepTests(_Base):
         row.refresh_from_db()
         self.assertEqual(row.status, "processed")
         self.assertEqual(self.booked(order), (1, Decimal("600.00")))
+
+    def test_a_dry_run_settles_and_reports_nothing(self):
+        order = self.captured_order()
+        row = self.echoed(order)
+        self.provider.listing_error = ProviderUnavailable("down")
+        self.lapsed_sweep(row)
+        self.provider.listing_error = None
+        events = AuditEvent.objects.count()
+
+        self.sweep("--dry-run")
+
+        self.assertEqual(self.booked(order), (2, Decimal("600.00")))
+        self.assertEqual(AuditEvent.objects.count(), events)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "failed")
+
+    def test_a_keyed_refund_is_never_taken_as_the_notification_row(self):
+        order = self.captured_order()
+        row = self.lost(order, amount="300.00")
+        other = Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="another request",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            idempotency_key="other",
+            gateway_refund_id=self.provider.refunds[0].id,
+        )
+
+        self.lapsed_sweep(row)
+
+        self.assertTrue(Refund.objects.filter(pk=other.pk).exists())
+        self.assertEqual(row.status, "failed")
+
+    def test_a_row_that_changed_under_the_sweep_is_left_for_the_next(self):
+        order = self.captured_order()
+        row = self.echoed(order)
+        with mock.patch.object(
+            settlement, "settle_refund", side_effect=ExpiredRowChanged
+        ):
+            self.lapsed_sweep(row)
+
+        self.assertEqual(row.status, "failed")
+        self.assertEqual(self.booked(order), (2, Decimal("600.00")))
+
+    def test_an_unrelated_refund_is_asked_about_less_and_less(self):
+        order = self.captured_order()
+        row = self.lost(order)
+        self.provider.refunds.clear()
+        self.delivery(
+            order, self.provider.pay(order.razorpay_payment_id, 60000, note=None)
+        )
+        asked = []
+        self.provider.on_list = lambda: asked.append(1)
+        self.lapsed_sweep(row)
+        self.sweep()
+        self.sweep()
+        self.assertEqual(len(asked), 1)
+
+        self.move_clock(timedelta(minutes=11))
+        self.sweep()
+        self.assertEqual(len(asked), 2)
+        self.move_clock(timedelta(minutes=11))
+        self.sweep()
+        self.assertEqual(len(asked), 2, "the wait doubled")
+
+        # A new notification is new evidence.
+        record = self.provider.pay(
+            order.razorpay_payment_id,
+            60000,
+            note=f"refund-{row.pk}-order-{order.pk}",
+        )
+        with mock.patch.object(recorded_refunds, "_swept_attempt", return_value=None):
+            self.delivery(order, record)
+        self.sweep()
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.gateway_refund_id), ("processed", record.id))
 
     def test_a_provider_outage_is_retried_by_a_later_sweep(self):
         order = self.captured_order()
@@ -456,6 +606,36 @@ class StaffMailTests(_Base):
 
         self.assertEqual(len(self.staff_mail()), 1)
 
+    def test_each_new_unknown_attempt_is_mailed_less_often(self):
+        row = self.reconcile_row(self.captured_order())
+
+        def attempt_again():
+            Refund.objects.filter(pk=row.pk).update(gateway_attempted_at=timezone.now())
+            self.sweep()
+
+        self.sweep()
+        attempt_again()
+        self.assertEqual(len(self.staff_mail()), 1)
+        self.move_clock(timedelta(minutes=61))
+        self.sweep()
+        self.assertEqual(len(self.staff_mail()), 2)
+
+        self.move_clock(timedelta(minutes=61))
+        attempt_again()
+        self.assertEqual(len(self.staff_mail()), 2, "the wait doubled")
+        self.move_clock(timedelta(minutes=61))
+        self.sweep()
+        self.sweep()
+        self.assertEqual(len(self.staff_mail()), 3, "once for that attempt")
+
+    def test_an_attempt_verified_absent_is_not_mailed(self):
+        row = self.reconcile_row(self.captured_order())
+        Refund.objects.filter(pk=row.pk).update(reconciled_absent_at=timezone.now())
+
+        self.sweep()
+
+        self.assertEqual(self.staff_mail(), [])
+
     def test_a_large_batch_is_one_bounded_mail(self):
         orders = [self.captured_order() for _ in range(23)]
         for order in orders:
@@ -467,6 +647,223 @@ class StaffMailTests(_Base):
         self.assertIn("confirmed 23 refund(s)", message.body)
         self.assertEqual(message.body.count("- order "), 20)
         self.assertIn("and 3 more", message.body)
+
+
+@tag("orders")
+class RepeatDueTests(SimpleTestCase):
+    def test_the_wait_doubles_with_each_repeat_and_stops_at_a_day(self):
+        now = timezone.now()
+        for repeats, hours in ((1, 1), (2, 2), (3, 4), (5, 16), (6, 24), (400, 24)):
+            wait = timedelta(hours=hours)
+            for ago, due in ((wait, True), (wait - timedelta(seconds=1), False)):
+                earlier = [now - ago] + [now - 2 * ago] * (repeats - 1)
+                with self.subTest(repeats=repeats, ago=ago):
+                    self.assertIs(
+                        repeat_due(earlier, now=now, first_wait=timedelta(hours=1)),
+                        due,
+                    )
+        self.assertTrue(repeat_due([], now=now, first_wait=timedelta(hours=1)))
+
+
+@tag("orders")
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+class UnlistableAdapterTests(_Base):
+    """An adapter that cannot list refunds, and the operator's way out."""
+
+    def stuck(self, **kwargs):
+        order = self.captured_order()
+        row = self.lapsed_sweep(self.lost(order, **kwargs))
+        self.provider.list_refunds_for_payment = None
+        self.later(row)
+        return order, row
+
+    def later(self, row):
+        Refund.objects.filter(pk=row.pk).update(
+            gateway_attempted_at=timezone.now() - timedelta(hours=1)
+        )
+
+    def command(self, *args):
+        out = StringIO()
+        call_command("reconcile_refund_attempts", *args, stdout=out)
+        return out.getvalue()
+
+    def by_hand(self, row, *args):
+        return self.command("--refund", str(row.pk), *args)
+
+    def test_every_row_is_reported_before_the_command_fails(self):
+        _, first = self.stuck()
+        _, second = self.stuck(key="second")
+        out = StringIO()
+
+        with self.assertRaisesMessage(CommandError, "failed for 2 attempt(s)"):
+            call_command("reconcile_refund_attempts", stdout=out)
+
+        for row in (first, second):
+            self.assertIn(f"refund {row.pk} (", out.getvalue())
+
+    def test_a_row_after_an_unlistable_one_is_still_resolved(self):
+        order, first = self.stuck()
+        other = self.captured_order()
+        second = self.lost(other, key="second")
+        self.lapsed_sweep(second)
+        self.later(second)
+        listing = Provider.list_refunds_for_payment
+        payment = order.razorpay_payment_id
+
+        def only_the_second(payment_id):
+            if payment_id == payment:
+                raise ProviderUnavailable("page cap")
+            return listing(self.provider, payment_id)
+
+        self.provider.list_refunds_for_payment = only_the_second
+        Refund.objects.filter(pk=first.pk).update(
+            gateway_attempted_at=timezone.now() - timedelta(hours=1)
+        )
+        Refund.objects.filter(order=other).exclude(pk=second.pk).delete()
+
+        with self.assertRaises(CommandError):
+            self.command()
+
+        second.refresh_from_db()
+        self.assertEqual(second.status, "processed")
+
+    def test_a_refund_seen_on_the_dashboard_is_recorded_as_done(self):
+        order, row = self.stuck()
+
+        self.by_hand(row, "--done", "rfnd_P1", "--dry-run")
+        row.refresh_from_db()
+        self.assertEqual(row.status, "failed")
+        self.by_hand(row, "--done", "rfnd_P1")
+
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.gateway_refund_id), ("processed", "rfnd_P1"))
+        self.assertEqual(self.booked(order), (1, Decimal("600.00")))
+
+    def test_done_is_refused_unless_the_gateway_refund_fits_the_attempt(self):
+        order, row = self.stuck()
+        payment = order.razorpay_payment_id
+        wrong = (
+            "rfnd_UNKNOWN",
+            self.provider.pay(payment, 10000, note=None).id,
+            self.provider.pay(payment, 60000, note="refund-0-order-0").id,
+            self.provider.pay(payment, 60000, note=None, status="failed").id,
+        )
+        for gateway_refund_id in wrong:
+            with self.subTest(gateway_refund_id), self.assertRaises(CommandError):
+                self.by_hand(row, "--done", gateway_refund_id)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="another request",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            idempotency_key="other",
+            gateway_refund_id="rfnd_P1",
+        )
+        with self.assertRaisesMessage(CommandError, "another refund"):
+            self.by_hand(row, "--done", "rfnd_P1")
+
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.gateway_refund_id), ("failed", None))
+
+    def test_a_refund_never_sent_is_released_and_the_retry_sends_it(self):
+        order, row = self.stuck()
+        self.provider.refunds.clear()
+
+        self.by_hand(row, "--no-money-moved", "--dry-run")
+        row.refresh_from_db()
+        self.assertIsNone(row.reconciled_absent_at)
+        self.by_hand(row, "--no-money-moved")
+        receipt = self.refund(order)
+
+        self.assertEqual(receipt.refund.pk, row.pk)
+        self.assertEqual(self.provider.creates, 2)
+        self.assertEqual(self.booked(order), (1, Decimal("600.00")))
+
+    def test_an_attempt_still_in_flight_cannot_be_released(self):
+        _, row = self.stuck()
+        Refund.objects.filter(pk=row.pk).update(gateway_attempted_at=timezone.now())
+
+        with self.assertRaises(CommandError):
+            self.by_hand(row, "--no-money-moved")
+
+        row.refresh_from_db()
+        self.assertIsNone(row.reconciled_absent_at)
+
+    def test_only_an_unresolved_attempt_can_be_recorded_by_hand(self):
+        row = self.lost(self.captured_order())
+        for args in (
+            ["--refund", str(row.pk), "--no-money-moved"],
+            ["--refund", str(row.pk)],
+            ["--no-money-moved"],
+        ):
+            with self.subTest(args), self.assertRaises(CommandError):
+                self.command(*args)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "pending")
+
+
+@tag("orders")
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+class FailedAtGatewayTests(_Base):
+    def failed(self, status="failed"):
+        order = self.captured_order()
+        row = self.lapsed_sweep(self.lost(order))
+        Refund.objects.filter(pk=row.pk).update(
+            gateway_attempted_at=timezone.now() - timedelta(hours=1)
+        )
+        self.provider.refunds[0] = RefundRecord(
+            **{**vars(self.provider.refunds[0]), "status": status}
+        )
+        return order, row
+
+    def release(self, row):
+        call_command(
+            "reconcile_refund_attempts",
+            "--refund",
+            str(row.pk),
+            "--no-money-moved",
+            stdout=StringIO(),
+        )
+
+    def test_a_released_failed_refund_allows_a_new_one_and_is_not_resent(self):
+        order, row = self.failed()
+
+        self.release(row)
+        with self.assertRaises(RefundGatewayError):
+            self.refund(order)
+        self.assertEqual(self.provider.creates, 1)
+        self.refund(order, key="new")
+
+        self.assertEqual(self.provider.creates, 2)
+        self.assertEqual(Refund.refunded_total(order), Decimal("600.00"))
+
+    def test_a_refund_the_gateway_has_not_failed_is_not_released(self):
+        for status in ("processed", "pending"):
+            with self.subTest(status):
+                self.provider.refunds.clear()
+                order = self.captured_order()
+                row = self.lapsed_sweep(self.lost(order, key=status))
+                Refund.objects.filter(pk=row.pk).update(
+                    gateway_attempted_at=timezone.now() - timedelta(hours=1)
+                )
+                self.provider.refunds[0] = RefundRecord(
+                    **{**vars(self.provider.refunds[0]), "status": status}
+                )
+                with self.assertRaisesMessage(CommandError, status):
+                    self.release(row)
+                row.refresh_from_db()
+                self.assertIsNone(row.reconciled_absent_at)
+
+    def test_an_unreadable_listing_releases_nothing(self):
+        _, row = self.failed()
+        self.provider.listing_error = ProviderUnavailable("down")
+
+        with self.assertRaises(CommandError):
+            self.release(row)
+
+        row.refresh_from_db()
+        self.assertIsNone(row.reconciled_absent_at)
 
 
 @tag("orders")

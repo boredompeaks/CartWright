@@ -138,7 +138,7 @@ A refusal carries `error` saying which of these it is:
 | 403 | lacks the `refunds.create` scope | Create a new key with it |
 | 403 | your role does not allow `refunds.create` | A staff administrator gives the owner a role that does |
 | 409 | already in progress | Resend the same request later |
-| 409 | gateway outcome is unknown | The store usually settles it within 15 minutes: retry then. Otherwise resend the earlier refund's request with its own value |
+| 409 | gateway outcome is unknown | Retry in 15 minutes. Otherwise resend the earlier refund's request with its own value. If that cannot settle it, someone with server access runs `manage.py reconcile_refund_attempts` ([held payments](held-payments.md)) |
 | 409 | above what is left for 24 hours | Retry later, or a signed-in person issues it |
 | 409 | no refund limits, or the key was revoked | Create a new key |
 | 409 | different amount or reason | Resend the original, or use a new value for a new refund |

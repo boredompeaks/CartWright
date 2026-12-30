@@ -26,7 +26,15 @@ code outside the package imports from the package itself.
 from ..models import REFUND_ALLOWED_TRANSITIONS
 from .admission import matching_amount, reserve_refund
 from .amounts import parse_amount
-from .attribution import EchoNotAdoptable, ExpiredRowChanged, echo_candidate
+from .attribution import (
+    EchoNotAdoptable,
+    ExpiredRowChanged,
+    amount_rules_out,
+    echo_candidate,
+    record_attempt_note,
+    record_is_owned_by,
+    record_settles_row,
+)
 from .errors import (
     RefundGatewayError,
     RefundGatewayRefused,
@@ -64,6 +72,7 @@ __all__ = [
     "RefundKeyLimit",
     "RefundRefused",
     "Reservation",
+    "amount_rules_out",
     "apply_refund_to_payment",
     "echo_candidate",
     "execute_reservation",
@@ -72,6 +81,9 @@ __all__ = [
     "issue_refund",
     "matching_amount",
     "parse_amount",
+    "record_attempt_note",
+    "record_is_owned_by",
+    "record_settles_row",
     "recover_and_settle",
     "refund_payment",
     "register_refund_booked_hook",

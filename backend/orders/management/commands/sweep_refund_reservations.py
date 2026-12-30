@@ -27,10 +27,11 @@ The sweep is deliberately visible, never a silent release:
 * every swept row is logged with the reason code and printed with its order
   and amount, and the summary line reports the count;
 * a ``reconcile_required`` row whose refund the webhook recorded separately is
-  settled once the provider listing names it (and retried each pass until the
-  listing answers);
-* staff are mailed, once per attempt, the rows still unresolved. A held-capture
-  refund is retried by itself first, so it is mailed only if it stays unknown.
+  settled once the provider listing names it. An unreadable listing is retried
+  each pass; one that proves nothing is asked again less and less often;
+* staff are mailed, once per attempt, the rows still unresolved, repeats for one
+  refund spaced further apart. A held-capture refund is retried by itself first,
+  so it is mailed only if it stays unknown.
 
 ``--dry-run`` reports the same candidates and changes nothing. Any unexpected
 error exits 1 through ``CommandError`` rather than looking like a clean sweep.

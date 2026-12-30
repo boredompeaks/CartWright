@@ -27,13 +27,18 @@ from orders.models import (
     ReturnRequest,
     ReturnRequestLine,
 )
-from orders.provider import ProviderRefundNotFound, RefundRecord
+from orders.provider import (
+    REFUND_ATTEMPT_NOTE,
+    ProviderRefundNotFound,
+    RefundRecord,
+)
 from orders.refunds import (
     REFUND_ALLOWED_TRANSITIONS,
     RefundGatewayError,
     RefundRefused,
     Reservation,
     apply_refund_to_payment,
+    gateway_refund_key,
     issue_refund,
     reserve_refund,
     settle_refund,
@@ -954,6 +959,11 @@ class OrderHardeningTests(RefundFSMBase):
         self.assertEqual(no_items.status, "confirmed")
 
 
+def _noted(row):
+    """The attempt note the gateway echoes back for ``row``."""
+    return {"notes": {REFUND_ATTEMPT_NOTE: gateway_refund_key(row)}}
+
+
 class _FetchStubAdapter:
     def __init__(self, record):
         self.record = record
@@ -1771,7 +1781,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 amount_minor=90000,
                 currency="INR",
                 status="processed",
-                raw={},
+                raw=_noted(reservation),
             )
         )
         with mock.patch.object(
@@ -1848,7 +1858,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 amount_minor=90000,
                 currency="INR",
                 status="processed",
-                raw={},
+                raw=_noted(reservation),
             )
         )
         with (
@@ -1891,7 +1901,7 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 amount_minor=90000,
                 currency="INR",
                 status="processed",
-                raw={},
+                raw=_noted(reservation),
             )
         )
         real_settle = refunds_module.settle_refund
@@ -2157,7 +2167,7 @@ class Round3PinTests(RefundFSMBase):
                 amount_minor=90000,
                 currency="INR",
                 status="processed",
-                raw={},
+                raw=_noted(reservation),
             )
         )
         calls = []
@@ -2369,7 +2379,7 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
                 amount_minor=90000,
                 currency="INR",
                 status="processed",
-                raw={},
+                raw=_noted(attempt),
             )
         )
         with mock.patch.object(

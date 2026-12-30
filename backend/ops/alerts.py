@@ -4,7 +4,8 @@ Dedup is a per-alert-type cooldown on the dedicated ``alerts`` cache alias; a se
 """
 
 import logging
-from datetime import timedelta
+from collections import defaultdict
+from datetime import datetime, timedelta
 
 from django.conf import settings
 from django.core.cache import caches
@@ -12,6 +13,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from common import notifications
+from common.backoff import repeat_due
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from orders.models import Order, PaymentEvent
 from orders.state import WEBHOOK_EVENT_CAPTURED
@@ -42,6 +44,7 @@ REFUND_OUTCOME_UNKNOWN = "refund_outcome_unknown"
 REFUND_OUTCOME_UNKNOWN_EVENT = "payment.refund_outcome_unknown"
 # Which attempts staff were already told about.
 REFUND_UNKNOWN_REPORTED_EVENT = "payment.refund_unknown_reported"
+REFUND_UNKNOWN_REPEAT = timedelta(hours=1)
 BACKUP_STALE = "backup_stale"
 SECOND_CAPTURE = "second_capture"
 
@@ -233,10 +236,11 @@ def notify_payment_reconciliation(
 
 
 def queue_refund_outcome_unknown(refunds, *, now):
-    """Queue one mail per recipient for the attempts staff were not told about.
+    """Queue one mail per recipient for the attempts staff should hear about.
 
-    Durable, so a mail outage delays it instead of losing it. Call inside a
-    transaction holding the rows. Returns how many refunds were newly reported.
+    A new attempt on a refund already reported waits longer each time. Durable,
+    so a mail outage delays it instead of losing it. Call inside a transaction
+    holding the rows. Returns how many refunds were reported.
     """
     recipients = _recipients()
     if not refunds or not recipients:
@@ -249,14 +253,20 @@ def queue_refund_outcome_unknown(refunds, *, now):
         )
         for refund in refunds
     }
-    reported = {
-        (detail.get("refund_id"), detail.get("attempted_at"))
-        for detail in AuditEvent.objects.filter(
-            event_type=REFUND_UNKNOWN_REPORTED_EVENT,
-            created_at__gte=min(refund.created_at for refund in refunds),
-        ).values_list("detail", flat=True)
-    }
-    fresh = [r for r in refunds if (r.pk, attempts[r.pk]) not in reported]
+    reported: defaultdict[int, dict[str, datetime]] = defaultdict(dict)
+    for detail, at in AuditEvent.objects.filter(
+        event_type=REFUND_UNKNOWN_REPORTED_EVENT,
+        created_at__gte=min(refund.created_at for refund in refunds),
+    ).values_list("detail", "created_at"):
+        reported[detail.get("refund_id")][detail.get("attempted_at")] = at
+    fresh = [
+        r
+        for r in refunds
+        if attempts[r.pk] not in reported[r.pk]
+        and repeat_due(
+            list(reported[r.pk].values()), now=now, first_wait=REFUND_UNKNOWN_REPEAT
+        )
+    ]
     if not fresh:
         return 0
     shown = fresh[:NOTIFICATION_BACKLOG_LINE_LIMIT]

@@ -85,6 +85,14 @@ All notable changes to Cartwright are recorded here. The format follows
 - A refund whose notification arrived before the sweep now settles by itself,
   instead of blocking the order. The unknown-outcome mail covers only refunds
   still unresolved, including held-capture refunds, and survives a mail outage.
+  Repeats of that mail, and of the gateway listing behind it, are spaced out.
+- A retry no longer sends, or adopts a notified refund, while a refund of the
+  same amount carries no attempt note. Custom gateway adapters need
+  `list_refunds_for_payment` and the `refund_attempt` note to resend
+  (INTEGRATION.md).
+- `reconcile_refund_attempts` goes on past an attempt it cannot list, and records
+  one by hand: `--refund ID` with `--done GATEWAY_REFUND_ID` or
+  `--no-money-moved`.
 - A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the
