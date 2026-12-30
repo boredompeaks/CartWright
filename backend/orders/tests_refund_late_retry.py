@@ -478,6 +478,7 @@ class LateRetryRaceTests(_LateRetry, TransactionTestCase):
     captured_order = RefundInFlightBase.captured_order
     lapse = RefundInFlightBase.lapse
     deliver = WebhookTestCase.deliver
+    sign = WebhookTestCase.sign
 
     def setUp(self):
         if connection.vendor != "postgresql":
