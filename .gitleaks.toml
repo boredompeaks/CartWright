@@ -25,12 +25,19 @@ keywords = ["re_"]
 [[rules]]
 id = "credential-in-url"
 description = "Password inside a database, cache, broker or mail URL"
-regex = '''(?:postgres(?:ql)?|mysql|redis|rediss|amqps?|mongodb(?:\+srv)?|smtps?)://[^\s:/@"'`]*:([^\s@/"'`]{3,})@'''
+regex = '''(?:postgres(?:ql)?|mysql|redis|rediss|amqps?|mongodb|smtps?)(?:\+[a-z0-9]+)?://(?:\$\{[^}\r\n]*\}|[^\s:/@"'`$]|\$[A-Za-z_(])*:((?:\$\{[^}\r\n]*\}|[^\s@/"'`])+)@'''
 keywords = ["://"]
 
 [[rules.allowlists]]
 description = "Placeholders and variable references, not passwords"
-regexes = ['''^(?:password|test)$''', '''^\$\{''', '''^-[^}]*\}$''', '''^\{[A-Za-z_]*\}$''', '''^<[^>]*>$''']
+regexes = [
+  '''^.{1,2}$''',
+  '''(?i)^(?:password|pass|secret|test|guest)$''',
+  '''^(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))+$''',
+  '''^\$\{\{ *[\w.]+ *\}\}$''',
+  '''^\{[A-Za-z_][\w.]*(?:\([\w.]*\))?\}$''',
+  '''^<[^>]*>$''',
+]
 
 [[rules.allowlists]]
 description = "Test-only value in the file that uses it"
@@ -69,23 +76,35 @@ regexes = [
 [[rules]]
 id = "cartwright-env-secret"
 description = "Value assigned to a secret environment variable of this project"
-regex = '''\b(?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)\b["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"']{8,}))'''
+regex = '''\b(?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)\b["']?\]?(?:[ \t]*:[ \t]*str)?[ \t]*[:=][ \t]*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"']{8,}))'''
 keywords = ["secret", "password", "token", "totp_encryption_key"]
 
 [[rules.allowlists]]
-description = "Code and variable references, not literal values"
+description = "Shell, compose and template references without a literal default"
+regexes = [
+  '''^\$\{\{ *[\w.]+ *\}\}$''',
+  '''^(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))+[,;)\]}]*$''',
+  '''^\$\$?\{\w+(?::?-\$\$?\{\w+)?:?\?[^}]*$''',
+  '''^\$\([a-z][\w./-]*(?: [^\r\n]*\))?$''',
+  '''^-(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))\}+(?:@\S*)?$''',
+  '''^-\}(?:@\S*)?$''',
+  '''^-\$\$?\{\w+(?::?-\$\$?\{\w+)?:?\?[^}]*$''',
+  '''^\?[^}]*\}(?:@\S*)?$''',
+  '''^<[^>]*>$''',
+]
+
+# Only in source files: in YAML, .env or a Dockerfile these shapes are values.
+[[rules.allowlists]]
+description = "Code expressions, not literal values"
+condition = "AND"
+paths = ['''\.(?:py|pyi|js|jsx|ts|tsx|md)$''']
 regexes = [
   '''^\(?(?:os|secrets|Fernet)\.[A-Za-z_]+\(''',
   '''^(?:os|env|settings|config|secrets|self)\.[A-Za-z0-9_.]*(?:\(|\[\d*\]?|[,)\]}:])*$''',
   '''^[A-Za-z_][A-Za-z0-9_.]*(?:\(|\[\d*\]?|[,)\]}:])+$''',
   '''^[a-z_]+\((?:[a-z_]+\()+\[?\d*,?$''',
   '''^[A-Z]+(?:_[A-Z]+)+$''',
-  '''^\$\{[A-Za-z_]''',
-  '''^\$\(''',
   '''^(?:django-insecure-)?\{[A-Za-z_][A-Za-z0-9_.]*[}(\[]''',
-  '''^\$[A-Z_][A-Z0-9_]*$''',
-  '''^\?[^}]*\}$''',
-  '''^<[^>]*>$''',
 ]
 
 [[rules.allowlists]]
@@ -139,6 +158,22 @@ regexes = [
   '''^existing-secret\\nTOTP_ENCRYPTION_KEY=\\n$''',
 ]
 
+[[rules]]
+id = "cartwright-env-default"
+description = "Literal fallback for a secret environment variable of this project"
+regex = '''\b(?:environ\.(?:get|setdefault)|getenv|env|config)\([ \t]*["'](?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)["'][ \t]*,[ \t]*(?:default[ \t]*=[ \t]*)?(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})')'''
+keywords = ["secret", "password", "token", "totp_encryption_key"]
+
+[[rules]]
+id = "cartwright-dockerfile-env"
+description = "Secret set by a space-separated Dockerfile ENV line"
+regex = '''(?m)^[ \t]*ENV[ \t]+(?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)[ \t]+(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"']{8,}))'''
+keywords = ["env "]
+
+[[rules.allowlists]]
+description = "Variable references without a literal default"
+regexes = ['''^(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))+$''']
+
 # Documented dummy values, allowed everywhere. Exact, anchored literals only:
 # scripts/secret_scan_policy.py rejects anything looser and mirrors them into
 # .gitguardian.yaml under the same description.
@@ -147,6 +182,12 @@ regexes = [
 description = "Placeholder from the .env template"
 regexes = [
   '''^change-me-to-a-long-random-string$''',
+]
+
+[[allowlists]]
+description = "Message naming a missing value, not a value"
+regexes = [
+  '''^required in production$''',
 ]
 
 [[allowlists]]

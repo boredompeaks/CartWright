@@ -131,6 +131,9 @@ under the reporting rule instead, limited to its file (`condition = "AND"` with
 GitGuardian pull-request finding on its dashboard or with the check's Skip
 buttons. In tests, build credential-shaped values at run time.
 
+**Reviewers:** a pull request can allowlist its own secret, so read every
+change to `.gitleaks.toml`, `.gitleaksignore` and `.gitguardian.yaml`.
+
 ## Type checking (mypy)
 
 The mypy scope is `[tool.mypy]` `files=` in `backend/pyproject.toml`; CI runs

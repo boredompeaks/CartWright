@@ -7,6 +7,8 @@ secret:
   ignored_matches:
     - name: 'Placeholder from the .env template'
       match: 'change-me-to-a-long-random-string'
+    - name: 'Message naming a missing value, not a value'
+      match: 'required in production'
     - name: 'Dummy credential set by CI, compose or the Dockerfile'
       match: 'ci-dummy-secret'
     - name: 'Dummy credential set by CI, compose or the Dockerfile'

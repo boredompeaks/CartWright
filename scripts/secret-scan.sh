@@ -28,18 +28,27 @@ esac
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# gitleaks also exits 0 when its git dies without a message, and its commit
+# count skips deletions and binaries. So require proof that `git log` finished.
+cat >"${work}/git" <<'SHIM'
+#!/bin/sh
+"$SCAN_GIT" "$@" || exit
+case " $* " in *" log "*) : >"$SCAN_GIT_LOG_OK" ;; esac
+SHIM
+chmod +x "${work}/git"
+
 # remerge: shows what a merge resolution added. text/no-textconv: a
 # .gitattributes entry must not hide a file from the scan.
 status=0
-"${GITLEAKS_BIN:-gitleaks}" git . \
+SCAN_GIT="$(command -v git)" SCAN_GIT_LOG_OK="${work}/git-log-ok" PATH="${work}:${PATH}" \
+  "${GITLEAKS_BIN:-gitleaks}" git . \
   --log-opts="--full-history --diff-merges=remerge --text --no-textconv ${revs}" \
   --redact --no-banner --no-color --ignore-gitleaks-allow --exit-code=2 \
   --report-format=json --report-path="${work}/report.json" 2>&1 |
   tee "${work}/log" || status=$?
 
-# gitleaks exits 0 when git itself fails and nothing was scanned.
-if grep -q ' ERR ' "${work}/log"; then
-  echo "secret-scan: the scanner reported an error; treating the scan as failed" >&2
+if grep -q ' ERR ' "${work}/log" || [ ! -e "${work}/git-log-ok" ]; then
+  echo "secret-scan: the scanner or git failed; treating the scan as failed. Re-run it." >&2
   exit 1
 fi
 

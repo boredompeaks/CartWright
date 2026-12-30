@@ -6,6 +6,7 @@ that run gitleaks need GITLEAKS_BIN; the required ``gitleaks`` job sets it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -13,7 +14,9 @@ import re
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -69,11 +72,11 @@ def project_samples() -> dict[str, str]:
     return lines
 
 
-def scan_lines(lines: list[str]) -> set[int]:
+def scan_lines(lines: list[str], suffix: str = ".txt") -> set[int]:
     """Indexes of the lines gitleaks reports under the repository policy."""
     with tempfile.TemporaryDirectory() as tmp:
         for index, line in enumerate(lines):
-            Path(tmp, f"{index}.txt").write_text(line + "\n", "utf-8")
+            Path(tmp, f"{index}{suffix}").write_text(line + "\n", "utf-8")
         report = Path(tmp, "report.json")
         subprocess.run(
             [GITLEAKS, "dir", tmp, "-c", str(ROOT / ".gitleaks.toml")]
@@ -82,6 +85,77 @@ def scan_lines(lines: list[str]) -> set[int]:
             capture_output=True,
         )
         return {int(Path(f["File"]).stem) for f in json.loads(report.read_text())}
+
+
+def run_block(step: str) -> str:
+    """The shell of one step in secret-scan.yml."""
+    flow = (ROOT / ".github/workflows/secret-scan.yml").read_text("utf-8")
+    body = flow.split(f"- name: {step}\n", 1)[1].split("run: |\n", 1)[1]
+    return textwrap.dedent(body.split("\n      - ", 1)[0])
+
+
+def executable(path: Path, script: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{script}\n", "utf-8")
+    path.chmod(0o755)
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def run_step(self, step: str, **env: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ | {"PATH": f"{self.tmp}/bin:{os.environ['PATH']}"} | env
+        return subprocess.run(
+            ["bash", "-c", run_block(step)],
+            cwd=self.tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_a_download_that_fails_its_checksum_is_not_installed(self):
+        executable(self.tmp / "gitleaks", "exit 0")
+        with tarfile.open(self.tmp / "release.tar.gz", "w:gz") as archive:
+            archive.add(self.tmp / "gitleaks", "gitleaks")
+        executable(
+            self.tmp / "bin/curl",
+            f'while [ "$1" != -o ]; do shift; done; cp {self.tmp}/release.tar.gz "$2"',
+        )
+        digest = hashlib.sha256((self.tmp / "release.tar.gz").read_bytes())
+        for expected, ok in ((digest.hexdigest(), True), ("0" * 64, False)):
+            with self.subTest(ok=ok):
+                exported = self.tmp / f"env-{ok}"
+                result = self.run_step(
+                    "Install gitleaks (checksum verified)",
+                    GITLEAKS_VERSION="0",
+                    GITLEAKS_SHA256=expected,
+                    RUNNER_TEMP=str(self.tmp),
+                    GITHUB_ENV=str(exported),
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertEqual(exported.exists(), ok)
+
+    def test_pushes_and_pull_requests_scan_their_range(self):
+        executable(self.tmp / "scripts/secret-scan.sh", "")
+        (self.tmp / "scripts/secret-scan.sh").write_text('echo "$@"\n', "utf-8")
+        for event, expected in (
+            ("push", "range b h"),
+            ("pull_request", "range b h"),
+            ("schedule", "all"),
+            ("workflow_dispatch", "all"),
+        ):
+            with self.subTest(event):
+                result = self.run_step(
+                    "gitleaks", GITHUB_EVENT_NAME=event, BASE_SHA="b", HEAD_SHA="h"
+                )
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
+        flow = (ROOT / ".github/workflows/secret-scan.yml").read_text("utf-8")
+        self.assertIn("github.event.pull_request.base.sha || github.event.before", flow)
+        self.assertIn("github.event.pull_request.head.sha || github.sha", flow)
 
 
 class PolicyFileTests(unittest.TestCase):
@@ -109,6 +183,11 @@ class PolicyFileTests(unittest.TestCase):
             for allowlist in rule.get("allowlists", []):
                 if "paths" not in allowlist:
                     continue
+                if allowlist["description"] == "Code expressions, not literal values":
+                    self.assertEqual(
+                        allowlist["paths"], [r"\.(?:py|pyi|js|jsx|ts|tsx|md)$"]
+                    )
+                    continue
                 with self.subTest(allowlist["regexes"]):
                     self.assertEqual(allowlist["condition"], "AND")
                     for entry in allowlist["paths"] + allowlist["regexes"]:
@@ -122,6 +201,17 @@ class PolicyFileTests(unittest.TestCase):
         )
         (ci,) = re.findall(r'GITLEAKS_VERSION: "(\S+)"', flow)
         self.assertEqual(local, ci)
+        (args,) = re.findall(r"- id: gitleaks\n\s+args: \[(.*)\]", hook)
+        self.assertIn("--ignore-gitleaks-allow", args)
+
+    def test_the_secret_name_rules_cover_the_same_names(self):
+        names = [
+            re.findall(r"\(\?:DJANGO_SECRET_KEY\|[A-Z_|]+\)", rule["regex"])
+            for rule in tomllib.loads(CONFIG)["rules"]
+            if rule["id"].startswith("cartwright-") and "DJANGO" in rule["regex"]
+        ]
+        self.assertEqual(len(names), 3)
+        self.assertEqual(names, [names[0]] * 3)
 
 
 @unittest.skipUnless(GITLEAKS, "GITLEAKS_BIN is not set")
@@ -150,19 +240,88 @@ class DetectionTests(unittest.TestCase):
             }
         )
 
-    def test_placeholders_and_code_references_are_not_reported(self):
+    def test_a_literal_default_is_reported(self):
+        pw, key = value(20), value(50)
+        self.assert_all_reported(
+            {
+                "compose default": f"POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:-{pw}}}",
+                "shell default": f'export DJANGO_SECRET_KEY="${{DJANGO_SECRET_KEY:-{key}}}"',
+                "unset-only default": f"PGPASSWORD: ${{PGPASSWORD-{pw}}}",
+                "assigning default": f': "${{SECRET_KEY:={key}}}"',
+                "nested default": f"POSTGRES_PASSWORD=${{A:-${{B:-{pw}}}}}",
+                "text after a reference": f"POSTGRES_PASSWORD=${{A}}{pw}",
+                "url default": f"postgres://shop:${{PW:-{pw}}}@db/x",
+                "url, default user": f"postgres://${{U:-shop}}:{pw}@db/x",
+            }
+        )
+        for suffix in (".yml", ".env"):
+            flow = f"environment: {{POSTGRES_PASSWORD: {pw}}}"
+            self.assertEqual(scan_lines([flow], suffix), {0}, suffix)
+
+    def test_django_and_container_formats_are_reported(self):
+        cases = {
+            "environ item": f'os.environ["DJANGO_SECRET_KEY"] = "{value(50)}"',
+            "environ default": f'os.environ.get("DJANGO_SECRET_KEY", "{value(50)}")',
+            "getenv default": f"os.getenv('POSTGRES_PASSWORD', '{value(20)}')",
+            "setdefault": f'os.environ.setdefault("SECRET_KEY", "{value(50)}")',
+            "keyword default": f'env("EMAIL_HOST_PASSWORD", default="{value(16)}")',
+            "annotated": f'SECRET_KEY: str = "{value(50)}"',
+            "Dockerfile ENV": f"ENV DJANGO_SECRET_KEY {value(50)}",
+        }
+        for scheme in ("postgresql+psycopg", "smtp+tls"):
+            cases[scheme] = f"{scheme}://shop:{value(20)}@db.internal/x"
+        self.assert_all_reported(cases)
+
+    def test_references_without_a_literal_are_not_reported(self):
+        refs = [
+            "$POSTGRES_PASSWORD",
+            "${POSTGRES_PASSWORD}",
+            "${POSTGRES_PASSWORD:?set it in .env}",
+            "${POSTGRES_PASSWORD?required}",
+            "${POSTGRES_PASSWORD:?required}",
+            "${POSTGRES_PASSWORD:-}",
+            "${POSTGRES_PASSWORD:-${PGPASSWORD}}",
+            "${POSTGRES_PASSWORD:-${PGPASSWORD:?set PGPASSWORD}}",
+            "${{ secrets.POSTGRES_PASSWORD }}",
+        ]
+        lines = [
+            line
+            for ref in refs
+            for line in (
+                f"POSTGRES_PASSWORD: {ref}",
+                f'export POSTGRES_PASSWORD="{ref}"',
+                f"DATABASE_URL=postgres://shop:{ref}@db:5432/store",
+                f"ENV POSTGRES_PASSWORD {ref}" if " " not in ref else "",
+            )
+        ]
+        self.assertEqual([lines[i] for i in scan_lines(lines, ".yml")], [])
+
+    def test_placeholders_are_not_reported(self):
         lines = [
             "DJANGO_SECRET_KEY=",
-            'SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY")',
             "DJANGO_SECRET_KEY=$(openssl rand -hex 32)",
-            "POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}",
-            "EMAIL_HOST_PASSWORD=self.password,",
+            "DJANGO_SECRET_KEY=\"$(python -c 'print(token_hex(32))')\"",
             "DATABASE_URL=postgres://user:password@localhost:5432/store",
-            "url = f'redis://:{password}@cache:6379/0'",
-            'line = f"EMAIL_HOST_PASSWORD={value(16)}"',
+            "CACHE=redis://:secret@cache:6379/0",
+            "DATABASE_URL=postgres://user:pass@db/x",
+            "DATABASE_URL=postgresql+psycopg://USER:PASSWORD@HOST/x",
+            "BROKER=amqp://guest:guest@mq:5672//",
+            'url = f"smtp+tls://{user}:{quote(pw)}@mail"',
+            'SECRET_KEY = "required in production"',
             "RAZORPAY_KEY_ID: rzp_test_CI_DUMMY",
         ]
         self.assertEqual([lines[i] for i in scan_lines(lines)], [])
+
+    def test_code_references_in_source_files_are_not_reported(self):
+        lines = [
+            'SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY")',
+            'SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "")',
+            "EMAIL_HOST_PASSWORD=self.password,",
+            "url = f'redis://:{password}@cache:6379/0'",
+            'line = f"EMAIL_HOST_PASSWORD={value(16)}"',
+            'extra = {"SECRET_KEY": secret_key}',
+        ]
+        self.assertEqual([lines[i] for i in scan_lines(lines, ".py")], [])
 
 
 @unittest.skipUnless(GITLEAKS, "GITLEAKS_BIN is not set")
@@ -247,6 +406,7 @@ class HistoryScanTests(unittest.TestCase):
 
     def test_an_unknown_base_scans_the_whole_history(self):
         planted = self.plant()
+        self.commit("later", "x\n")
         for base in ("0" * 40, "f" * 40):
             with self.subTest(base[0]):
                 self.assert_leak(self.scan("range", base, "HEAD"), planted)
@@ -267,6 +427,27 @@ class HistoryScanTests(unittest.TestCase):
         planted = self.plant()
         self.git("switch", "-q", "main")
         self.assert_leak(self.scan("all"), planted)
+
+    def test_git_dying_without_a_message_fails(self):
+        real = subprocess.check_output(["sh", "-c", "command -v git"], text=True)
+        for death in ("kill -9 $$", "exit 1"):
+            with self.subTest(death):
+                executable(
+                    self.repo / "fake/git",
+                    f'case " $* " in *" log "*) {death} ;; esac\n'
+                    f'exec {real.strip()} "$@"',
+                )
+                path = self.env["PATH"]
+                self.env["PATH"] = f"{self.repo}/fake:{path}"
+                result = self.scan("range", self.base, "HEAD")
+                self.env["PATH"] = path
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    def test_a_range_with_nothing_to_scan_passes(self):
+        self.commit("app.env", "x\n")
+        self.git("rm", "-q", "app.env")
+        self.git("commit", "-q", "-m", "delete")
+        self.assertEqual(self.scan("range", "HEAD~1", "HEAD").returncode, 0)
 
     def test_a_scanner_error_fails(self):
         self.assertEqual(self.scan("range", self.base, "nope").returncode, 1)
