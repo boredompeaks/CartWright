@@ -2,6 +2,7 @@ import copy
 
 from django import forms
 from django.contrib import admin, messages
+from django.contrib.admin.options import IncorrectLookupParameters
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Prefetch
@@ -48,9 +49,11 @@ class ProductActiveFilter(admin.SimpleListFilter):
 
     def queryset(self, request, queryset):
         value = self.value()
-        if value in ("1", "0"):
-            return queryset.filter(is_active=value == "1")
-        return queryset
+        if not value:
+            return queryset
+        if value not in ("1", "0"):
+            raise IncorrectLookupParameters
+        return queryset.filter(is_active=value == "1")
 
 
 class _NonNegativePriceMixin:

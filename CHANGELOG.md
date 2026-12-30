@@ -80,6 +80,13 @@ All notable changes to Cartwright are recorded here. The format follows
   it belongs to, instead of adding a second row and leaving the order blocked.
 - A gateway conflict about the refund idempotency key is treated as an unknown
   outcome, not as a refusal that releases the money.
+- A fraction of a CPU quota is no longer dropped when request slots are sized:
+  1.9 CPUs counted as 1, and 0.5 as 1. Web and Celery process counts are
+  unchanged. With the default six threads only the starting limit moves.
+- The audit log with a malformed or impossible date, or a misspelt filter name,
+  says so and lists nothing (400) instead of showing every entry.
+- Django admin says when it drops an unusable filter or a saved view that is
+  gone, and runs no bulk action under such a saved view.
 - A refund retry asks the gateway what it already refunded before sending again,
   and sends nothing while the gateway cannot say.
 - A refund whose notification arrived before the sweep now settles by itself,

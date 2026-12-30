@@ -1,5 +1,6 @@
-# gitleaks: allowlists ONLY documented dummy/test credentials. Never an
-# escape hatch for real secrets -- investigate new credential-shaped values.
+# The one secret-scanning policy: pre-commit and CI both run it with gitleaks.
+# The allowlist holds documented dummy values only. A real secret is rotated,
+# never allowlisted. How to record a false positive: CONTRIBUTING.md.
 [extend]
 useDefault = true
 
@@ -9,25 +10,236 @@ description = "Cartwright staff API key"
 regex = '''cw(?:k|_live|_test)_[A-Za-z0-9_-]{43}'''
 keywords = ["cwk_", "cw_live_", "cw_test_"]
 
-[allowlist]
-  description = "Documented dummy/test credentials (never real secrets)"
-  regexes = [
-    '''\brzp_test_CI_DUMMY\b''',
-    '''rzp_test_TESTINGONLYDO.?NOT.?USE''',
-    '''TESTINGONLY[A-Za-z]*-DO-NOT-USE''',
-    '''\bci-dummy-secret\b''',
-    '''\bchange-me-to-a-long-random-string\b''',
-    '''\bboss-pass-123\b''',
-    '''\be2e-(Customer|Staff)-9\b''',
-    # Test-fixture passwords, used only for throwaway users in the test DB.
-    '''Ev1l-Passphrase-9\b''',
-    '''S3cure-Passphrase!''',
-    '''N3w-Passphrase-99\b''',
-    '''An0ther-Pass-77\b''',
-    '''\bGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\b''', # 2026-09-23 RFC 6238 App-B SHA-1 test vector; SPEC-17-05 TOTP fixtures (common/testing.py, tests/test_mfa.py) - not a credential
-    '''\bGEZDGNBV234567\b''', # 2026-09-23 synthetic base32 fragment in tests/test_mfa.py otpauth-URI shape assertion - not a credential
-    '''\brzp_live_x\b''', # 2026-09-30 SPEC-20-4 audit-source fixture in tests/test_audit_structured.py - a deliberately truncated, non-functional Razorpay key id used only to prove the secret-filter strips key-shaped values. NOT a credential (no real key ever matches "rzp_live_x").
-    '''\bgate0-second-2\b''', # 2026-11-17 release reconcile (PR #92): the GATE-0 refund-race regression test's operator-action-id fixture literal (tests_gate0_refund_race.py, R4 commit) - names a test case, holds no credential, is not a provider key. Also covers the transient .gitleaksignore reason-line commits in this PR range (982a5ba, 315b1c4).
-    '''MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U''', # 2026-11-20 train 3 (PR #96): base32 TOTP test fixture introduced for the erasure-route tests (tests_deidentification.py, 0d400d5d, later rewritten); decodes to the sequential alphabet 'abcdefghijklmnopqrst' - a synthetic dummy of the same family as the RFC 6238 vector above. Not a credential.
-    '''\bPR193-delta2\b''', # PR193-delta4: exact docstring token flagged at 638490e held_auto_refund.py:8 "provider key. task: PR193-delta2" - a task label, not a credential.
-  ]
+[[rules]]
+id = "razorpay-key-id"
+description = "Razorpay key id"
+regex = '''\brzp_(?:test|live)_[A-Za-z0-9]{14}\b'''
+keywords = ["rzp_test_", "rzp_live_"]
+
+[[rules]]
+id = "resend-api-key"
+description = "Resend API key"
+regex = '''\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{24}\b'''
+keywords = ["re_"]
+
+[[rules]]
+id = "credential-in-url"
+description = "Password inside a database, cache, broker or mail URL"
+regex = '''(?:postgres(?:ql)?|mysql|redis|rediss|amqps?|mongodb|smtps?)(?:\+[a-z0-9]+)?://(?:\$\{[^}\r\n]*\}|[^\s:/@"'`$]|\$[A-Za-z_(])*:((?:\$\{[^}\r\n]*\}|[^\s@/"'`])+)@'''
+keywords = ["://"]
+
+[[rules.allowlists]]
+description = "Placeholders and variable references, not passwords"
+regexes = [
+  '''^.{1,2}$''',
+  '''(?i)^(?:password|pass|secret|test|guest)$''',
+  '''^(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))+$''',
+  '''^\$\{\{ *[\w.]+ *\}\}$''',
+  '''^\{[A-Za-z_][\w.]*(?:\([\w.]*\))?\}$''',
+  '''^<[^>]*>$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^scripts/test-evidence\.ps1$''']
+regexes = [
+  '''^postgres$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/tests/test_celery_scheduling\.py$''', '''^scripts/tests/test_changelog_figures\.py$''']
+regexes = [
+  '''^hunter2$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/tests/test_connection_budget\.py$''']
+regexes = [
+  '''^s3cret$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/tests/test_settings_security\.py$''']
+regexes = [
+  '''^p%40ss$''',
+]
+
+# generic-api-key depends on entropy and a narrow value alphabet, so it misses
+# Django keys and passwords with punctuation. These names are always secret.
+[[rules]]
+id = "cartwright-env-secret"
+description = "Value assigned to a secret environment variable of this project"
+regex = '''\b(?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)\b["']?\]?(?:[ \t]*:[ \t]*str)?[ \t]*[:=][ \t]*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"']{8,}))'''
+keywords = ["secret", "password", "token", "totp_encryption_key"]
+
+[[rules.allowlists]]
+description = "Shell, compose and template references without a literal default"
+regexes = [
+  '''^\$\{\{ *[\w.]+ *\}\}$''',
+  '''^(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))+[,;)\]}]*$''',
+  '''^\$\$?\{\w+(?::?-\$\$?\{\w+)?:?\?[^}]*$''',
+  '''^\$\([a-z][\w./-]*(?: [^\r\n]*\))?$''',
+  '''^-(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))\}+(?:@\S*)?$''',
+  '''^-\}(?:@\S*)?$''',
+  '''^-\$\$?\{\w+(?::?-\$\$?\{\w+)?:?\?[^}]*$''',
+  '''^\?[^}]*\}(?:@\S*)?$''',
+  '''^<[^>]*>$''',
+]
+
+# Only in source files: in YAML, .env or a Dockerfile these shapes are values.
+[[rules.allowlists]]
+description = "Code expressions, not literal values"
+condition = "AND"
+paths = ['''\.(?:py|pyi|js|jsx|ts|tsx|md)$''']
+regexes = [
+  '''^\(?(?:os|secrets|Fernet)\.[A-Za-z_]+\(''',
+  '''^(?:os|env|settings|config|secrets|self)\.[A-Za-z0-9_.]*(?:\(|\[\d*\]?|[,)\]}:])*$''',
+  '''^[A-Za-z_][A-Za-z0-9_.]*(?:\(|\[\d*\]?|[,)\]}:])+$''',
+  '''^[a-z_]+\((?:[a-z_]+\()+\[?\d*,?$''',
+  '''^[A-Z]+(?:_[A-Z]+)+$''',
+  '''^(?:django-insecure-)?\{[A-Za-z_][A-Za-z0-9_.]*[}(\[]''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/tests/test_nonobject_bodies_accounts\.py$''']
+regexes = [
+  '''^canary-secret$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/tests/test_secret_keys\.py$''']
+regexes = [
+  '''^canary-secret-2$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/orders/tests_strand_healer\.py$''']
+regexes = [
+  '''^concurrency-secret$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/tests/test_media_storage\.py$''']
+regexes = [
+  '''^test-secret-key$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/shipping/tests_delhivery\.py$''', '''^backend/tests/test_secret_keys\.py$''']
+regexes = [
+  '''^whsec-dlh$''',
+]
+
+[[rules.allowlists]]
+description = "Test-only value in the file that uses it"
+condition = "AND"
+paths = ['''^backend/tests/test_init_script\.py$''']
+regexes = [
+  '''^existing-password\\n$''',
+  '''^existing-secret\\n$''',
+  '''^existing-totp\\n$''',
+  '''^existing-secret\\nTOTP_ENCRYPTION_KEY=\\n$''',
+]
+
+[[rules]]
+id = "cartwright-env-default"
+description = "Literal fallback for a secret environment variable of this project"
+regex = '''\b(?:environ\.(?:get|setdefault)|getenv|env|config)\([ \t]*["'](?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)["'][ \t]*,[ \t]*(?:default[ \t]*=[ \t]*)?(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})')'''
+keywords = ["secret", "password", "token", "totp_encryption_key"]
+
+[[rules.allowlists]]
+description = "Code expressions, not literal values"
+condition = "AND"
+paths = ['''\.(?:py|pyi|js|jsx|ts|tsx|md)$''']
+regexes = ['''^\{[A-Za-z_][\w.]*(?:\(\d*\))?\}$''']
+
+[[rules]]
+id = "cartwright-dockerfile-env"
+description = "Secret set by a space-separated Dockerfile ENV line"
+regex = '''(?m)^[ \t]*ENV[ \t]+(?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)[ \t]+(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"']{8,}))'''
+keywords = ["env "]
+
+[[rules.allowlists]]
+description = "Variable references without a literal default"
+regexes = ['''^(?:\$\$?(?:(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)|\{\w+:?-\$\$?(?:\{\w+(?::?\?[^}]*|:?-)?\}|[A-Z_][A-Z0-9_]*)\})|\$\([^)]*\))+$''']
+
+# Documented dummy values, allowed everywhere. Exact, anchored literals only:
+# scripts/secret_scan_policy.py rejects anything looser and mirrors them into
+# .gitguardian.yaml under the same description.
+
+[[allowlists]]
+description = "Placeholder from the .env template"
+regexes = [
+  '''^change-me-to-a-long-random-string$''',
+]
+
+[[allowlists]]
+description = "Message naming a missing value, not a value"
+regexes = [
+  '''^required in production$''',
+]
+
+[[allowlists]]
+description = "Dummy credential set by CI, compose or the Dockerfile"
+regexes = [
+  '''^ci-dummy-secret$''',
+  '''^ci_pg_only_not_a_secret$''',
+  '''^collectstatic-build-only-not-a-real-secret$''',
+  '''^test-only-dummy-key$''',
+  '''^QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=$''',
+]
+
+[[allowlists]]
+description = "Local-only database password quoted in a run report or test"
+regexes = [
+  '''^ci-dummy-pg-password$''',
+  '''^pg1_local_test_only$''',
+  '''^pg2a_local_test_only$''',
+]
+
+[[allowlists]]
+description = "Throwaway password of a test-database user"
+regexes = [
+  '''^Ev1l-Passphrase-9$''',
+  '''^An0ther-Pass-77$''',
+]
+
+[[allowlists]]
+description = "Self-labelled test fixture"
+regexes = [
+  '''^TESTINGONLYSECRET-DO-NOT-USE$''',
+  '''^TESTINGONLYPROBE-NOT-A-CREDENTIAL$''',
+  '''^'TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE'$''',
+]
+
+[[allowlists]]
+description = "TOTP fixture: RFC 6238 App-B vector, a fragment of it, the base32 alphabet"
+regexes = [
+  '''^GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ$''',
+  '''^GEZDGNBV234567$''',
+  '''^MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U$''',
+]
+
+[[allowlists]]
+description = "Label, not a credential: a test case name or a task id"
+regexes = [
+  '''^gate0-second-2$''',
+  '''^PR193-delta2$''',
+]
