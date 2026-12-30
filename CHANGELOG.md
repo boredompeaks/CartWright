@@ -27,6 +27,12 @@ All notable changes to Cartwright are recorded here. The format follows
   request body, so one that cannot be parsed is a 400 or 415.
 - **`GET admin/orders/` no longer ignores query names.** A parameter that used to
   be ignored may now filter the list, and an unknown one is a 400.
+- **Staff enrollment needs a token.** `mfa/setup/` and `mfa/confirm/` without a
+  signed-in session take `enrollment_token` beside the username and password. An
+  admin issues it from the staff user page. Enrolled accounts need no change.
+  Run the migration as usual.
+- **Trusted browsers are asked for a code again.** "Trust this device" from
+  1.0.0 no longer applies, and it now ends when the authenticator changes.
 
 ### Added
 
@@ -50,6 +56,12 @@ All notable changes to Cartwright are recorded here. The format follows
 - `GET admin/orders/` filters by `status`, `payment_status`, `fulfilment_status`,
   `created_after`, `created_before` and `q` (part of the order number). A value
   that cannot match is a 400.
+- Staff onboarding and recovery: single-use recovery codes (returned by
+  `mfa/confirm/`, replaced at `mfa/recovery-codes/`), "Reset MFA" in the admin,
+  and `enroll_superuser_mfa --reset`. Already-enrolled staff can create recovery
+  codes with a current code.
+- Replacing, disabling or resetting an authenticator signs out the account's
+  other sessions; replacing does so as soon as `mfa/setup/` answers. Changing the password ends an unused enrollment token.
 
 ### Changed
 

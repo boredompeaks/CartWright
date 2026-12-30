@@ -32,7 +32,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from accounts.models import TOTPDevice
+from accounts.models import MFAEnrollmentToken, TOTPDevice, secret_digest
 from cart.models import Cart
 from common import probe_cache, totp
 from common.money import to_minor_units
@@ -48,6 +48,23 @@ TEST_RAZORPAY_KEY_SECRET = "TESTINGONLYSECRET-DO-NOT-USE"
 # staff logins keep working under mandatory MFA without every
 # fixture growing device-setup code.
 TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+TEST_ENROLLMENT_TOKEN = "test-enrollment-token"
+
+
+def allow_enrollment(username):
+    """Give ``username`` (if they exist) a live token; returns its value."""
+    user = User.objects.filter(username=username.strip()).first()
+    if user is not None:
+        MFAEnrollmentToken.objects.update_or_create(
+            user=user,
+            defaults={
+                "digest": secret_digest(TEST_ENROLLMENT_TOKEN),
+                "expires_at": timezone.now() + timedelta(hours=1),
+            },
+        )
+    return TEST_ENROLLMENT_TOKEN
+
+
 # Test uploads must never land in the developer's real media/ directory.
 TEST_MEDIA_ROOT = Path(mkdtemp(prefix="cartwright-tests-media-"))
 

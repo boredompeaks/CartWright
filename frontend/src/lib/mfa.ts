@@ -1,7 +1,7 @@
 /**
- * Enrollment bodies carry credentials, not a JWT: an account with no confirmed
- * device can never hold one. Secrets are handed to the UI once and never
- * stored or logged here.
+ * Enrollment bodies carry credentials and the admin-issued token, not a JWT: an
+ * account with no confirmed device can never hold one. Secrets are handed to
+ * the UI once and never stored or logged here.
  */
 
 export const MFA_SETUP_PATH = "/api/v1/account/mfa/setup/";
@@ -11,6 +11,8 @@ export const MFA_CONFIRM_PATH = "/api/v1/account/mfa/confirm/";
 export const TOTP_DIGITS = 6;
 
 export type Credentials = { username: string; password: string };
+
+export type EnrollmentProof = Credentials & { token: string };
 
 export type MfaRequest = {
   path: string;
@@ -45,12 +47,13 @@ export function qrImageSource(setup: Pick<MfaSetup, "qr_data_uri">): string | nu
  * re-proves the factor); during enrollment it is omitted rather than empty.
  */
 export function enrollmentSetupRequest(
-  creds: Credentials,
+  creds: EnrollmentProof,
   code?: string,
 ): MfaRequest {
   const body: Record<string, string> = {
     username: creds.username.trim(),
     password: creds.password,
+    enrollment_token: creds.token.trim(),
   };
   const normalized = normalizeCode(code);
   if (normalized) body.code = normalized;
@@ -59,7 +62,7 @@ export function enrollmentSetupRequest(
 
 /** Step 2: prove possession of the secret to activate the device. */
 export function enrollmentConfirmRequest(
-  creds: Credentials,
+  creds: EnrollmentProof,
   code: string,
 ): MfaRequest {
   return {
@@ -68,9 +71,21 @@ export function enrollmentConfirmRequest(
     body: {
       username: creds.username.trim(),
       password: creds.password,
+      enrollment_token: creds.token.trim(),
       code: normalizeCode(code),
     },
   };
+}
+
+export const RECOVERY_CODES_FILENAME = "recovery-codes.txt";
+
+/** One code per line, so the list survives a paste into a password manager. */
+export function recoveryCodesText(codes: string[]): string {
+  return `${codes.join("\n")}\n`;
+}
+
+export function recoveryCodesHref(codes: string[]): string {
+  return `data:text/plain;charset=utf-8,${encodeURIComponent(recoveryCodesText(codes))}`;
 }
 
 /** Digits only, spaces dropped — what the authenticator app displays. */
