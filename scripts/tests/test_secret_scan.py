@@ -250,7 +250,7 @@ class DetectionTests(unittest.TestCase):
                 "assigning default": f': "${{SECRET_KEY:={key}}}"',
                 "nested default": f"POSTGRES_PASSWORD=${{A:-${{B:-{pw}}}}}",
                 "text after a reference": f"POSTGRES_PASSWORD=${{A}}{pw}",
-                "url default": f"postgres://shop:${{PW:-{pw}}}@db/x",
+                "url default": "postgres://shop:" + f"${{PW:-{pw}}}@db/x",
                 "url, default user": f"postgres://${{U:-shop}}:{pw}@db/x",
             }
         )
@@ -319,6 +319,7 @@ class DetectionTests(unittest.TestCase):
             "EMAIL_HOST_PASSWORD=self.password,",
             "url = f'redis://:{password}@cache:6379/0'",
             'line = f"EMAIL_HOST_PASSWORD={value(16)}"',
+            """line = f'env("SECRET_KEY", "{value(50)}")'""",
             'extra = {"SECRET_KEY": secret_key}',
         ]
         self.assertEqual([lines[i] for i in scan_lines(lines, ".py")], [])

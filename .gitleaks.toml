@@ -164,6 +164,12 @@ description = "Literal fallback for a secret environment variable of this projec
 regex = '''\b(?:environ\.(?:get|setdefault)|getenv|env|config)\([ \t]*["'](?:DJANGO_SECRET_KEY|SECRET_KEY|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|EMAIL_HOST_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|GRAFANA_PASSWORD|SHIPROCKET_PASSWORD|SHIPROCKET_WEBHOOK_TOKEN|DELHIVERY_TOKEN|DELHIVERY_WEBHOOK_TOKEN|ACCOUNT_CHALLENGE_SECRET|TOTP_ENCRYPTION_KEY|AWS_SECRET_ACCESS_KEY)["'][ \t]*,[ \t]*(?:default[ \t]*=[ \t]*)?(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})')'''
 keywords = ["secret", "password", "token", "totp_encryption_key"]
 
+[[rules.allowlists]]
+description = "Code expressions, not literal values"
+condition = "AND"
+paths = ['''\.(?:py|pyi|js|jsx|ts|tsx|md)$''']
+regexes = ['''^\{[A-Za-z_][\w.]*(?:\(\d*\))?\}$''']
+
 [[rules]]
 id = "cartwright-dockerfile-env"
 description = "Secret set by a space-separated Dockerfile ENV line"
