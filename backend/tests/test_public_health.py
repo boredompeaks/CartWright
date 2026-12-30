@@ -191,7 +191,9 @@ class ProbeCacheTests(SimpleTestCase):
         self.clock.now += WINDOW_SECONDS
         thread, release = self.stuck_refresh("recovered")
 
-        with mock.patch.object(threading.Event, "wait", autospec=True) as wait:
+        # This refresh's event only: the background thread waits on an Event too.
+        done = self.cache._running[1]
+        with mock.patch.object(done, "wait") as wait:
             self.assertEqual(self.cache.get(), "ok")
         wait.assert_not_called()
         self.clock.now += STALE_LIMIT_SECONDS - WINDOW_SECONDS
@@ -222,7 +224,8 @@ class ProbeCacheTests(SimpleTestCase):
     def test_no_caller_waits_once_the_refresh_wait_has_passed(self):
         self.stuck_refresh("ok")
         self.clock.now += REFRESH_WAIT_SECONDS
-        with mock.patch.object(threading.Event, "wait", autospec=True) as wait:
+        done = self.cache._running[1]
+        with mock.patch.object(done, "wait") as wait:
             self.assertEqual(self.cache.get(), "unconfirmed")
 
-        self.assertEqual(wait.call_args.args[1], 0)
+        self.assertEqual(wait.call_args.args[0], 0)
