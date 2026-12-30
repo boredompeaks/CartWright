@@ -27,7 +27,7 @@ from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 from rest_framework.test import APIClient
 
-from accounts import mfa_enrollment
+from accounts import mfa_enrollment, views
 from accounts.api_keys import CodeRefused, create_key, create_key_with_code
 from accounts.mfa_messages import MFA_APP_CODE_NEEDED
 from accounts.models import (
@@ -38,6 +38,7 @@ from accounts.models import (
     TOTPDevice,
     secret_digest,
 )
+from accounts.sessions import blacklist_user_refresh_tokens
 from accounts.tokens import password_reset_token_generator
 from common import totp
 from common.models import AuditEvent
@@ -329,6 +330,17 @@ class EnrollmentTokenTests(OnboardingCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("token", response.context)
 
+    def test_submitting_the_token_page_twice_sends_one_live_token(self):
+        client = self.admin(self.owner)
+        url = action_url(self.joiner, "enrollment-token")
+        page = {"generation": client.get(url).context["generation"]}
+
+        first, second = client.post(url, page), client.post(url, page)
+
+        self.assertEqual((first.status_code, second.status_code), (302, 403))
+        self.assertEqual(len(mail.outbox), 1)
+        self.enroll(shown_token(client.get(first.url)))
+
     def test_reloading_the_result_page_cannot_reset_again(self):
         client = self.admin(self.owner)
         url = action_url(self.joiner, "reset")
@@ -526,6 +538,7 @@ class SessionTests(OnboardingCase):
             self.post("mfa/setup", {"code": codes[0]}, mine).status_code, 200
         )
         self.assertEqual(self.post("mfa/setup", {}, other).status_code, 403)
+        self.assertEqual(self.refresh(mine), 200)
         self.assertEqual(self.post("mfa/setup", {}, mine).status_code, 200)
         self.assertEqual(self.refresh(other), 401)
 
@@ -593,6 +606,103 @@ class SessionTests(OnboardingCase):
         self.assertEqual(refusal.status_code, 403, refusal.data)
         for way in ("refresh", "sign in again", "administrator"):
             self.assertIn(way, refusal.data["error"].lower())
+
+    def test_a_device_swap_ends_the_other_sessions_at_setup(self):
+        mine, other = self.sign_in(self.codes[0]), self.sign_in(self.codes[1])
+
+        setup = self.post("mfa/setup", {"code": self.codes[2]}, mine)
+
+        self.assertEqual(setup.status_code, 200, setup.data)
+        self.assertEqual(self.post("mfa/setup", {}, other).status_code, 403)
+        self.assertEqual(self.refresh(other), 401)
+        self.assertEqual(self.refresh(mine), 200)
+        self.assertEqual(self.post("mfa/setup", {}, mine).status_code, 200)
+
+    def test_the_browser_that_starts_a_swap_stays_signed_in(self):
+        browser = self.sign_in(self.codes[0])
+        browser.force_login(self.joiner)
+        self.post("mfa/setup", {"code": self.codes[1]}, browser)
+        browser.credentials()
+        self.assertEqual(browser.get("/admin/").status_code, 200)
+
+    def after_the_code(self, change):
+        """Run ``change`` between a code being spent and what it authorised."""
+        real = TOTPDevice.consume_code
+
+        def consume(device, code, **kwargs):
+            result = real(device, code, **kwargs)
+            change()
+            return result
+
+        return mock.patch.object(TOTPDevice, "consume_code", consume)
+
+    def test_a_reset_racing_a_code_is_a_refusal(self):
+        for path in ("mfa/disable", "mfa/trust"):
+            with self.subTest(path):
+                TOTPDevice.objects.all().delete()
+                enrolled(self.joiner)
+                client = APIClient()
+                client.force_authenticate(self.joiner)
+
+                with self.after_the_code(TOTPDevice.objects.all().delete):
+                    response = self.post(path, {"code": code_now()}, client)
+
+                self.assertEqual(response.status_code, 400, response.data)
+
+    def test_a_disable_racing_a_swap_leaves_nothing_to_confirm(self):
+        mine = self.sign_in(self.codes[0])
+
+        with self.after_the_code(lambda: TOTPDevice.objects.update(enabled=False)):
+            response = self.post("mfa/setup", {"code": self.codes[1]}, mine)
+
+        self.assertEqual(response.status_code, 400, response.data)
+
+    def test_a_reset_racing_an_admin_sign_in_ends_that_session(self):
+        browser = Client()
+        with self.after_the_code(lambda: FactorGeneration.bump(self.joiner)):
+            posted = browser.post(
+                "/admin/login/?next=/admin/",
+                {
+                    "username": self.joiner.username,
+                    "password": PASSWORD,
+                    "totp": self.codes[0],
+                },
+            )
+        self.assertEqual(posted.status_code, 302, posted.content)
+        self.assertEqual(browser.get("/admin/").status_code, 302)
+
+    def test_a_reset_that_wins_the_row_is_not_outlived(self):
+        real = mfa_enrollment.lock_user
+
+        def change(path, client, body):
+            def reset_first(user):
+                if not done:
+                    done.append(True)
+                    blacklist_user_refresh_tokens(self.joiner)
+                return real(user)
+
+            done = []
+            with (
+                mock.patch.object(views, "lock_user", reset_first),
+                mock.patch.object(mfa_enrollment, "lock_user", reset_first),
+            ):
+                response = self.post(path, body, client)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertNotIn(settings.JWT_REFRESH_COOKIE_NAME, response.cookies)
+            return response
+
+        for path in ("mfa/setup", "mfa/confirm", "mfa/disable"):
+            with self.subTest(path):
+                TOTPDevice.objects.all().delete()
+                enrolled(self.joiner)
+                client = self.sign_in(code_now())
+                TOTPDevice.objects.update(last_used_counter=None)
+                if path == "mfa/confirm":
+                    setup = self.post("mfa/setup", {"code": code_now()}, client)
+                    code = code_now(setup.data["secret"])
+                else:
+                    code = code_now()
+                change(path, client, {"code": code})
 
     def test_the_browser_that_replaced_the_device_stays_signed_in(self):
         browser = self.sign_in(self.codes[0])
@@ -722,8 +832,15 @@ class EnrolledStaffTests(OnboardingCase):
         TOTPDevice.objects.update(last_used_counter=None)
         first = self.post("mfa/setup", {"code": code_now()}, client)
         self.assertEqual(first.status_code, 200, first.data)
+        # A reload refreshes from the cookie, then picks the swap up again.
+        client.credentials()
+        access = self.post("token/refresh", {}, client).data["access"]
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
         again = self.post("mfa/setup", {}, client)
         self.assertEqual(again.status_code, 200, again.data)
+        code = code_now(again.data["secret"])
+        confirm = self.post("mfa/confirm", {"code": code}, client)
+        self.assertEqual(confirm.status_code, 200, confirm.data)
 
 
 class SuperuserCommandTests(FrozenClock, ApiTestCase):
@@ -761,6 +878,67 @@ class ConcurrencyTests(FrozenClock, TransactionTestCase):
     def setUp(self):
         self.freeze()
         self.user = staff("joiner")
+
+    def test_a_password_reset_during_confirm_leaves_no_session(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        enrolled(self.user)
+        client = APIClient()
+        credentials = {"username": "joiner", "password": PASSWORD}
+        signed_in = client.post(
+            f"{BASE}/login/", {**credentials, "totp": code_now()}, format="json"
+        )
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {signed_in.data['access']}")
+        TOTPDevice.objects.update(last_used_counter=None)
+        setup = client.post(f"{BASE}/mfa/setup/", {"code": code_now()}, format="json")
+        reset = {
+            "uid": urlsafe_base64_encode(force_bytes(self.user.pk)),
+            "token": password_reset_token_generator.make_token(self.user),
+            "password": "An0ther-Passphrase!",
+        }
+        checked, reset_done = threading.Event(), threading.Event()
+        real = mfa_enrollment.finish_enrollment
+        replies = {}
+
+        def paused_finish(*args):
+            checked.set()
+            # Times out when the reset is rightly waiting for this transaction.
+            reset_done.wait(timeout=2)
+            return real(*args)
+
+        def confirm():
+            try:
+                replies["confirm"] = client.post(
+                    f"{BASE}/mfa/confirm/",
+                    {"code": code_now(setup.data["secret"])},
+                    format="json",
+                )
+            finally:
+                connection.close()
+
+        def reset_password():
+            try:
+                checked.wait(timeout=10)
+                replies["reset"] = APIClient().post(
+                    f"{BASE}/password-reset/confirm/", reset, format="json"
+                )
+            finally:
+                reset_done.set()
+                connection.close()
+
+        with mock.patch.object(mfa_enrollment, "finish_enrollment", paused_finish):
+            threads = [threading.Thread(target=f) for f in (confirm, reset_password)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+
+        self.assertEqual(replies["confirm"].status_code, 200, replies["confirm"].data)
+        self.assertEqual(replies["reset"].status_code, 200, replies["reset"].data)
+        client.credentials()
+        refreshed = client.post(f"{BASE}/token/refresh/", {}, format="json")
+        self.assertEqual(refreshed.status_code, 401)
 
     def race(self, *calls):
         barrier = threading.Barrier(len(calls))

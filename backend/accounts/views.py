@@ -80,7 +80,6 @@ from .services import (
 from .sessions import (
     GENERATION_SESSION_KEY,
     blacklist_user_refresh_tokens,
-    end_user_sessions,
 )
 from .tokens import (
     email_verification_token_generator,
@@ -1426,7 +1425,10 @@ def _keep_signed_in(request, user):
     """Call before the factor changes, and the result on the response after it.
 
     The change ends every sign-in; this carries the caller's own one over.
+    Both calls belong in the transaction that makes the change.
     """
+    # A password reset either committed before the checks below or waits for us.
+    lock_user(user)
     own_session = request.session.get(SESSION_KEY) == str(user.pk)
     try:
         raw = request.COOKIES.get(settings.JWT_REFRESH_COOKIE_NAME)
@@ -1464,6 +1466,10 @@ class MFASetupView(APIView):
 
     Send username, password and the enrollment token an administrator issued,
     or a signed-in session with a current `code` to replace a device.
+
+    Replacing turns the old device off and ends every other sign-in at once. A
+    refresh cookie sent with the request is replaced: to get the secret again,
+    call token/refresh, then this endpoint without a `code`.
     """
 
     # Public: unconfirmed device holds no JWT; _authorize_enrollment is the
@@ -1516,23 +1522,27 @@ class MFASetupView(APIView):
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
+        replacing = current is not None and current.enabled
         try:
-            device = mfa_enrollment.begin_enrollment(
-                user,
-                current,
-                _body_value(request, "enrollment_token"),
-                _session_generation(request),
-            )
+            with transaction.atomic():
+                carry = _keep_signed_in(request, user) if replacing else None
+                device = mfa_enrollment.begin_enrollment(
+                    user,
+                    current,
+                    _body_value(request, "enrollment_token"),
+                    _session_generation(request),
+                )
+                uri = totp.otpauth_uri(device.secret, user.username)
+                response = Response(
+                    {
+                        "secret": device.secret,
+                        "otpauth_uri": uri,
+                        "qr_data_uri": qr.qr_data_uri(uri),
+                    }
+                )
+                return carry(response) if carry else response
         except mfa_enrollment.Refused as refused:
             return _enrollment_refusal(refused)
-        uri = totp.otpauth_uri(device.secret, user.username)
-        return Response(
-            {
-                "secret": device.secret,
-                "otpauth_uri": uri,
-                "qr_data_uri": qr.qr_data_uri(uri),
-            }
-        )
 
 
 class MFAConfirmView(APIView):
@@ -1599,11 +1609,11 @@ class MFAConfirmView(APIView):
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        carry = _keep_signed_in(request, user)
         try:
             # One transaction: a reset cannot slip between the change and the
             # reissued sign-in, and be outlived by it.
             with transaction.atomic():
+                carry = _keep_signed_in(request, user)
                 codes = mfa_enrollment.finish_enrollment(
                     user, device, token, token_required
                 )
@@ -1654,15 +1664,13 @@ class MFADisableView(APIView):
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        carry = _keep_signed_in(request, request.user)
-        with transaction.atomic():
-            user = lock_user(request.user)
-            device.enabled = False
-            # Disabled factor has nothing to trust, so clear the trusted TTL.
-            device.trusted_until = None
-            device.save(update_fields=["enabled", "trusted_until"])
-            end_user_sessions(user)
-            return carry(Response({"enabled": False}))
+        try:
+            with transaction.atomic():
+                carry = _keep_signed_in(request, request.user)
+                mfa_enrollment.disable_device(request.user, device)
+                return carry(Response({"enabled": False}))
+        except mfa_enrollment.Refused as refused:
+            return _enrollment_refusal(refused)
 
 
 class MFARecoveryCodesView(APIView):
@@ -1765,8 +1773,12 @@ class MFATrustDeviceView(APIView):
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        with transaction.atomic():
-            deadline = mfa_trust.grant_trust(device)
+        try:
+            with transaction.atomic():
+                _, live = mfa_enrollment.lock_live_device(request.user, device)
+                deadline = mfa_trust.grant_trust(live)
+        except mfa_enrollment.Refused as refused:
+            return _enrollment_refusal(refused)
         response = Response(
             {
                 "trusted": True,
@@ -1774,4 +1786,4 @@ class MFATrustDeviceView(APIView):
                 "trust_days": settings.MFA_TRUST_DAYS,
             }
         )
-        return mfa_trust.bind_trust_cookie(response, request.user, device, generation)
+        return mfa_trust.bind_trust_cookie(response, request.user, live, generation)

@@ -104,6 +104,9 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
         user = getattr(self, "user_cache", None)
         if user is None or not requires_mfa(user):
             return cleaned_data
+        # Read before the factor, so a reset racing this sign-in ends its session.
+        generations = apps.get_model("accounts", "FactorGeneration")
+        user.signed_in_generation = generations.of(user)
         device = apps.get_model("accounts", "TOTPDevice").active_for(user)
         if device is None:
             raise forms.ValidationError(MFA_ENROLLMENT_REQUIRED)

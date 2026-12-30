@@ -648,6 +648,10 @@ paths:
 
         Send username, password and the enrollment token an administrator issued,
         or a signed-in session with a current `code` to replace a device.
+
+        Replacing turns the old device off and ends every other sign-in at once. A
+        refresh cookie sent with the request is replaced: to get the secret again,
+        call token/refresh, then this endpoint without a `code`.
       tags:
       - account
       requestBody:

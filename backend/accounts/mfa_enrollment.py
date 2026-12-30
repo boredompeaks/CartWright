@@ -104,8 +104,8 @@ def _lock_manageable(actor, target, generation):
         raise Refused(refusal)
     if str(FactorGeneration.of(target)) != str(generation):
         raise Refused(
-            "Their two-factor setup changed since this page was opened, so nothing "
-            "was done. Open it again if you still want to."
+            "Their two-factor setup changed since this page was opened, so this "
+            "request did nothing. Open it again if you still want to."
         )
     return target
 
@@ -117,6 +117,8 @@ def issue_token(actor, target, generation):
         target = _lock_manageable(actor, target, generation)
         if TOTPDevice.active_for(target) is not None:
             raise Refused("They already have a device. Use Reset MFA instead.")
+        # So a second submit of the same page cannot kill the token just sent.
+        FactorGeneration.bump(target)
         return _mint_token(actor, target)
 
 
@@ -200,15 +202,18 @@ def begin_enrollment(user, current, token, session_generation):
     """A fresh, not yet enabled secret for ``user``.
 
     ``current`` is the device as the caller saw it; when it was enabled the
-    caller has already spent a code on it. Otherwise the caller needs a live
-    token, unless their session signed in under the current factor generation.
+    caller has already spent a code on it, and replacing it ends every sign-in.
+    Otherwise the caller needs a live token, unless their session signed in under
+    the current factor generation.
     """
     with transaction.atomic():
         user = lock_user(user)
         device = TOTPDevice.objects.filter(user=user).first()
         if current is not None and current.enabled:
-            if device is None or device.secret != current.secret:
+            if device is None or not device.enabled or device.secret != current.secret:
                 raise CodeRefused
+            # Only the caller, who proved the factor, may finish the swap.
+            end_user_sessions(user)
         elif device is not None and device.enabled:
             raise AlreadyEnrolled
         elif not (
@@ -253,13 +258,32 @@ def finish_enrollment(user, device, token, token_required):
     return codes
 
 
+def lock_live_device(user, device):
+    """``(user, row)``, locked, if ``device``'s factor is still the live one.
+
+    Caller holds the transaction and has spent a code on ``device``.
+    """
+    user = lock_user(user)
+    live = TOTPDevice.active_for(user)
+    if live is None or live.secret != device.secret:
+        raise CodeRefused
+    return user, live
+
+
+def disable_device(user, device):
+    """Caller holds the transaction and has spent a code on ``device``."""
+    user, live = lock_live_device(user, device)
+    live.enabled = False
+    # Disabled factor has nothing to trust, so clear the trusted TTL.
+    live.trusted_until = None
+    live.save(update_fields=["enabled", "trusted_until"])
+    end_user_sessions(user)
+
+
 @sensitive_variables("codes")
 def regenerate_recovery_codes(user, device):
     with transaction.atomic():
-        user = lock_user(user)
-        live = TOTPDevice.active_for(user)
-        if live is None or live.secret != device.secret:
-            raise CodeRefused
+        user, _ = lock_live_device(user, device)
         codes = replace_recovery_codes(user)
         AuditEvent.record("auth.mfa_recovery_codes_regenerated", actor=user)
     return codes

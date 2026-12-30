@@ -680,6 +680,12 @@ class MFAEnrollmentTests(ApiTestCase):
             "/api/v1/account/mfa/setup/", {"code": code_after(device)}, format="json"
         )
         self.assertEqual(first.status_code, 200)
+        # Replacing ended the old sign-in; the refresh cookie carries it over.
+        self.client.credentials()
+        refreshed = self.client.post(
+            "/api/v1/account/token/refresh/", {}, format="json"
+        )
+        self.auth(refreshed.data["access"])
         second = self.client.post("/api/v1/account/mfa/setup/", {}, format="json")
         self.assertEqual(second.status_code, 200)
         self.assertNotEqual(second.data["secret"], first.data["secret"])

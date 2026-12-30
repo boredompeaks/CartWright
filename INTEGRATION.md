@@ -110,13 +110,15 @@ phone with another:
 ```bash
 curl -s -X POST $API/account/login/ -c jar -H 'Content-Type: application/json' -d '{"username":"<username>","password":"<password>","totp":"<recovery code 1>"}'
 AUTH="Authorization: Bearer <access from that reply>"
-curl -s -X POST $API/account/mfa/setup/ -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<recovery code 2>"}'
+curl -s -X POST $API/account/mfa/setup/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<recovery code 2>"}'
 # add the new "secret" to the app, then send its current code
 curl -s -X POST $API/account/mfa/confirm/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
 ```
 
-`confirm` returns eight new codes and signs out your other sessions. Keeping the
-cookie jar keeps this one signed in.
+`setup` turns the old device off and signs out your other sessions; `confirm`
+returns eight new codes. Keeping the cookie jar keeps this one signed in. To see
+the secret again before confirming, call `token/refresh/` with the jar, then
+`setup` with the new Bearer token and no `code`.
 
 **New recovery codes** need a code from the app, not a recovery code:
 

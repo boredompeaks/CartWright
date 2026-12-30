@@ -61,7 +61,7 @@ All notable changes to Cartwright are recorded here. The format follows
   and `enroll_superuser_mfa --reset`. Already-enrolled staff can create recovery
   codes with a current code.
 - Replacing, disabling or resetting an authenticator signs out the account's
-  other sessions. Changing the password ends an unused enrollment token.
+  other sessions; replacing does so as soon as `mfa/setup/` answers. Changing the password ends an unused enrollment token.
 
 ### Changed
 

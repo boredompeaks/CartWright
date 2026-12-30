@@ -60,7 +60,8 @@ class MFAEnrollmentToken(models.Model):
 
 
 class FactorGeneration(models.Model):
-    """How many times a user's authenticator was enrolled, disabled or reset.
+    """How many times a user's authenticator was enrolled, replaced, disabled or
+    reset, or a token was issued for a new one.
 
     A sign-in remembers the number it was made under. No row means zero, and the
     row outlives the device so that a reset still counts.

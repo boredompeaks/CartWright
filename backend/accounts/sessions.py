@@ -34,7 +34,10 @@ def end_user_sessions(user):
 def remember_generation(sender, request, user, **kwargs):
     """``user_logged_in``: the cookie session is good for this generation only."""
     if user.is_staff:
-        request.session[GENERATION_SESSION_KEY] = FactorGeneration.of(user)
+        seen = getattr(user, "signed_in_generation", None)
+        request.session[GENERATION_SESSION_KEY] = (
+            FactorGeneration.of(user) if seen is None else seen
+        )
 
 
 def factor_session_middleware(get_response):
