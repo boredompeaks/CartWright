@@ -21,28 +21,45 @@ from rest_framework.permissions import SAFE_METHODS
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
-from orders.locking import lock_user
-
 from .dry_run import is_dry_run
+from .locking import lock_user
 from .models import IdempotencyRecord
+from .parsers import is_non_object_body
 
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_KEY_MAX_LENGTH = IdempotencyRecord._meta.get_field("key").max_length
 # Printable and stable, because it is matched by equality: no whitespace,
 # controls or look-alike characters.
 IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
+IDEMPOTENCY_KEY_RULE = (
+    f"1 to {IDEMPOTENCY_KEY_MAX_LENGTH} characters from A-Z a-z 0-9 . _ : - (no spaces)"
+)
+IDEMPOTENCY_KEY_INVALID = f"{IDEMPOTENCY_KEY_HEADER} must be {IDEMPOTENCY_KEY_RULE}"
+IDEMPOTENCY_KEY_SCHEMA = {
+    "type": "string",
+    "maxLength": IDEMPOTENCY_KEY_MAX_LENGTH,
+    "pattern": f"^{IDEMPOTENCY_KEY_PATTERN.pattern}$",
+}
 # How long a retry is recognised; the daily purge deletes older rows.
 IDEMPOTENCY_RETENTION = timedelta(days=30)
 
 IDEMPOTENCY_PARAMETER = OpenApiParameter(
     name=IDEMPOTENCY_KEY_HEADER,
-    type=str,
+    type=IDEMPOTENCY_KEY_SCHEMA,
     location=OpenApiParameter.HEADER,
     required=False,
     description="Required with an API key, optional otherwise: one value per "
-    "intended action. A retry with the same body returns the first result; a "
-    "different request under the same value is refused (409).",
+    f"intended action, {IDEMPOTENCY_KEY_RULE}. A retry with the same body "
+    "returns the first result; a different request under the same value is "
+    "refused (409).",
 )
+
+
+def is_valid_idempotency_key(raw):
+    """Judged as received: ``strip()`` would hide non-ASCII edge whitespace."""
+    return len(raw) <= IDEMPOTENCY_KEY_MAX_LENGTH and bool(
+        IDEMPOTENCY_KEY_PATTERN.fullmatch(raw)
+    )
 
 
 def expired_records():
@@ -88,7 +105,7 @@ def idempotent_write(view):
     def handler(request, *args, **kwargs):
         if request.method in SAFE_METHODS or is_dry_run(view, request):
             return view(request, *args, **kwargs)
-        key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
+        key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
         if not key:
             if not getattr(request.auth, "requires_idempotency_key", False):
                 return view(request, *args, **kwargs)
@@ -96,11 +113,13 @@ def idempotent_write(view):
                 f"{IDEMPOTENCY_KEY_HEADER} header is required",
                 status.HTTP_400_BAD_REQUEST,
             )
-        if len(key) > IDEMPOTENCY_KEY_MAX_LENGTH or not (
-            IDEMPOTENCY_KEY_PATTERN.fullmatch(key)
-        ):
+        if not is_valid_idempotency_key(key):
+            return _error(IDEMPOTENCY_KEY_INVALID, status.HTTP_400_BAD_REQUEST)
+        # Every non-object body parses to the same placeholder, so two
+        # different ones could not be told apart under one key.
+        if is_non_object_body(request.data):
             return _error(
-                f"{IDEMPOTENCY_KEY_HEADER} is not valid", status.HTTP_400_BAD_REQUEST
+                "The request body must be a JSON object", status.HTTP_400_BAD_REQUEST
             )
         fingerprint = _fingerprint(request)
         with transaction.atomic():

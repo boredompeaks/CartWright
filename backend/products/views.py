@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal, InvalidOperation
 from functools import reduce
 from operator import or_
@@ -935,6 +936,10 @@ _BULK_STOCK_ITEM_FIELDS = frozenset(
 )
 
 
+# Neither NUL nor a lone surrogate can be written to a PostgreSQL text column.
+_UNSTORABLE_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
 def _positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -1195,6 +1200,15 @@ def bulk_stock(request):
         if not isinstance(note, str):
             return Response(
                 {"error": f"items[{index}].note must be a string"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # Refused here so a preview answers as the write would.
+        if _UNSTORABLE_TEXT.search(note):
+            return Response(
+                {
+                    "error": f"items[{index}].note cannot contain null or "
+                    "surrogate characters"
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
         note_limit = StockMovement._meta.get_field("note").max_length

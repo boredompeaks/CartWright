@@ -153,6 +153,11 @@ def admin_order_detail(request, order_id):
     return Response(OrderSerializer(order).data)
 
 
+def _cancel_bookings(order):
+    for shipment in order.shipments.all():
+        shipping_lifecycle.cancel_shipment_booking(shipment)
+
+
 def _may_fulfil(user, order):
     """Whether ``user`` may advance ``order`` one fulfilment step. There are two
     authorities: ``orders.read`` (or superuser) is unscoped, while a caller
@@ -440,12 +445,10 @@ def admin_order_cancel(request, order_id):
         )
 
     if cod_unpaid_confirmed:
-        # Best-effort carrier cancellation after commit (the helper logs
-        # its own failures; a carrier refusal never un-cancels the order).
-        # The COD outcome hook also refuses to settle a cancelled order,
-        # so a parcel that still delivers cannot collect.
-        for shipment in order.shipments.all():
-            shipping_lifecycle.cancel_shipment_booking(shipment)
+        # Best-effort: a carrier refusal never un-cancels, and a cancelled COD
+        # order cannot collect. Runs after the outermost commit, which for a
+        # keyed call is the idempotency transaction, so no lock waits on it.
+        transaction.on_commit(lambda: _cancel_bookings(order), robust=True)
 
     return Response(
         {

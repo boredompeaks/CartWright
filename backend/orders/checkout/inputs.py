@@ -10,6 +10,7 @@ from rest_framework.response import Response
 
 from common.idempotency import (  # noqa: F401 -- re-export
     IDEMPOTENCY_KEY_HEADER,
+    IDEMPOTENCY_KEY_MAX_LENGTH,
     IDEMPOTENCY_KEY_PATTERN,
 )
 
@@ -50,10 +51,6 @@ def requested_payment_method(body):
             status=status.HTTP_400_BAD_REQUEST,
         )
     return normalized, None
-
-
-# Mirrors the Order.idempotency_key width: a 400 here, not a database error.
-IDEMPOTENCY_KEY_MAX_LENGTH = 128
 
 
 # Shared with the storefront's AddressForm. "000000" is not a pincode.

@@ -12,7 +12,8 @@ All notable changes to Cartwright are recorded here. The format follows
 - `POST admin/orders/{id}/fulfill/` takes `to_status`, the step the caller means.
   Anything but the order's next step is a 409 that changes nothing.
 - `bulk-price` and `bulk-stock` take `?dry_run=true`: the same checks, current and
-  resulting values, and nothing written.
+  resulting values, and no store data changed (an API key's last-used time still
+  moves). A repeated `dry_run` or any other query parameter there is a 400.
 - Signed-in (JWT) callers can send `Idempotency-Key` on the write routes that
   accept API keys. A retry returns the first answer.
 
@@ -21,9 +22,21 @@ All notable changes to Cartwright are recorded here. The format follows
 - **API keys must send `to_status` to fulfil an order.** Without it the call is a
   400.
 - A refund `Idempotency-Key` resent with another amount or reason is refused
-  (409) for every caller. Before, a settled refund was returned as if it matched.
-- `Idempotency-Key` on those write routes accepts letters, digits and `. _ : -`
-  only, as checkout already did.
+  (409) for every caller, whether the attempt settled, failed or is unresolved.
+  Before, a settled refund was returned as if it matched. An unresolved attempt
+  the provider had already paid is recorded even when the answer is 409.
+- `Idempotency-Key`, on refunds and the other write routes above, is 1 to 128
+  letters, digits and `. _ : -`, as at checkout. A keyed request whose body is
+  not a JSON object is a 400.
+- The other write routes that accept API keys refuse `?dry_run` (400) instead of
+  ignoring it and writing.
+
+### Fixed
+
+- A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
+  too.
+- Cancelling a cash-on-delivery order calls the carrier only after the
+  cancellation has committed, also when the call carries an `Idempotency-Key`.
 
 ## [1.0.0] - 2026-12-29
 

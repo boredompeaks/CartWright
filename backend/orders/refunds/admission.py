@@ -81,12 +81,18 @@ def _refuse_cash_on_delivery(order):
         )
 
 
+_NEW_KEY_HINT = (
+    "To retry that refund, send its original amount and reason; use a new "
+    "Idempotency-Key for a new refund."
+)
+
+
 def matching_amount(order, reservation, amount):
     """A keyed retry's explicit amount must equal the stored one."""
     explicit_amount = parse_amount(amount, order.currency)
     if explicit_amount != quantize_money(reservation.amount):
         raise RefundRefused(
-            "Idempotency-Key was used with a different amount",
+            f"Idempotency-Key was used with a different amount. {_NEW_KEY_HINT}",
             code="conflict",
         )
     return explicit_amount
@@ -95,9 +101,16 @@ def matching_amount(order, reservation, amount):
 def _refuse_other_reason(reservation, reason):
     if _fingerprint_reason(reservation.reason) != _fingerprint_reason(reason):
         raise RefundRefused(
-            "Idempotency-Key was used with a different reason",
+            f"Idempotency-Key was used with a different reason. {_NEW_KEY_HINT}",
             code="conflict",
         )
+
+
+def refuse_other_request(order, reservation, *, amount, reason):
+    """A caller-chosen key belongs to the request it was chosen for."""
+    if amount is not None:
+        matching_amount(order, reservation, amount)
+    _refuse_other_reason(reservation, reason)
 
 
 def _replay_processed(order, reservation, *, amount, reason, key_is_identity):
@@ -108,9 +121,7 @@ def _replay_processed(order, reservation, *, amount, reason, key_is_identity):
     its caller recomputes amount and reason, which the refund has since changed.
     """
     if not key_is_identity:
-        if amount is not None:
-            matching_amount(order, reservation, amount)
-        _refuse_other_reason(reservation, reason)
+        refuse_other_request(order, reservation, amount=amount, reason=reason)
     logger.info(
         "Refund idempotency: refund %s replayed for order %s (Idempotency-Key)",
         reservation.id,
@@ -124,7 +135,9 @@ def _replay_processed(order, reservation, *, amount, reason, key_is_identity):
     )
 
 
-def _resume_pending(order, reservation, *, amount, reason, claim_issued):
+def _resume_pending(
+    order, reservation, *, amount, reason, claim_issued, key_is_identity
+):
     """A keyed retry of a PENDING row: refuse, or finish an issued marker.
 
     ``claim_issued=False`` is for enqueue-only callers, which cannot hand a
@@ -133,7 +146,8 @@ def _resume_pending(order, reservation, *, amount, reason, claim_issued):
     if amount is not None:
         matching_amount(order, reservation, amount)
     if reservation.gateway_refund_id is not None:
-        _refuse_other_reason(reservation, reason)
+        if not key_is_identity:
+            _refuse_other_reason(reservation, reason)
         if not claim_issued:
             return Reservation(
                 refund=reservation,
@@ -145,7 +159,9 @@ def _resume_pending(order, reservation, *, amount, reason, claim_issued):
     claim_token = _claim_issued_marker(reservation)
     if claim_token is None:
         raise RefundRefused(
-            "A refund with this idempotency key is already in progress",
+            "A refund with this idempotency key is already in progress. Retry "
+            "later with the same key and body; use a new key only for a new "
+            "refund.",
             code="conflict",
         )
     return Reservation(
@@ -308,7 +324,8 @@ def reserve_refund(
     The one admission path. Locks the order, recomputes the balance and commits
     a PENDING row. A keyed retry of a PROCESSED row replays it, and is refused if
     it asks for another amount or reason unless ``key_is_identity``; of a PENDING
-    row is refused unless the provider already paid it; of a FAILED row reuses it.
+    row is refused unless the provider already paid it; of a FAILED row reuses it
+    under the same amount and reason rule.
 
     The gateway call happens after this returns, outside the transaction and the
     lock. A lapsed PENDING row is never resurrected: its outcome is unknown.
@@ -349,12 +366,14 @@ def reserve_refund(
                     amount=amount,
                     reason=reason,
                     claim_issued=claim_issued,
+                    key_is_identity=key_is_identity,
                 )
-            if reservation.status == Refund.Status.FAILED and amount is not None:
-                # Retry in place: the unique index owns this key. A different amount is
-                # a different request, not a retry. An expired row only gets here after
-                # verify_expired_reopen checked the provider, outside this lock.
+            # FAILED: retry in place, the unique index owns this key. An expired row
+            # only gets here after verify_expired_reopen checked the provider.
+            if amount is not None:
                 explicit_amount = matching_amount(order, reservation, amount)
+            if not key_is_identity:
+                _refuse_other_reason(reservation, reason)
 
         _refuse_unresolved_attempts(
             order,

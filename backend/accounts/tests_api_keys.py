@@ -34,8 +34,9 @@ from accounts.tokens import (
     email_verification_token_generator,
     password_reset_token_generator,
 )
-from common import totp
+from common import idempotency, totp
 from common.idempotency import IDEMPOTENCY_RETENTION
+from common.locking import lock_user
 from common.models import AuditEvent, IdempotencyRecord
 from common.roles import ROLE_ADMIN, ROLE_INVENTORY, ROLE_SUPPORT
 from common.sentry import build_before_send
@@ -594,6 +595,78 @@ class RetrySafetyTests(ApiTestCase):
                     writes += 1
         self.assertEqual(writes, 11)
 
+    def test_no_other_key_write_accepts_a_preview_flag(self):
+        refused = []
+        for route, cls in _views(get_resolver()):
+            if not cls or ApiKeyAuthentication not in cls.authentication_classes:
+                continue
+            if "bulk-" in route:
+                continue
+            path = "/" + route.replace("<int:order_id>", "1").replace(
+                "<slug:slug>", self.product.slug
+            )
+            for method in ("post", "put", "patch", "delete"):
+                if method not in cls.http_method_names:
+                    continue
+                with self.subTest(method=method, path=path):
+                    response = getattr(self.api, method)(
+                        f"{path}?dry_run=true",
+                        {},
+                        format="json",
+                        HTTP_IDEMPOTENCY_KEY="preview",
+                    )
+                    self.assertEqual(response.status_code, 400, response.content)
+                    self.assertIn("not supported here", response.json()["error"])
+                    refused.append(path)
+        self.assertEqual(len(refused), 9)
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
+
+    def test_a_keyed_body_that_is_not_an_object_is_refused_every_time(self):
+        order = Order.objects.create(
+            user=self.make_user(), status="pending", total_amount=Decimal("10.00")
+        )
+        self.api_login(self.user.username)
+        for attempt in range(2):
+            with self.subTest(attempt):
+                response = self.client.post(
+                    f"/api/v1/admin/orders/{order.pk}/cancel/",
+                    [1],
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="list-body",
+                )
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertIn("JSON object", response.json()["error"])
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+
+    def test_every_keyed_route_states_the_same_key_rule(self):
+        order = self.order()
+        order.razorpay_payment_id = "pay_1"
+        order.save(update_fields=["razorpay_payment_id"])
+        client = self.razorpay_mock()
+        for name in ("a b", "a/b", " padded", "padded\xa0", "x" * 129):
+            with self.subTest(name[:8]):
+                answers = [
+                    self.adjust(name),
+                    self.api.post(
+                        f"/api/v1/admin/orders/{order.pk}/refund/",
+                        {"reason": "damaged"},
+                        format="json",
+                        HTTP_IDEMPOTENCY_KEY=name,
+                    ),
+                ]
+                for response in answers:
+                    self.assertEqual(response.status_code, 400, response.content)
+                    self.assertIn("1 to 128 characters", response.json()["error"])
+        client.refund.create.assert_not_called()
+        self.assertFalse(Refund.objects.exists())
+
+    def test_a_blank_name_from_a_signed_in_caller_is_refused_not_ignored(self):
+        self.api_login(self.user.username)
+        response = self.adjust("\xa0", client=self.client)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(self.stock(), 10)
+
     def test_an_unstorable_action_name_is_refused(self):
         for name in ("a\x00b", "x" * 129, "a b", "a/b", "é"):
             with self.subTest(name[:5]):
@@ -807,21 +880,20 @@ class RetrySafetyTests(ApiTestCase):
         self.assertEqual(self.stock(), 13)
 
     def test_the_user_row_is_locked_before_the_record_that_references_it(self):
-        with CaptureQueriesContext(connection) as queries:
+        records_at_lock = []
+
+        def locking(user):
+            records_at_lock.append(IdempotencyRecord.objects.count())
+            return lock_user(user)
+
+        with (
+            patch.object(idempotency, "lock_user", side_effect=locking),
+            CaptureQueriesContext(connection) as queries,
+        ):
             self.adjust("a")
-        statements = [query["sql"] for query in queries]
-        locked = next(
-            i
-            for i, sql in enumerate(statements)
-            if 'FROM "auth_user"' in sql
-            and (connection.vendor != "postgresql" or "FOR NO KEY UPDATE" in sql)
-        )
-        inserted = next(
-            i
-            for i, sql in enumerate(statements)
-            if sql.startswith('INSERT INTO "common_idempotencyrecord"')
-        )
-        self.assertLess(locked, inserted)
+        self.assertEqual(records_at_lock, [0])
+        if connection.vendor == "postgresql":
+            self.assertTrue(any("FOR NO KEY UPDATE" in q["sql"] for q in queries))
 
     def test_a_dry_run_needs_no_name_and_leaves_no_trace(self):
         audits = AuditEvent.objects.count()
@@ -849,14 +921,17 @@ class RetrySafetyTests(ApiTestCase):
         self.assertFalse(IdempotencyRecord.objects.exists())
 
     def test_a_dry_run_flag_does_not_excuse_other_writes(self):
-        response = self.api.post(
-            f"{ADJUST}?dry_run=true",
-            {"product_id": self.product.pk, "delta": 3, "reason": "restock"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("Idempotency-Key", response.json()["error"])
-        self.assertEqual(self.stock(), 10)
+        for query in ("dry_run=true", "dry_run=false", "dryRun=true", "dry-run=1"):
+            with self.subTest(query):
+                response = self.api.post(
+                    f"{ADJUST}?{query}",
+                    {"product_id": self.product.pk, "delta": 3, "reason": "restock"},
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="preview",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("not supported here", response.json()["error"])
+                self.assertEqual(self.stock(), 10)
 
     def test_bulk_stock_and_price_replay(self):
         stock = {

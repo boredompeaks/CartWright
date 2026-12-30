@@ -46,13 +46,15 @@ Keys work only on these routes under `/api/v1`. Everywhere else, including
 Every write made with a key (product create, update and delete, stock
 adjustment, bulk stock and price, fulfil, cancel, refund) requires an
 `Idempotency-Key` header, one value per intended action: at most 128 characters
-from `A-Z a-z 0-9 . _ : -`. Signed-in (JWT) callers may send it on the same
-routes and get the same protection.
+from `A-Z a-z 0-9 . _ : -` (a UUID works). Signed-in (JWT) callers may send it
+on the same routes and get the same protection; checkout takes the same format.
+A keyed request body must be a JSON object (or a form upload).
 
 - Retry with the same value and body: the first answer comes back and nothing
   happens twice. Uploaded files are compared by content.
 - Same value, different request: `409`.
 - A refused request (4xx) is not remembered, so it can be corrected and resent.
+  Refunds differ, see below.
 - Values are per staff member, so they survive rotating the key.
 - Values are remembered for 30 days; a daily purge
   (`purge_notification_outbox`) then removes them and a reused value runs as a
@@ -61,9 +63,17 @@ routes and get the same protection.
 Answers are those of the original call; read the resource again for its current
 state.
 
-Refunds keep their own rule, for every caller: the value belongs to the refund
-it produced, for as long as the refund exists. Resending it with another amount
-or reason is refused (`409`).
+Refunds keep their own rule, for every caller: once a refund attempt exists
+under a value, the value belongs to it for as long as the refund exists, even if
+the attempt failed or its outcome is unknown.
+
+- Resend the same amount and reason to retry or re-read it. A settled refund
+  answers `200` "Refund already issued" with current totals.
+- Another amount or reason is a `409`. For a new refund, use a new value.
+- Leaving `amount` out means the amount the value already has, not the remaining
+  balance.
+- If a retry finds that the provider had already paid, the refund is recorded
+  first, so a `409` can still leave it settled: read the order.
 
 Fulfil takes `{"to_status": "shipped"}`, the step you mean, and requires it from
 a key. Anything but the order's next step is a `409` that changes nothing, so a
@@ -72,9 +82,17 @@ retry under a new value cannot ship and then deliver.
 ### Trying a bulk write first
 
 `bulk-price` and `bulk-stock` accept `?dry_run=true`: the same checks and
-permissions, `preview` with each item's current and resulting value, and nothing
-written or audited. It needs no `Idempotency-Key`. Prices and stock can still
-change before the real call.
+permissions, and `preview` with each item's current and resulting value. No store
+data changes and nothing is audited; only the key's "last used" time may move. It
+needs no `Idempotency-Key`. Prices and stock can still change before the real
+call.
+
+So that a preview can never turn into a write:
+
+- on those two routes, send `dry_run` once, as `true` or `false`, and no other
+  query parameter;
+- every other write route a key can reach refuses `dry_run` (in any spelling)
+  with `400` "not supported here".
 
 ### Errors and limits
 

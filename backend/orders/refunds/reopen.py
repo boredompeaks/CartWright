@@ -11,7 +11,7 @@ from .._deadlock import with_deadlock_retries
 from ..models import Order, Refund
 from ..provider import ProviderRefundNotFound, ProviderUnavailable
 from ._log import logger
-from .amounts import parse_amount
+from .admission import refuse_other_request
 from .attribution import (
     EchoNotAdoptable,
     ExpiredRowChanged,
@@ -24,7 +24,7 @@ from .attribution import (
     record_settles_row,
 )
 from .audit import record_reopen_blocked
-from .errors import RefundGatewayError, RefundRefused
+from .errors import RefundGatewayError
 from .fsm import transition_refund
 from .values import RESERVATION_TTL, RefundReceipt, Reservation
 
@@ -187,13 +187,24 @@ def _settle_verified(
 
 
 def verify_expired_reopen(
-    *, request, order_id, idempotency_key, source, on_settled, amount=None
+    *,
+    request,
+    order_id,
+    idempotency_key,
+    source,
+    on_settled,
+    amount=None,
+    reason="",
+    key_is_identity=False,
 ):
     """Check an unresolved row at the provider before any reopen.
 
     Runs outside every lock. Returns ``(receipt, verified)``: a receipt when
     the provider already settled it, ``(None, True)`` when the reopen is safe,
     ``(None, False)`` when there is nothing to check. Anything else raises.
+
+    A receipt is refused for another amount or reason unless ``key_is_identity``,
+    but only after the settlement: money the provider moved is always recorded.
 
     The network call must never park the order row. An echo whose attempt note
     does not name this row is ignored: adopting it would settle this row with
@@ -217,6 +228,8 @@ def verify_expired_reopen(
             order.refundable_remaining,
             order.pk,
         )
+        if not key_is_identity:
+            refuse_other_request(order, expired, amount=amount, reason=reason)
         return RefundReceipt(refund=expired, order=order, replayed=True), True
     # Lost-response recovery (#189): with #168 the webhook echo lands as its own
     # PROCESSED row while this reservation never learned the provider id. The echo
@@ -234,15 +247,7 @@ def verify_expired_reopen(
 
     gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
     if record_settles_row(record, order, expired, gateway_refund_id):
-        # #183: an explicit amount binds the clean settle too, as in the locked retry.
-        if amount is not None:
-            explicit_amount = parse_amount(amount, order.currency)
-            if explicit_amount != quantize_money(expired.amount):
-                raise RefundRefused(
-                    "Idempotency-Key was used with a different amount",
-                    code="conflict",
-                )
-        return _settle_verified(
+        receipt, verified = _settle_verified(
             request=request,
             order=order,
             expired=expired,
@@ -253,6 +258,9 @@ def verify_expired_reopen(
             source=source,
             on_settled=on_settled,
         )
+        if receipt is not None and not key_is_identity:
+            refuse_other_request(order, expired, amount=amount, reason=reason)
+        return receipt, verified
 
     # At the provider but not settleable (still pending, or amount/currency/payment
     # does not bind): keep FAILED and surface ambiguous instead of reopening.

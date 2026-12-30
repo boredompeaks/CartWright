@@ -1,5 +1,6 @@
 """``?dry_run=true`` on the bulk price and stock endpoints."""
 
+import json
 from decimal import Decimal
 
 from django.contrib.admin.models import LogEntry
@@ -129,7 +130,7 @@ class BulkDryRunTests(ApiTestCase):
             (PRICE, {"product_id": pk, "price": "-1"}),
             (PRICE, {"product_id": 999999, "price": "1"}),
             (STOCK, {"product_id": pk, "delta": -11, "reason": "damage"}),
-            (STOCK, {"product_id": pk, "delta": 2**40, "reason": "restock"}),
+            (STOCK, {"product_id": pk, "delta": 2**63, "reason": "restock"}),
             (STOCK, {"product_id": pk, "delta": 1, "reason": "nonsense"}),
         ]:
             with self.subTest(item=item):
@@ -157,3 +158,45 @@ class BulkDryRunTests(ApiTestCase):
         self.assertEqual(self.snapshot(), before)
         real = self.post(PRICE, item, query="?dry_run=false")
         self.assertNotEqual(real.json()["updated"], [])
+
+    def test_a_query_that_could_mean_preview_never_writes(self):
+        before = self.snapshot()
+        for path, item in [
+            (PRICE, {"product_id": self.product.pk, "price": "450"}),
+            (STOCK, {"product_id": self.product.pk, "delta": 1, "reason": "restock"}),
+        ]:
+            for query in (
+                "?dry_run=true&dry_run=false",
+                "?dry_run=false&dry_run=true",
+                "?dryrun=true",
+                "?dry-run=true",
+                "?dry_run=false&preview=true",
+            ):
+                with self.subTest(path=path, query=query):
+                    response = self.post(path, item, query=query)
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn("Nothing was changed", response.json()["error"])
+                    self.assertEqual(self.snapshot(), before)
+
+    def test_a_note_that_cannot_be_stored_is_refused_with_or_without_preview(self):
+        before = self.snapshot()
+        for note in ("a\x00b", "a\ud800b"):
+            item = {
+                "product_id": self.product.pk,
+                "delta": 1,
+                "reason": "restock",
+                "note": note,
+            }
+            with self.subTest(note=ascii(note)):
+                # Escaped by hand: the test client cannot encode a lone surrogate.
+                body = json.dumps({"items": [item]})
+                shown, real = (
+                    self.client.post(
+                        f"{STOCK}{query}", body, content_type="application/json"
+                    )
+                    for query in ("?dry_run=true", "")
+                )
+                self.assertEqual([shown.status_code, real.status_code], [400, 400])
+                self.assertEqual(shown.json(), real.json())
+                self.assertIn("items[0].note", shown.json()["error"])
+                self.assertEqual(self.snapshot(), before)

@@ -67,6 +67,8 @@ def issue_refund(
         source=source,
         on_settled=on_settled,
         amount=amount,
+        reason=reason,
+        key_is_identity=key_is_identity,
     )
     if verified_receipt is not None:
         raise_if_settle_overdrawn(verified_receipt)
