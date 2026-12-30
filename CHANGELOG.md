@@ -9,6 +9,10 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Breaking
 
+- **API keys made in 1.0.0 can no longer issue refunds or delete products.** Their
+  other uses keep working until they expire. For refunds, create a key with the
+  `refunds.create` scope and its limits, and send `amount`.
+- **API keys must send `amount` to refund.** Without it the call is a 400.
 - **API keys must send `to_status` to fulfil an order.** Without it the call is a
   400.
 - A refund `Idempotency-Key` resent with another amount or reason is refused
@@ -31,6 +35,16 @@ All notable changes to Cartwright are recorded here. The format follows
   moves). A repeated `dry_run` or any other query parameter there is a 400.
 - Signed-in (JWT) callers can send `Idempotency-Key` on the write routes that
   accept API keys. A retry returns the first answer.
+- API keys have **scopes**: a key does only what was chosen for it, and only while
+  its owner's roles allow that. Keys that issue refunds need a limit per refund and
+  one for 24 hours. New keys start with `cw_live_` or `cw_test_` and work only
+  beside the gateway mode they were made in. `orders.read` includes each
+  customer's name, email, phone and address.
+- `admin/keys/` and `manage.py api_keys` create, list and revoke API keys, with a
+  fresh authenticator code. A key can never manage keys.
+- Audit events and admin log entries name the API key that made a change, and a
+  known key being refused is recorded. Log lines never show a key.
+- An API key may make 60 writes a minute, counted apart from its 120 reads.
 
 ### Changed
 

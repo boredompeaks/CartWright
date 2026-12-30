@@ -1295,6 +1295,118 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+  /api/v1/admin/keys/:
+    get:
+      operationId: admin_keys_list
+      description: Your keys; everyone's with ``staff.manage``. Never their secrets.
+      tags:
+      - admin
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ApiKey'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+    post:
+      operationId: admin_keys_create
+      description: Create a key for yourself, with scopes your own roles allow.
+      tags:
+      - admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApiKeyCreate'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ApiKeyCreate'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ApiKeyCreate'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyCreated'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+  /api/v1/admin/keys/{id}/revoke/:
+    post:
+      operationId: admin_keys_revoke_create
+      description: Revoke a key at once and for good. Safe to repeat.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - admin
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKey'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/orders/:
     get:
       operationId: admin_orders_retrieve
@@ -3879,7 +3991,7 @@ components:
           pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
           nullable: true
           description: Amount to refund; null or omitted refunds the remaining refundable
-            balance.
+            balance. Required with an API key.
         reason:
           type: string
           description: 'Required: every refund names its operator reason.'
@@ -3918,6 +4030,126 @@ components:
       - kind
       - reason
       - status
+    ApiKey:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          readOnly: true
+        prefix:
+          type: string
+          readOnly: true
+        owner:
+          type: string
+          readOnly: true
+        mode:
+          allOf:
+          - $ref: '#/components/schemas/ModeEnum'
+          readOnly: true
+        scopes:
+          type: array
+          items:
+            type: string
+          readOnly: true
+        refund_limit:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+        refund_daily_limit:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+        refund_currency:
+          type: string
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        expires_at:
+          type: string
+          format: date-time
+          readOnly: true
+        last_used_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        revoked_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+      required:
+      - created_at
+      - expires_at
+      - id
+      - last_used_at
+      - mode
+      - name
+      - owner
+      - prefix
+      - refund_currency
+      - refund_daily_limit
+      - refund_limit
+      - revoked_at
+      - scopes
+    ApiKeyCreate:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 60
+        days:
+          type: integer
+          maximum: 365
+          minimum: 1
+          default: 90
+        scopes:
+          type: array
+          items:
+            type: string
+          description: 'Any of: inventory.adjust, orders.cancel, orders.fulfill, orders.read,
+            products.write, refunds.create, reports.read. orders.read includes each
+            customer''s name, email, phone and address.'
+          maxItems: 7
+        refund_limit:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          nullable: true
+        refund_daily_limit:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          nullable: true
+          description: Per 24 hours. Both limits are required with refunds.create.
+        code:
+          type: string
+          description: A fresh code from your authenticator app.
+          maxLength: 16
+      required:
+      - code
+      - name
+      - scopes
+    ApiKeyCreated:
+      type: object
+      properties:
+        key:
+          type: string
+          description: Shown once and never again.
+        api_key:
+          $ref: '#/components/schemas/ApiKey'
+      required:
+      - api_key
+      - key
     ApplyCouponRequest:
       type: object
       properties:
@@ -4481,6 +4713,14 @@ components:
       - trust_days
       - trusted
       - trusted_until
+    ModeEnum:
+      enum:
+      - live
+      - test
+      type: string
+      description: |-
+        * `live` - Live
+        * `test` - Test
     Order:
       type: object
       description: |-

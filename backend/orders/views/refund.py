@@ -13,6 +13,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.api_key_auth import accepts_api_key
+from accounts.api_keys import record_refusal
 from common.idempotency import (
     IDEMPOTENCY_KEY_HEADER,
     IDEMPOTENCY_KEY_INVALID,
@@ -31,6 +32,7 @@ from ..models import Order, Refund, RefundRequest
 from ..refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
+    RefundKeyLimit,
     RefundRefused,
     issue_refund,
 )
@@ -78,7 +80,7 @@ _REFUND_REQUEST = inline_serializer(
             required=False,
             allow_null=True,
             help_text="Amount to refund; null or omitted refunds the "
-            "remaining refundable balance.",
+            "remaining refundable balance. Required with an API key.",
         ),
         "reason": serializers.CharField(
             help_text="Required: every refund names its operator reason."
@@ -140,7 +142,7 @@ _REFUND_RECEIPT = inline_serializer(
     },
 )
 @api_view(["POST"])
-@accepts_api_key
+@accepts_api_key("refunds.create")
 @permission_classes([HasRefundsCreate])
 def admin_order_refund(request, order_id):
     """[R-1.14] POST /api/v1/admin/orders/:id/refund — refund a captured payment.
@@ -196,6 +198,8 @@ def admin_order_refund(request, order_id):
             source="API",
         )
     except RefundRefused as exc:
+        if isinstance(exc, RefundKeyLimit):
+            record_refusal(request.auth, "refund_limit", request)
         return Response({"error": exc.message}, status=REFUSAL_STATUS[exc.code])
     except RefundGatewayRefused:
         # T-20261118-007 (AUD-025): a definitive provider refusal is a

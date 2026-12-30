@@ -30,6 +30,7 @@ from .attribution import ExpiredRowChanged, echo_candidate
 from .errors import (
     RefundGatewayError,
     RefundGatewayRefused,
+    RefundKeyLimit,
     RefundRecoveryPending,
     RefundRefused,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "RefundGatewayRefused",
     "RefundReceipt",
     "RefundRecoveryPending",
+    "RefundKeyLimit",
     "RefundRefused",
     "Reservation",
     "apply_refund_to_payment",

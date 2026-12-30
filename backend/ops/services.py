@@ -28,6 +28,7 @@ from django.utils import timezone
 from backoffice.timezones import site_timezone
 from cart.models import Cart
 from common.connection_budget import known_budget
+from common.gateway_mode import razorpay_mode
 from common.models import (
     NotificationDrainHeartbeat,
     NotificationIntent,
@@ -217,15 +218,6 @@ def _media_writable() -> bool:
         return True
     except Exception:
         return False
-
-
-def _razorpay_mode() -> str:
-    key = getattr(settings, "RAZORPAY_KEY_ID", "") or ""
-    if key.startswith("rzp_test_"):
-        return "test"
-    if key.startswith("rzp_live_"):
-        return "live"
-    return "unset"
 
 
 def _shipping_configured() -> bool:
@@ -536,7 +528,7 @@ def get_health() -> dict:
     checks["smtp_configured"] = bool(
         settings.EMAIL_HOST_USER and settings.EMAIL_HOST_PASSWORD
     )
-    checks["razorpay_mode"] = _razorpay_mode()
+    checks["razorpay_mode"] = razorpay_mode()
     checks["shipping_configured"] = _shipping_check()
 
     low_stock = 0

@@ -243,12 +243,17 @@ class AuditEvent(models.Model):
                 f"unknown audit event {event_type!r}: no registered category "
                 "and its prefix is not an AuditEvent.Category"
             )
+        detail = dict(detail or {})
+        key = getattr(actor, "acting_api_key", None)
+        # The key's own events name it already.
+        if key is not None and "key_id" not in detail:
+            detail["via_key"] = {"id": key.pk, "name": key.name}
         return {
             "category": cls.Category(category),
             "event_type": event_type,
             "actor": actor if getattr(actor, "is_authenticated", False) else None,
             "order": order,
-            "detail": clean_audit_payload(detail or {}),
+            "detail": clean_audit_payload(detail),
             "source": source or cls.Source.SYSTEM,
             "request_id": current_request_id(),
         }

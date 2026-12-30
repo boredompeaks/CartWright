@@ -830,15 +830,15 @@ class S12AnnotationContractTests(SimpleTestCase):
     def _op(self, path, method):
         return self.paths[path][method]
 
-    def test_endpoint_set_is_at_64_paths_79_operations(self):
-        self.assertEqual(len(self.paths), 64)
+    def test_endpoint_set_is_at_66_paths_82_operations(self):
+        self.assertEqual(len(self.paths), 66)
         operation_count = sum(
             1
             for path_item in self.paths.values()
             for method in path_item
             if method.lower() in HTTP_METHODS
         )
-        self.assertEqual(operation_count, 79)
+        self.assertEqual(operation_count, 82)
 
     def test_admin_bulk_price_and_stock_contracts(self):
         price = self._op("/api/v1/admin/products/bulk-price/", "post")
