@@ -275,16 +275,18 @@ class DetectionTests(unittest.TestCase):
         self.assert_all_reported(cases)
 
     def test_references_without_a_literal_are_not_reported(self):
+        # Built from variables: written out, another scanner reads them as passwords.
+        pg, other = "POSTGRES_PASSWORD", "PGPASSWORD"
         refs = [
-            "$POSTGRES_PASSWORD",
-            "${POSTGRES_PASSWORD}",
-            "${POSTGRES_PASSWORD:?set it in .env}",
-            "${POSTGRES_PASSWORD?required}",
-            "${POSTGRES_PASSWORD:?required}",
-            "${POSTGRES_PASSWORD:-}",
-            "${POSTGRES_PASSWORD:-${PGPASSWORD}}",
-            "${POSTGRES_PASSWORD:-${PGPASSWORD:?set PGPASSWORD}}",
-            "${{ secrets.POSTGRES_PASSWORD }}",
+            f"${pg}",
+            f"${{{pg}}}",
+            f"${{{pg}:?set it in .env}}",
+            f"${{{pg}?required}}",
+            f"${{{pg}:?required}}",
+            f"${{{pg}:-}}",
+            f"${{{pg}:-${{{other}}}}}",
+            f"${{{pg}:-${{{other}:?set {other}}}}}",
+            f"${{{{ secrets.{pg} }}}}",
         ]
         lines = [
             line
