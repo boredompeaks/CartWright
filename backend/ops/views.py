@@ -236,6 +236,32 @@ def dashboard(request):
     return render(request, "ops/dashboard.html", context)
 
 
+AUDIT_QUERY_PARAMS = ("actor", "type", "date", "page")
+
+
+def _audit_query(params):
+    """The day asked for (or None) and why the query must be refused (or None)."""
+    unknown = sorted(set(params) - set(AUDIT_QUERY_PARAMS))
+    if unknown:
+        return None, f'"{unknown[0]}" is not a filter. Use actor, type or date.'
+    for name in ("actor", "type"):
+        # PostgreSQL refuses to compare text with a NUL byte.
+        if "\0" in params.get(name, ""):
+            return None, f"The {name} filter holds a NUL byte. Remove it."
+    raw_date = params.get("date")
+    if not raw_date:
+        return None, None
+    try:
+        day = parse_date(raw_date)
+    except ValueError:  # well formed but impossible, such as 2026-02-30
+        day = None
+    if day is None:
+        return None, (
+            f'"{raw_date}" is not a date. Use YYYY-MM-DD, for example 2026-01-31.'
+        )
+    return day, None
+
+
 @capability_required("staff.manage")
 def audit_log(request):
     """Audit-log route: the staff-gated reader for the privileged-action trail, behind ``staff.manage`` (admin only) because it names actors across every domain.
@@ -244,7 +270,9 @@ def audit_log(request):
     ``created_at`` is When, ``actor`` is Actor, ``event_type``/``category`` is
     Action, ``detail`` (incl. ``object_repr``) and ``request_id`` are Details.
     Filters: ``actor`` (exact username), ``type`` (exact ``event_type`` value),
-    ``date`` (``YYYY-MM-DD`` on ``created_at``; malformed/impossible dates are ignored).
+    ``date`` (``YYYY-MM-DD`` on ``created_at``). A malformed or impossible date,
+    a NUL byte or an unknown query name is a 400 that names it and lists no
+    entries, so an unfiltered trail is never mistaken for a filtered one.
 
     Decision (#186): ``AuditEvent`` is the sole source for this page, and
     every money/order-state writer feeds it at write time — the refund
@@ -267,17 +295,11 @@ def audit_log(request):
     event_type = request.GET.get("type")
     if event_type:
         entries = entries.filter(event_type=event_type)
-    raw_date = request.GET.get("date")
-    if raw_date:
-        # ``parse_date`` raises for impossible dates (2026-02-30), not just
-        # malformed ones; both are ignored like the absent filter.
-        try:
-            day = parse_date(raw_date)
-        except ValueError:
-            pass
-        else:
-            if day:
-                entries = entries.filter(created_at__date=day)
+    day, filter_error = _audit_query(request.GET)
+    if day:
+        entries = entries.filter(created_at__date=day)
+    if filter_error:
+        entries = entries.none()
     # Active filters ride the pagination links: page is the one param the
     # links replace, so ``?type=...&page=2`` stays within the filtered set.
     filter_params = request.GET.copy()
@@ -292,6 +314,8 @@ def audit_log(request):
             "title": "Audit log",
             "entries": page,
             "filter_querystring": filter_params.urlencode(),
+            "filter_error": filter_error,
         }
     )
-    return render(request, "ops/audit_log.html", context)
+    status = 400 if filter_error else 200
+    return render(request, "ops/audit_log.html", context, status=status)
