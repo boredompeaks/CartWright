@@ -119,7 +119,8 @@ curl -s -X POST $API/account/mfa/setup/ -b jar -c jar -H "$AUTH" -H 'Content-Typ
 curl -s -X POST $API/account/mfa/confirm/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
 ```
 
-`setup` turns the old device off and revokes your API keys at once. Your other
+`setup` turns the old device off and revokes your API keys at once. Nobody can
+sign in to the account until `confirm` (or an administrator's reset). Your other
 sessions can no longer refresh, but access tokens already issued work until they
 expire (15 minutes by default). `confirm` returns eight new codes. Keeping the
 cookie jar keeps this one signed in. `setup` issues a new secret each time: to

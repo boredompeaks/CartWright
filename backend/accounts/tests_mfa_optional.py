@@ -253,6 +253,56 @@ class OptionalEnrollmentTests(DoorCase):
         again = self.with_code("mfa/setup", self.carried(setup))
         self.assertEqual(again.status_code, 200, again.data)
 
+    def start_replacing(self):
+        """Enrolled, then a new phone set up and never confirmed."""
+        secret = self.enroll_joiner()
+        client = self.session(self.joiner, self.fresh_code(secret))
+        setup = self.with_code("mfa/setup", client, {"code": self.fresh_code(secret)})
+        self.assertEqual(setup.status_code, 200, setup.data)
+        return setup
+
+    def assert_password_alone_refused(self):
+        got = (
+            self.sign_in(self.joiner).status_code,
+            self.sign_in(self.joiner, "storefront/login").status_code,
+            self.admin_signs_in(self.joiner),
+        )
+        self.assertEqual(got, (400, 403, False))
+
+    def test_an_unfinished_replacement_keeps_two_factor_on(self):
+        setup = self.start_replacing()
+        self.assert_password_alone_refused()
+        again = self.with_code("mfa/setup", self.carried(setup))
+        self.assertEqual(again.status_code, 200, again.data)
+        self.assert_password_alone_refused()
+
+    def test_finishing_a_replacement_leaves_it_possible_to_turn_off(self):
+        client = self.carried(self.start_replacing())
+        secret = self.with_code("mfa/setup", client).data["secret"]
+        confirm = self.with_code(
+            "mfa/confirm", client, {"code": self.fresh_code(secret)}
+        )
+        self.assertEqual(confirm.status_code, 200, confirm.data)
+        client = self.session(self.joiner, self.fresh_code(secret))
+        off = self.with_code("mfa/disable", client, {"code": self.fresh_code(secret)})
+        self.assertEqual(off.status_code, 200, off.data)
+        self.assertEqual(self.sign_in(self.joiner).status_code, 200)
+
+    def test_an_admin_token_finishes_an_unfinished_replacement(self):
+        self.start_replacing()
+        secret = self.enroll_joiner()
+        code = self.fresh_code(secret)
+        self.assertEqual(self.sign_in(self.joiner, totp=code).status_code, 200)
+
+    def test_an_admin_reset_frees_someone_who_left_mid_replacement(self):
+        self.start_replacing()
+        User.objects.filter(pk=self.joiner.pk).update(is_staff=False)
+        page = self.admin(self.owner).get(f"/admin/auth/user/{self.joiner.pk}/change/")
+        self.assertContains(page, "A replacement is unfinished")
+        _, response = self.act("reset")
+        self.assertEqual(response.status_code, 302, response.content)
+        self.assertEqual(self.sign_in(self.joiner).status_code, 200)
+
     def test_gaining_a_sensitive_role_without_a_device_requires_one(self):
         self.joiner.groups.add(Group.objects.get_or_create(name=ROLE_FINANCE)[0])
         self.assertEqual(self.sign_in(self.joiner).status_code, 400)

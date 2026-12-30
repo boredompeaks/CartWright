@@ -278,8 +278,8 @@ mfa_setup = operation(
     "Returns a new authenticator secret. A first device needs `username`, "
     "`password` and the administrator's `enrollment_token`; to replace one, sign "
     "in and send a current or recovery `code`. Replacing turns off the old device "
-    "and your API keys at once, and other sign-ins can no longer refresh, but "
-    "access tokens already issued work until they expire (15 minutes by default).",
+    "and your API keys at once. Other sign-ins cannot refresh, and new ones wait "
+    "for confirm; issued access tokens work until expiry (15 minutes by default).",
     sends=_FIRST_DEVICE,
     errors={
         400: "Send a current or recovery `code` to replace the active device.",

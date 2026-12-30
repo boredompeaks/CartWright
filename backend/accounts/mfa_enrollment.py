@@ -77,10 +77,7 @@ def refusal_to_manage(actor, target):
             "Superusers are enrolled on the server: "
             "manage.py enroll_superuser_mfa <username> --reset"
         )
-    if not (
-        target.is_active
-        and (target.is_staff or TOTPDevice.active_for(target) is not None)
-    ):
+    if not (target.is_active and (target.is_staff or TOTPDevice.is_on_for(target))):
         return (
             "This account does not use MFA. Make it active and tick Staff status first."
         )
@@ -218,6 +215,7 @@ def begin_enrollment(user, current, token, session_generation):
                 raise CodeRefused
             # Only the caller, who proved the factor, may finish the swap.
             end_user_sessions(user)
+            device.replacing = True
         elif device is not None and device.enabled:
             raise AlreadyEnrolled
         elif not (
@@ -254,7 +252,8 @@ def finish_enrollment(user, device, token, token_required):
             raise TokenRefused
         row.confirmed_at = timezone.now()
         row.enabled = True
-        row.save(update_fields=["confirmed_at", "enabled"])
+        row.replacing = False
+        row.save(update_fields=["confirmed_at", "enabled", "replacing"])
         MFAEnrollmentToken.objects.filter(user=user).delete()
         end_user_sessions(user)
         codes = replace_recovery_codes(user)
@@ -280,7 +279,8 @@ def disable_device(user, device):
     live.enabled = False
     # Disabled factor has nothing to trust, so clear the trusted TTL.
     live.trusted_until = None
-    live.save(update_fields=["enabled", "trusted_until"])
+    live.replacing = False
+    live.save(update_fields=["enabled", "trusted_until", "replacing"])
     end_user_sessions(user)
 
 

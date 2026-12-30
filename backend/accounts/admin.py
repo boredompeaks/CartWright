@@ -256,7 +256,7 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         if not (may_change and obj.is_staff):
             drop |= {"account_summary", "staff_roles"}
         # A former staff member's device is still asked for, so can be reset.
-        if not (may_change and (obj.is_staff or TOTPDevice.active_for(obj))):
+        if not (may_change and (obj.is_staff or TOTPDevice.is_on_for(obj))):
             drop.add("mfa_controls")
         if self._is_self_edit(request, obj):
             drop.add("staff_roles")
@@ -469,8 +469,11 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
 
     @admin.display(description="Status")
     def mfa_controls(self, obj):
-        if TOTPDevice.active_for(obj) is not None:
+        device = TOTPDevice.objects.filter(user=obj).first()
+        if device is not None and device.is_active:
             state = "A device is enrolled."
+        elif device is not None and device.replacing:
+            state = "A replacement is unfinished, so sign-in waits for it."
         else:
             token = MFAEnrollmentToken.objects.filter(
                 user=obj, expires_at__gt=timezone.now()

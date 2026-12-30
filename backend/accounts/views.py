@@ -1292,7 +1292,7 @@ class CanManageMfa(BasePermission):
     def has_permission(self, request, view):
         user = request.user
         if may_enroll_mfa(user) or (
-            user.is_authenticated and TOTPDevice.active_for(user) is not None
+            user.is_authenticated and TOTPDevice.is_on_for(user)
         ):
             return True
         raise PermissionDenied(self.message)
@@ -1385,7 +1385,7 @@ def _app_code_refusal(code):
     return Response({"code": [MFA_APP_CODE_NEEDED]}, status=status.HTTP_400_BAD_REQUEST)
 
 
-def _keep_signed_in(request, user, replacing=False):
+def _keep_signed_in(request, user):
     """Call before the factor changes, and the result on the response after it.
 
     The change ends every sign-in; this carries the caller's own one over.
@@ -1406,10 +1406,6 @@ def _keep_signed_in(request, user, replacing=False):
             request.session[GENERATION_SESSION_KEY] = FactorGeneration.of(user)
         if own_refresh:
             token = MFATokenObtainPairSerializer.get_token(user)
-            if replacing:
-                # The old device was proven, so the new secret may be re-read
-                # even by someone nothing requires to have one.
-                token["mfa_generation"] = FactorGeneration.of(user)
             response.data["refresh"] = str(token)
             _set_refresh_cookie(response)
         return response
@@ -1498,11 +1494,7 @@ class MFASetupView(APIView):
         replacing = current is not None and current.enabled
         try:
             with transaction.atomic():
-                carry = (
-                    _keep_signed_in(request, user, replacing=True)
-                    if replacing
-                    else None
-                )
+                carry = _keep_signed_in(request, user) if replacing else None
                 device = mfa_enrollment.begin_enrollment(
                     user,
                     current,

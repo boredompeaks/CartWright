@@ -1,8 +1,8 @@
 """Who is asked for a second factor. Every sign-in door asks here.
 
 :func:`common.permissions.requires_mfa` is who MUST enroll and
-:func:`common.permissions.may_enroll_mfa` who MAY. Anyone holding an active
-device is asked for it, however they came to have it.
+:func:`common.permissions.may_enroll_mfa` who MAY. Anyone whose two-factor
+is on is asked for it, however they came to have it.
 """
 
 from django.db import transaction
@@ -14,7 +14,7 @@ from .models import TOTPDevice
 
 
 def factor_applies(user):
-    return requires_mfa(user) or TOTPDevice.active_for(user) is not None
+    return requires_mfa(user) or TOTPDevice.is_on_for(user)
 
 
 def sign_in_factor(user):
@@ -24,5 +24,6 @@ def sign_in_factor(user):
         # answer is then either revoked by that enrollment or challenged here.
         if user.is_staff:
             lock_user(user)
-        device = TOTPDevice.active_for(user)
-    return device is not None or requires_mfa(user), device
+        device = TOTPDevice.objects.filter(user=user).first()
+    active = device if device is not None and device.is_active else None
+    return (device is not None and device.is_on) or requires_mfa(user), active

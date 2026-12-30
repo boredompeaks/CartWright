@@ -40,7 +40,10 @@ All notable changes to Cartwright are recorded here. The format follows
   it (such as `catalogue`) can create API keys. An admin issues the enrollment
   token as for other staff. An account with an active device is asked for its
   code at every sign-in, whatever its role; a former staff member who still has
-  one signs in on the staff sign-in page until an admin resets it.
+  one signs in on the staff sign-in page until an admin resets it. Replacing a
+  device keeps two-factor on: sign-in waits until the new one is confirmed or an
+  admin resets the account. Adds one column (`accounts.0012`); run the
+  migration as usual.
 - `POST admin/orders/{id}/fulfill/` takes `to_status`, the step the caller means.
   Anything but the order's next step is a 409 that changes nothing.
 - `bulk-price` and `bulk-stock` take `?dry_run=true`: the same checks, current and
