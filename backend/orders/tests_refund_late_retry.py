@@ -472,6 +472,97 @@ class EchoBeforeSweepTests(_Base):
                 self.assertEqual(asked, [])
                 other.delete()
 
+    def test_the_sweep_reports_what_it_did(self):
+        echoed = self.echoed(self.captured_order())
+        unrelated = self.lost(self.captured_order(), key="unrelated")
+        self.provider.refunds.pop()
+        self.delivery(
+            unrelated.order,
+            self.provider.pay(unrelated.order.razorpay_payment_id, 60000, note=None),
+        )
+        never_sent = self.reconcile_row(self.captured_order())
+        Refund.objects.filter(pk=never_sent.pk).update(
+            status="pending", failure_code=None, gateway_attempted_at=None
+        )
+        for row in (echoed, unrelated, never_sent):
+            self.lapse(row)
+        out = StringIO()
+
+        call_command("sweep_refund_reservations", stdout=out)
+
+        self.assertIn(
+            "swept 3 expired refund reservation(s) (2 reconcile_required)",
+            out.getvalue(),
+        )
+        self.assertIn(
+            f"settled refund {echoed.pk} (order {echoed.order_id})", out.getvalue()
+        )
+        self.assertNotIn(f"settled refund {unrelated.pk} ", out.getvalue())
+
+    def test_only_an_unresolved_row_is_matched_to_a_notification(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order, amount="300.00")
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="notified",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_N",
+        )
+        asked = []
+        self.provider.on_list = lambda: asked.append(1)
+        for name, fields in {
+            "refused": {"failure_code": "provider_refused"},
+            "released": {"reconciled_absent_at": timezone.now()},
+            "bound to a gateway refund": {"gateway_refund_id": "rfnd_F"},
+        }.items():
+            with self.subTest(name):
+                Refund.objects.filter(pk=row.pk).update(
+                    failure_code="reconcile_required",
+                    reconciled_absent_at=None,
+                    gateway_refund_id=None,
+                )
+                Refund.objects.filter(pk=row.pk).update(**fields)
+
+                self.sweep()
+
+                self.assertEqual(asked, [])
+
+    def test_an_unknown_outcome_is_audited(self):
+        order = self.captured_order()
+
+        row = self.lost(order)
+
+        event = AuditEvent.objects.get(event_type="payment.refund_unknown")
+        self.assertIsNotNone(event.actor)
+        self.assertEqual(
+            event.detail,
+            {
+                "refund_id": row.pk,
+                "amount": "600.00",
+                "currency": "INR",
+                "held_until": str(row.reserved_until),
+            },
+        )
+
+    def test_a_failed_attempt_leaves_another_workers_claim_alone(self):
+        order = self.captured_order()
+        row = self.lost(order)
+        self.provider.refunds.clear()
+
+        def taken_over(payment_id, amount_minor, idempotency_key):
+            Refund.objects.filter(pk=row.pk).update(claim_token="theirs")
+            raise ProviderUnavailable("response lost")
+
+        self.provider.create_refund = taken_over
+
+        with self.assertRaises(RefundGatewayError):
+            execute_reserved_refund(self.request_by(), refund_id=row.pk)
+
+        row.refresh_from_db()
+        self.assertEqual(row.claim_token, "theirs")
+
     def test_an_attempt_the_listing_clears_is_counted(self):
         self.reconcile_row(self.captured_order())
         out = StringIO()
@@ -730,6 +821,22 @@ class StaffMailTests(_Base):
         self.move_clock(timedelta(days=30))
         self.sweep()
         self.assertEqual(len(self.staff_mail()), 3, "never again for that attempt")
+
+    def test_a_held_refund_that_was_never_sent_is_not_mailed(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        Refund.objects.filter(pk=row.pk).update(
+            status="pending",
+            failure_code=None,
+            gateway_attempted_at=None,
+            idempotency_key=f"held-capture-{order.pk}-{order.razorpay_payment_id}",
+            created_at=timezone.now() - timedelta(hours=1),
+            reserved_until=timezone.now() + timedelta(minutes=5),
+        )
+
+        self.sweep()
+
+        self.assertEqual(self.staff_mail(), [])
 
     def test_an_attempt_verified_absent_is_not_mailed(self):
         row = self.reconcile_row(self.captured_order())
