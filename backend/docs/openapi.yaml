@@ -9,11 +9,13 @@ info:
 
     - Shoppers: `account/storefront/login/`. Staff: `account/login/`. Send the token as `Authorization: Bearer <access>`.
     - Integrations: `Authorization: Api-Key <key>`, on operations that list it.
-    - Guests: carts use cookies, so send `X-CSRFToken` on writes; guest orders use `X-Guest-Order-Token`.
+    - Guests: carts use cookies, so on writes send `X-CSRFToken` with the value of the `csrftoken` cookie; guest orders use `X-Guest-Order-Token`.
 
-    **Idempotency-Key**: send a new value for each action, and reuse it only to retry that action.
+    **Idempotency-Key**: checkout and refunds require it. Staff order, product and stock writes accept it, and API keys must send it there; other operations ignore it. Use a new value for each action, and reuse it only to retry that action.
 
-    **Errors** are always `{error, code, details}`. Money is a decimal string; only the payment gateway uses minor units.
+    **Errors** are `{error, code, details}`; carrier webhooks answer with no body.
+
+    **Money** is usually a decimal string. Refund responses and `amount_in_rupees` are JSON numbers, and the payment `amount` and gateway events use minor units.
 paths:
   /api/v1/account/account/erase/:
     post:
@@ -429,8 +431,8 @@ paths:
     post:
       operationId: account_login_create
       description: Returns an access token and sets the refresh token as an HttpOnly
-        cookie. Roles with two-factor authentication must also send `totp`, unless
-        this device is trusted.
+        cookie. Two-factor roles also send `totp`, unless this device is trusted;
+        enrol first at `account/mfa/setup/`.
       summary: Sign in a staff member
       tags:
       - 'Admin: Sign-in'
@@ -571,8 +573,9 @@ paths:
   /api/v1/account/mfa/disable/:
     post:
       operationId: account_mfa_disable_create
-      description: Disables two-factor authentication for the signed-in staff member.
-        It needs a current authenticator code, not just a session.
+      description: Turns two-factor off and needs a current `code`. Your role still
+        requires it, so set it up again before signing out, or your next sign-in is
+        refused.
       summary: Turn off two-factor
       tags:
       - 'Admin: Sign-in'
@@ -612,13 +615,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Your role does not use two-factor authentication.
+          description: Sign in as staff whose role uses two-factor authentication.
   /api/v1/account/mfa/setup/:
     post:
       operationId: account_mfa_setup_create
-      description: Returns a new authenticator secret and QR code, and two-factor
-        stays off until you confirm it. Staff without a device yet may send username
-        and password instead of a token.
+      description: Returns a new authenticator secret and QR code. If two-factor is
+        on, send `code`; it is then off until you confirm. Without a device, non-superusers
+        may send `username` and `password` instead of a token.
       summary: Start two-factor setup
       tags:
       - 'Admin: Sign-in'
@@ -653,19 +656,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: ''
+          description: Send a current `code` to replace the active device.
         '401':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: ''
+          description: Check the credentials or token.
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: ''
+          description: This account cannot set up this way; see `error`.
   /api/v1/account/mfa/status/:
     get:
       operationId: account_mfa_status_retrieve
@@ -688,7 +691,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Your role does not use two-factor authentication.
+          description: Sign in as staff whose role uses two-factor authentication.
   /api/v1/account/mfa/trust/:
     post:
       operationId: account_mfa_trust_create
@@ -733,7 +736,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Your role does not use two-factor authentication.
+          description: Sign in as staff whose role uses two-factor authentication.
   /api/v1/account/password-reset/:
     post:
       operationId: account_password_reset_create
@@ -777,7 +780,7 @@ paths:
     post:
       operationId: account_password_reset_confirm_create
       description: Completes a reset with the `uid` and `token` from the email. Success
-        signs the account out of all other sessions.
+        revokes all refresh tokens; access tokens already issued work until they expire.
       summary: Set a new password
       tags:
       - 'Store: Account'
@@ -862,7 +865,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: An access challenge is required and was missing or expired.
+          description: Send a fresh `challenge` signed by your store's front end.
         '503':
           content:
             application/json:
@@ -912,7 +915,7 @@ paths:
     post:
       operationId: account_storefront_login_create
       description: Returns an access token and sets the refresh token as an HttpOnly
-        cookie. Staff accounts are refused here and must use `account/login/`.
+        cookie. Staff whose role requires two-factor are refused and must use `account/login/`.
       summary: Sign in a shopper
       tags:
       - 'Store: Account'
@@ -982,8 +985,9 @@ paths:
   /api/v1/account/username-available/:
     get:
       operationId: account_username_available_retrieve
-      description: Says whether a username is free. It needs a fresh single-use `challenge`
-        token, so without one every call is refused.
+      description: Says whether a username is free. It needs a single-use `challenge`
+        token signed by your store's front end; this API does not issue one. Without
+        a valid token the call is refused.
       summary: Check a username
       parameters:
       - in: query
@@ -1129,7 +1133,8 @@ paths:
     get:
       operationId: admin_health_retrieve
       description: Returns detailed health of the store's services; needs the reports
-        permission. Use the public `/health/` for uptime probes.
+        permission. For uptime probes use the public `/health/` at the site root,
+        outside `/api/v1/`.
       summary: Check service health
       tags:
       - 'Admin: Operations'
@@ -1486,8 +1491,9 @@ paths:
   /api/v1/admin/orders/{order_id}/cancel/:
     post:
       operationId: admin_orders_cancel_create
-      description: Cancels an unpaid order and releases its stock. Paid orders must
-        be refunded instead, and cancelling twice is harmless.
+      description: Cancels an unpaid order and releases its stock; paid orders must
+        be refunded instead. Cancelling twice is harmless, and API keys must send
+        an Idempotency-Key.
       summary: Cancel an order
       parameters:
       - in: header
@@ -1547,8 +1553,9 @@ paths:
   /api/v1/admin/orders/{order_id}/fulfill/:
     post:
       operationId: admin_orders_fulfill_create
-      description: 'Moves an order one step: confirmed, shipped, then delivered. Each
-        call advances again, so never retry without an Idempotency-Key.'
+      description: 'Moves an order one step: confirmed, shipped, delivered. Send `to_status`
+        (required with an API key) so a repeat is refused instead of advancing again.
+        Without it, send an Idempotency-Key and reuse it to retry.'
       summary: Advance an order's fulfilment
       parameters:
       - in: header
@@ -1586,7 +1593,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: API keys must send a valid Idempotency-Key.
+          description: Check `to_status` and Idempotency-Key; API keys need both.
         '401':
           content:
             application/json:
@@ -1610,12 +1617,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: The order cannot advance yet; see `error` and `details`.
+          description: Not the next step, or not ready to advance; see `error`.
   /api/v1/admin/orders/{order_id}/refund/:
     post:
       operationId: admin_orders_refund_create
-      description: Refunds all or part of a paid order; finance and admin roles only.
-        Always retry with the same Idempotency-Key, so money is never sent twice.
+      description: Refunds a paid order; finance and admin roles only. Omit `amount`
+        to refund the whole remaining balance. Retry with the same Idempotency-Key,
+        so money is never sent twice.
       summary: Refund an order
       parameters:
       - in: header
@@ -1671,11 +1679,11 @@ paths:
                     order_id: 501
                     status: confirmed
                     payment_status: partially_refunded
-                    refunded_total: '1499.00'
-                    refundable_remaining: '1499.00'
+                    refunded_total: 1499.0
+                    refundable_remaining: 1199.2
                     refund:
                       id: 77
-                      amount: '1499.00'
+                      amount: 1499.0
                       kind: partial
                       status: processed
                       reason: Damaged item
@@ -1688,7 +1696,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Send a valid Idempotency-Key, reason and amount.
+          description: Check the key, reason and amount; cash on delivery cannot refund.
         '401':
           content:
             application/json:
@@ -1712,7 +1720,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: The refund was refused; see `error`.
+          description: Refused, in progress or unresolved; see `error`. Do not switch
+            keys while a refund may be pending.
         '502':
           content:
             application/json:
@@ -1722,8 +1731,9 @@ paths:
   /api/v1/admin/products/bulk-price/:
     post:
       operationId: admin_products_bulk_price_create
-      description: Updates many product prices at once; staff only. One bad item rejects
-        the whole batch, and each product must have exactly one active variant.
+      description: Updates many prices at once; needs product write access. One bad
+        item rejects the whole batch, and each product must have exactly one active
+        variant.
       summary: Set prices in bulk
       parameters:
       - in: header
@@ -1878,8 +1888,7 @@ paths:
   /api/v1/schema/:
     get:
       operationId: schema_retrieve
-      description: Returns this OpenAPI document to staff. It only lists what your
-        account may use.
+      description: Returns this OpenAPI document to staff.
       summary: Download this API schema
       parameters:
       - in: query
@@ -2077,7 +2086,8 @@ paths:
     post:
       operationId: store_cart_create
       description: Adds a product to the caller's cart, increasing the quantity if
-        it is already there. Guests using cookies must send `X-CSRFToken`.
+        it is already there. Guests must send `X-CSRFToken`, the value of the `csrftoken`
+        cookie.
       summary: Add to cart
       tags:
       - 'Store: Cart'
@@ -2844,7 +2854,8 @@ paths:
                   guest_email: asha@example.com
                   shipping_method: standard
                   payment_method: prepaid
-                  expected_total: '2998.00'
+                  coupon_code: EXAMPLE10
+                  expected_total: '2698.20'
           application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/CheckoutRequest'
@@ -2931,7 +2942,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Total, stock or key conflict. Reload the cart and confirm again.
+          description: Reload the cart and confirm again. For `idempotency_key_conflict`,
+            send a new key.
         '503':
           content:
             application/json:
@@ -3127,7 +3139,7 @@ paths:
                     id: 501
                     order_number: ORD-2026-0A1B2C3D
                     user: 12
-                    guest_email: asha@example.com
+                    guest_email: ''
                     full_name: Asha Example
                     phone: '9000000000'
                     address: 12 Example Street
@@ -3406,7 +3418,7 @@ paths:
                     id: 501
                     order_number: ORD-2026-0A1B2C3D
                     user: 12
-                    guest_email: asha@example.com
+                    guest_email: ''
                     full_name: Asha Example
                     phone: '9000000000'
                     address: 12 Example Street
@@ -3493,8 +3505,10 @@ paths:
   /api/v1/store/orders/payment/:
     post:
       operationId: store_orders_payment_create
-      description: Creates the gateway payment for a pending order; the owner or the
-        guest token holder may call it. `amount` is in minor units, such as paise.
+      description: Creates the gateway payment for a pending order, for its owner
+        or guest token holder. Open Razorpay Checkout with `key_id` and `razorpay_order_id`
+        to get the signature for verification. `amount` is in minor units, such as
+        paise.
       summary: Start a payment
       parameters:
       - in: header
@@ -3535,8 +3549,8 @@ paths:
                   value:
                     order_id: 501
                     razorpay_order_id: order_EXAMPLE123
-                    amount: 299800
-                    amount_in_rupees: '2998.00'
+                    amount: 269820
+                    amount_in_rupees: 2698.2
                     currency: INR
                     key_id: rzp_test_example
           description: ''
@@ -3557,7 +3571,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Coupon no longer valid, or payment still being created. Retry.
+          description: Retry if the payment is still being created; else see `error`.
         '503':
           content:
             application/json:
@@ -3725,7 +3739,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: No such order for this caller. Check the id and credentials.
+          description: No such order for this shopper. Check `order_number`.
         '409':
           content:
             application/json:
@@ -3869,8 +3883,8 @@ paths:
           description: A filter value is invalid; see `error`.
     post:
       operationId: store_products_create
-      description: Adds a product with at least one variant; staff only. Send JSON,
-        then add a photo with a multipart PATCH.
+      description: Adds a product with at least one variant; needs product write access.
+        Send JSON, then add a photo with a multipart PATCH.
       summary: Create a product
       parameters:
       - in: header
@@ -4018,8 +4032,8 @@ paths:
           description: No such product on sale.
     put:
       operationId: store_products_update
-      description: Overwrites a product; staff only. Sending `variants` replaces the
-        whole set.
+      description: Overwrites a product; needs product write access. Sending `variants`
+        replaces the whole set.
       summary: Replace a product
       parameters:
       - in: header
@@ -4127,8 +4141,8 @@ paths:
           description: That Idempotency-Key was used for a different request.
     patch:
       operationId: store_products_partial_update
-      description: Changes only the fields you send; staff only. Sending `variants`
-        still replaces the whole set.
+      description: Changes only the fields you send; needs product write access. Sending
+        `variants` still replaces the whole set.
       summary: Edit a product
       parameters:
       - in: header
@@ -4229,8 +4243,8 @@ paths:
           description: That Idempotency-Key was used for a different request.
     delete:
       operationId: store_products_destroy
-      description: Permanently removes a product; staff only. Products with stock
-        history cannot be deleted, so take them off sale instead.
+      description: Permanently removes a product; needs product write access. Products
+        with stock history cannot be deleted, so take them off sale instead.
       summary: Delete a product
       parameters:
       - in: header
@@ -4281,7 +4295,7 @@ paths:
     post:
       operationId: store_products_restock_notifications_create
       description: Emails the shopper when a sold-out product returns. Guests send
-        `email` and always get 202.
+        `email` and get 202 for any sold-out product on sale.
       summary: Ask for a restock alert
       parameters:
       - in: path
@@ -4603,8 +4617,8 @@ paths:
     post:
       operationId: store_shipping_webhooks_delhivery_create
       description: 'Delhivery calls this with tracking events, authenticated by its
-        token header. Responses have no body: 403 bad token, 404 unknown parcel, 400
-        unreadable event.'
+        token header. Responses have no body: 403 bad token, 400 unreadable event,
+        404 unknown parcel or carrier not enabled.'
       summary: Receive Delhivery updates
       parameters:
       - in: header
@@ -4650,8 +4664,8 @@ paths:
     post:
       operationId: store_shipping_webhooks_shiprocket_create
       description: 'Shiprocket calls this with tracking events, authenticated by its
-        token header. Responses have no body: 403 bad token, 404 unknown parcel, 400
-        unreadable event.'
+        token header. Responses have no body: 403 bad token, 400 unreadable event,
+        404 unknown parcel or carrier not enabled.'
       summary: Receive Shiprocket updates
       parameters:
       - in: header
@@ -4694,8 +4708,9 @@ paths:
   /api/v1/webhooks/razorpay/:
     post:
       operationId: webhooks_razorpay_create
-      description: Razorpay calls this with a signed payment event. It answers 200
-        for every recorded delivery, including ones it does not apply.
+      description: Razorpay calls this with a signed payment event, and gets 200 for
+        recorded deliveries, even ones not applied. A recent capture whose order is
+        not yet known gets 503, so it is sent again.
       summary: Receive Razorpay events
       parameters:
       - in: header
@@ -4727,7 +4742,7 @@ paths:
                       entity:
                         id: pay_EXAMPLE123
                         order_id: order_EXAMPLE123
-                        amount: 299800
+                        amount: 269820
                         currency: INR
           application/x-www-form-urlencoded:
             schema:
@@ -4747,7 +4762,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Rejected for good; do not resend.
+          description: Bad signature or malformed event; nothing was applied.
         '503':
           content:
             application/json:
@@ -4860,13 +4875,19 @@ components:
         payment_status:
           $ref: '#/components/schemas/PaymentStatusEnum'
         refunded_total:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          type: number
+          format: double
+          maximum: 100000000
+          minimum: -100000000
+          exclusiveMaximum: true
+          exclusiveMinimum: true
         refundable_remaining:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          type: number
+          format: double
+          maximum: 100000000
+          minimum: -100000000
+          exclusiveMaximum: true
+          exclusiveMinimum: true
         refund:
           $ref: '#/components/schemas/AdminRefundRow'
       required:
@@ -4898,9 +4919,12 @@ components:
         id:
           type: integer
         amount:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          type: number
+          format: double
+          maximum: 100000000
+          minimum: -100000000
+          exclusiveMaximum: true
+          exclusiveMinimum: true
         kind:
           $ref: '#/components/schemas/RefundKindEnum'
         status:
@@ -5220,9 +5244,12 @@ components:
           type: integer
           description: Provider amount in the currency's minor units.
         amount_in_rupees:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          type: number
+          format: double
+          maximum: 100000000
+          minimum: -100000000
+          exclusiveMaximum: true
+          exclusiveMinimum: true
         currency:
           type: string
         key_id:
@@ -5336,7 +5363,8 @@ components:
             is the browser source.
     MFATokenObtainPair:
       type: object
-      description: Staff sign-in. Roles with two-factor authentication must send `totp`.
+      description: Staff sign-in. Two-factor roles send `totp` unless the device is
+        trusted.
       properties:
         totp:
           type: string

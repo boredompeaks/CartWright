@@ -52,5 +52,5 @@ def operation(
 schema = operation(
     ADMIN_OPERATIONS,
     "Download this API schema",
-    "Returns this OpenAPI document to staff. It only lists what your account may use.",
+    "Returns this OpenAPI document to staff.",
 )

@@ -19,7 +19,7 @@ _CODE = {"code": "123456"}
 _THROTTLED = "Too many attempts. Wait for the `Retry-After` time."
 _MAIL_DOWN = "The email could not be sent. Try again later."
 _SIGNED_OUT = "Send a valid access token."
-_NOT_STAFF = "Your role does not use two-factor authentication."
+_NOT_STAFF = "Sign in as staff whose role uses two-factor authentication."
 
 register = operation(
     STORE_ACCOUNT,
@@ -33,7 +33,7 @@ register = operation(
     },
     errors={
         400: "Fix the fields listed in `details`.",
-        403: "An access challenge is required and was missing or expired.",
+        403: "Send a fresh `challenge` signed by your store's front end.",
         503: "The account exists but the email failed. Call resend-verification.",
     },
 )
@@ -72,8 +72,8 @@ request_password_reset = operation(
 reset_password = operation(
     STORE_ACCOUNT,
     "Set a new password",
-    "Completes a reset with the `uid` and `token` from the email. Success signs "
-    "the account out of all other sessions.",
+    "Completes a reset with the `uid` and `token` from the email. Success revokes "
+    "all refresh tokens; access tokens already issued work until they expire.",
     sends={
         "uid": "MTI",
         "token": "example-reset-token",
@@ -84,15 +84,17 @@ reset_password = operation(
 username_available = operation(
     STORE_ACCOUNT,
     "Check a username",
-    "Says whether a username is free. It needs a fresh single-use `challenge` "
-    "token, so without one every call is refused.",
+    "Says whether a username is free. It needs a single-use `challenge` token "
+    "signed by your store's front end; this API does not issue one. Without a "
+    "valid token the call is refused.",
     errors={403: "Get a new challenge token; each one works once."},
 )
 storefront_login = operation(
     STORE_ACCOUNT,
     "Sign in a shopper",
     "Returns an access token and sets the refresh token as an HttpOnly cookie. "
-    "Staff accounts are refused here and must use `account/login/`.",
+    "Staff whose role requires two-factor are refused and must use "
+    "`account/login/`.",
     sends={"username": "asha_example", "password": "correct-horse-battery-example"},
     returns=_ACCESS,
 )
@@ -100,8 +102,8 @@ login = operation(
     ADMIN_SIGN_IN,
     "Sign in a staff member",
     "Returns an access token and sets the refresh token as an HttpOnly cookie. "
-    "Roles with two-factor authentication must also send `totp`, unless this "
-    "device is trusted.",
+    "Two-factor roles also send `totp`, unless this device is trusted; enrol "
+    "first at `account/mfa/setup/`.",
     sends={
         "username": "staff_example",
         "password": "correct-horse-battery-example",
@@ -207,10 +209,15 @@ mfa_status = operation(
 mfa_setup = operation(
     ADMIN_SIGN_IN,
     "Start two-factor setup",
-    "Returns a new authenticator secret and QR code, and two-factor stays off "
-    "until you confirm it. Staff without a device yet may send username and "
-    "password instead of a token.",
+    "Returns a new authenticator secret and QR code. If two-factor is on, send "
+    "`code`; it is then off until you confirm. Without a device, non-superusers "
+    "may send `username` and `password` instead of a token.",
     sends={"username": "staff_example", "password": "correct-horse-battery-example"},
+    errors={
+        400: "Send a current `code` to replace the active device.",
+        401: "Check the credentials or token.",
+        403: "This account cannot set up this way; see `error`.",
+    },
 )
 mfa_confirm = operation(
     ADMIN_SIGN_IN,
@@ -222,8 +229,9 @@ mfa_confirm = operation(
 mfa_disable = operation(
     ADMIN_SIGN_IN,
     "Turn off two-factor",
-    "Disables two-factor authentication for the signed-in staff member. It "
-    "needs a current authenticator code, not just a session.",
+    "Turns two-factor off and needs a current `code`. Your role still requires "
+    "it, so set it up again before signing out, or your next sign-in is "
+    "refused.",
     sends=_CODE,
     errors={400: "The code is wrong, or two-factor is already off.", 403: _NOT_STAFF},
 )

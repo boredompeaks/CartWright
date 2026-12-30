@@ -86,7 +86,7 @@ class RegisterSerializer(serializers.ModelSerializer):
 
 
 class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Staff sign-in. Roles with two-factor authentication must send `totp`."""
+    """Staff sign-in. Two-factor roles send `totp` unless the device is trusted."""
 
     # The TOTP check runs after the password, so a failure is audited and mints no
     # tokens. A required user with no confirmed device is blocked.

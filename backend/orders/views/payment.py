@@ -693,7 +693,9 @@ _CREATE_PAYMENT_RESPONSE = inline_serializer(
         "amount": serializers.IntegerField(
             help_text="Provider amount in the currency's minor units."
         ),
-        "amount_in_rupees": serializers.DecimalField(max_digits=10, decimal_places=2),
+        "amount_in_rupees": serializers.DecimalField(
+            max_digits=10, decimal_places=2, coerce_to_string=False
+        ),
         "currency": serializers.CharField(),
         "key_id": serializers.CharField(allow_null=True),
     },

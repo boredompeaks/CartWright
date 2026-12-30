@@ -988,10 +988,17 @@ class S12AnnotationContractTests(SimpleTestCase):
     def test_create_payment_amount_is_minor_units_int(self):
         response = self.schemas["CreatePaymentResponse"]
         self.assertEqual(response["properties"]["amount"]["type"], "integer")
-        self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "string")
-        self.assertEqual(
-            response["properties"]["amount_in_rupees"]["format"], "decimal"
-        )
+        self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "number")
+
+    def test_refund_receipt_money_is_published_as_numbers(self):
+        receipt = self.schemas["AdminRefundReceipt"]["properties"]
+        row = self.schemas["AdminRefundRow"]["properties"]
+        for field in (
+            receipt["refunded_total"],
+            receipt["refundable_remaining"],
+            row["amount"],
+        ):
+            self.assertEqual(field["type"], "number")
 
     def test_checkout_requires_the_six_shipping_fields(self):
         op = self._op("/api/v1/store/orders/checkout/", "post")
@@ -1305,6 +1312,7 @@ class S12ReleaseAssetTests(SimpleTestCase):
 # Ids that only mean something inside this repository.
 INTERNAL_ID = re.compile(
     r"\bR-\d|\bSPEC-|\bPR-?\d|\bT-20\d\d|#\d|\btask:|\[\d+\.\d+\]|\bspec \d|``|:func:"
+    r"|\b[A-Z]-?\d{1,3}\b|\b(?:AUD|SC)-\d|\bPRISTINE-"
 )
 DESCRIPTION_WORDS = 60
 # Operations an integrator meets first: each shows what a success looks like.
@@ -1407,6 +1415,14 @@ class OpenApiReadabilityTests(SimpleTestCase):
                 self.assertTrue(operation.get("description"), "no description")
                 self.assertEqual(len(operation.get("tags", [])), 1)
                 self.assertIn(operation["tags"][0], tags)
+
+    def test_internal_id_pattern_spares_ordinary_text(self):
+        for text in ("AUD-025", "see F8.", "B04", "(S10)", "SC-3.6", "Q-S3"):
+            with self.subTest(text):
+                self.assertIsNotNone(INTERNAL_ID.search(text))
+        for text in ("/api/v1/", "HMAC-SHA256", "UTF-8", "AUD 25", "a 503", "50 ml"):
+            with self.subTest(text):
+                self.assertIsNone(INTERNAL_ID.search(text))
 
     def test_text_is_short_and_free_of_internal_ids(self):
         for where, text in self._texts(self.document):

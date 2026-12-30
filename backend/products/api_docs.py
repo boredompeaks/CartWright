@@ -70,8 +70,8 @@ list_products = operation(
 create_product = operation(
     ADMIN_CATALOGUE,
     "Create a product",
-    "Adds a product with at least one variant; staff only. Send JSON, then add "
-    "a photo with a multipart PATCH.",
+    "Adds a product with at least one variant; needs product write access. Send "
+    "JSON, then add a photo with a multipart PATCH.",
     sends=_NEW_PRODUCT,
     returns=EXAMPLE_PRODUCT,
     status=201,
@@ -98,7 +98,8 @@ _UPDATE_ERRORS = {
 replace_product = operation(
     ADMIN_CATALOGUE,
     "Replace a product",
-    "Overwrites a product; staff only. Sending `variants` replaces the whole set.",
+    "Overwrites a product; needs product write access. Sending `variants` "
+    "replaces the whole set.",
     sends=_NEW_PRODUCT,
     returns=EXAMPLE_PRODUCT,
     errors=_UPDATE_ERRORS,
@@ -106,8 +107,8 @@ replace_product = operation(
 update_product = operation(
     ADMIN_CATALOGUE,
     "Edit a product",
-    "Changes only the fields you send; staff only. Sending `variants` still "
-    "replaces the whole set.",
+    "Changes only the fields you send; needs product write access. Sending "
+    "`variants` still replaces the whole set.",
     sends={"description": "An updated example description."},
     returns={**EXAMPLE_PRODUCT, "description": "An updated example description."},
     errors=_UPDATE_ERRORS,
@@ -115,8 +116,8 @@ update_product = operation(
 delete_product = operation(
     ADMIN_CATALOGUE,
     "Delete a product",
-    "Permanently removes a product; staff only. Products with stock history "
-    "cannot be deleted, so take them off sale instead.",
+    "Permanently removes a product; needs product write access. Products with "
+    "stock history cannot be deleted, so take them off sale instead.",
     errors={
         404: _NO_PRODUCT,
         409: "The product has stock history, or the Idempotency-Key was reused.",
@@ -148,8 +149,9 @@ inventory_adjust = operation(
 bulk_price = operation(
     ADMIN_CATALOGUE,
     "Set prices in bulk",
-    "Updates many product prices at once; staff only. One bad item rejects the "
-    "whole batch, and each product must have exactly one active variant.",
+    "Updates many prices at once; needs product write access. One bad item "
+    "rejects the whole batch, and each product must have exactly one active "
+    "variant.",
     sends={"items": [{"product_id": 7, "price": "1599.00"}]},
     returns={"updated": [{"product_id": 7, "price": "1599.00"}]},
     errors={
@@ -188,7 +190,7 @@ restock_subscribe = operation(
     STORE_CATALOGUE,
     "Ask for a restock alert",
     "Emails the shopper when a sold-out product returns. Guests send `email` "
-    "and always get 202.",
+    "and get 202 for any sold-out product on sale.",
     sends={"email": "asha@example.com"},
     errors={
         400: "The product is in stock already.",

@@ -7,7 +7,8 @@ health_detail = operation(
     ADMIN_OPERATIONS,
     "Check service health",
     "Returns detailed health of the store's services; needs the reports "
-    "permission. Use the public `/health/` for uptime probes.",
+    "permission. For uptime probes use the public `/health/` at the site root, "
+    "outside `/api/v1/`.",
     errors={
         401: "Send a staff token or API key.",
         403: "Your role or key lacks the reports permission.",

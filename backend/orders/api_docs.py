@@ -111,35 +111,39 @@ checkout = operation(
         "guest_email": "asha@example.com",
         "shipping_method": "standard",
         "payment_method": "prepaid",
-        "expected_total": "2998.00",
+        "coupon_code": "EXAMPLE10",
+        "expected_total": "2698.20",
     },
     returns=_PLACED_GUEST_ORDER,
     status=201,
     errors={
         400: "Fix the input or cart; `error` says what is wrong.",
         404: "No cart to check out.",
-        409: "Total, stock or key conflict. Reload the cart and confirm again.",
+        409: "Reload the cart and confirm again. For "
+        "`idempotency_key_conflict`, send a new key.",
         503: _MAINTENANCE,
     },
 )
 create_payment = operation(
     STORE_CHECKOUT,
     "Start a payment",
-    "Creates the gateway payment for a pending order; the owner or the guest "
-    "token holder may call it. `amount` is in minor units, such as paise.",
+    "Creates the gateway payment for a pending order, for its owner or guest "
+    "token holder. Open Razorpay Checkout with `key_id` and `razorpay_order_id` "
+    "to get the signature for verification. `amount` is in minor units, such as "
+    "paise.",
     sends={"order_id": 501},
     returns={
         "order_id": 501,
         "razorpay_order_id": "order_EXAMPLE123",
-        "amount": 299800,
-        "amount_in_rupees": "2998.00",
+        "amount": 269820,
+        "amount_in_rupees": 2698.2,
         "currency": "INR",
         "key_id": "rzp_test_example",
     },
     errors={
         400: "This order cannot be paid online; see `error`.",
         404: _NO_ORDER,
-        409: "Coupon no longer valid, or payment still being created. Retry.",
+        409: "Retry if the payment is still being created; else see `error`.",
         503: "Payments are unavailable. Retry later.",
     },
 )
@@ -226,7 +230,7 @@ guest_claim_account = operation(
     "Move a guest order to my account",
     "Attaches a guest order to the signed-in shopper, using its guest token. "
     "The token stops working afterwards.",
-    returns={**_ORDER, "guest_email": "asha@example.com"},
+    returns=_ORDER,
     errors={401: _SIGN_IN, 404: _BAD_GUEST_TOKEN},
 )
 list_returns = operation(
@@ -249,7 +253,7 @@ create_return = operation(
     errors={
         400: "Fix the request body; see `error`.",
         401: _SIGN_IN,
-        404: _NO_ORDER,
+        404: "No such order for this shopper. Check `order_number`.",
         409: "This order cannot be returned now; see `error`.",
     },
 )
@@ -289,26 +293,29 @@ admin_order_detail = operation(
 admin_fulfil = operation(
     ADMIN_ORDERS,
     "Advance an order's fulfilment",
-    "Moves an order one step: confirmed, shipped, then delivered. Each call "
-    "advances again, so never retry without an Idempotency-Key.",
+    "Moves an order one step: confirmed, shipped, delivered. Send `to_status` "
+    "(required with an API key) so a repeat is refused instead of advancing "
+    "again. Without it, send an Idempotency-Key and reuse it to retry.",
+    sends={"to_status": "shipped"},
     returns={
         "message": "Order status advanced to shipped",
         "order_id": 501,
         "status": "shipped",
     },
     errors={
-        400: "API keys must send a valid Idempotency-Key.",
+        400: "Check `to_status` and Idempotency-Key; API keys need both.",
         401: _STAFF_SIGN_IN,
         403: _NO_PERMISSION,
         404: "No such order, or it is outside your fulfilment queue.",
-        409: "The order cannot advance yet; see `error` and `details`.",
+        409: "Not the next step, or not ready to advance; see `error`.",
     },
 )
 admin_cancel = operation(
     ADMIN_ORDERS,
     "Cancel an order",
-    "Cancels an unpaid order and releases its stock. Paid orders must be "
-    "refunded instead, and cancelling twice is harmless.",
+    "Cancels an unpaid order and releases its stock; paid orders must be "
+    "refunded instead. Cancelling twice is harmless, and API keys must send an "
+    "Idempotency-Key.",
     returns={"message": "Order cancelled", "order_id": 501, "status": "cancelled"},
     errors={
         401: _STAFF_SIGN_IN,
@@ -320,19 +327,20 @@ admin_cancel = operation(
 admin_refund = operation(
     ADMIN_ORDERS,
     "Refund an order",
-    "Refunds all or part of a paid order; finance and admin roles only. Always "
-    "retry with the same Idempotency-Key, so money is never sent twice.",
+    "Refunds a paid order; finance and admin roles only. Omit `amount` to "
+    "refund the whole remaining balance. Retry with the same Idempotency-Key, "
+    "so money is never sent twice.",
     sends={"amount": "1499.00", "reason": "Damaged item"},
     returns={
         "message": "Refund issued",
         "order_id": 501,
         "status": "confirmed",
         "payment_status": "partially_refunded",
-        "refunded_total": "1499.00",
-        "refundable_remaining": "1499.00",
+        "refunded_total": 1499.0,
+        "refundable_remaining": 1199.2,
         "refund": {
             "id": 77,
-            "amount": "1499.00",
+            "amount": 1499.0,
             "kind": "partial",
             "status": "processed",
             "reason": "Damaged item",
@@ -343,19 +351,21 @@ admin_refund = operation(
     },
     status=201,
     errors={
-        400: "Send a valid Idempotency-Key, reason and amount.",
+        400: "Check the key, reason and amount; cash on delivery cannot refund.",
         401: _STAFF_SIGN_IN,
         403: _NO_PERMISSION,
         404: "No such order.",
-        409: "The refund was refused; see `error`.",
+        409: "Refused, in progress or unresolved; see `error`. Do not switch "
+        "keys while a refund may be pending.",
         502: "Outcome unknown. Retry with the same Idempotency-Key.",
     },
 )
 razorpay_webhook = operation(
     WEBHOOKS,
     "Receive Razorpay events",
-    "Razorpay calls this with a signed payment event. It answers 200 for every "
-    "recorded delivery, including ones it does not apply.",
+    "Razorpay calls this with a signed payment event, and gets 200 for recorded "
+    "deliveries, even ones not applied. A recent capture whose order is not yet "
+    "known gets 503, so it is sent again.",
     sends={
         "entity": "event",
         "event": "payment.captured",
@@ -364,14 +374,14 @@ razorpay_webhook = operation(
                 "entity": {
                     "id": "pay_EXAMPLE123",
                     "order_id": "order_EXAMPLE123",
-                    "amount": 299800,
+                    "amount": 269820,
                     "currency": "INR",
                 }
             }
         },
     },
     errors={
-        400: "Rejected for good; do not resend.",
+        400: "Bad signature or malformed event; nothing was applied.",
         503: "Not ready. Resend later.",
     },
 )

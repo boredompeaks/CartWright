@@ -26,15 +26,15 @@ shiprocket_webhook = operation(
     WEBHOOKS,
     "Receive Shiprocket updates",
     "Shiprocket calls this with tracking events, authenticated by its token "
-    "header. Responses have no body: 403 bad token, 404 unknown parcel, 400 "
-    "unreadable event.",
+    "header. Responses have no body: 403 bad token, 400 unreadable event, 404 "
+    "unknown parcel or carrier not enabled.",
     sends=_SCAN,
 )
 delhivery_webhook = operation(
     WEBHOOKS,
     "Receive Delhivery updates",
     "Delhivery calls this with tracking events, authenticated by its token "
-    "header. Responses have no body: 403 bad token, 404 unknown parcel, 400 "
-    "unreadable event.",
+    "header. Responses have no body: 403 bad token, 400 unreadable event, 404 "
+    "unknown parcel or carrier not enabled.",
     sends={"Shipment": {"AWB": "EXAMPLE123456", "Status": {"Status": "In Transit"}}},
 )

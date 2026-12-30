@@ -33,7 +33,8 @@ add_item = operation(
     STORE_CART,
     "Add to cart",
     "Adds a product to the caller's cart, increasing the quantity if it is "
-    "already there. Guests using cookies must send `X-CSRFToken`.",
+    "already there. Guests must send `X-CSRFToken`, the value of the "
+    "`csrftoken` cookie.",
     sends={"product_id": 7, "variant_id": 12, "quantity": 2},
     returns=_CART,
     status=201,

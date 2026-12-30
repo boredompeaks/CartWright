@@ -67,6 +67,13 @@ def _refund_payload(refund):
     }
 
 
+def _number():
+    """A money field the renderer sends as a JSON number."""
+    return serializers.DecimalField(
+        max_digits=10, decimal_places=2, coerce_to_string=False
+    )
+
+
 _REFUND_REQUEST = inline_serializer(
     name="AdminRefundRequest",
     fields={
@@ -90,15 +97,13 @@ _REFUND_RECEIPT = inline_serializer(
         "order_id": serializers.IntegerField(),
         "status": enum_ref_field("OrderStatusEnum"),
         "payment_status": enum_ref_field("PaymentStatusEnum"),
-        "refunded_total": serializers.DecimalField(max_digits=10, decimal_places=2),
-        "refundable_remaining": serializers.DecimalField(
-            max_digits=10, decimal_places=2
-        ),
+        "refunded_total": _number(),
+        "refundable_remaining": _number(),
         "refund": inline_serializer(
             name="AdminRefundRow",
             fields={
                 "id": serializers.IntegerField(),
-                "amount": serializers.DecimalField(max_digits=10, decimal_places=2),
+                "amount": _number(),
                 "kind": serializers.ChoiceField(choices=Refund.Kind.choices),
                 "status": serializers.ChoiceField(choices=Refund.Status.choices),
                 "reason": serializers.CharField(),
