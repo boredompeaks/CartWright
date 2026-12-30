@@ -1,0 +1,9 @@
+Hello {{ username }},
+
+An administrator has asked you to set up multi-factor authentication for your staff account.
+
+Open {{ enroll_url }} and enter your username, your password and this enrollment token:
+
+{{ token|safe }}
+
+The token works once and expires in {{ hours }} hours. If you did not expect this, tell an administrator.

@@ -89,7 +89,7 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     """Login serializer with mandatory TOTP for the MFA population (SPEC-17-05).
 
     Users :func:`common.permissions.requires_mfa` names must send a valid
-    ``totp`` code in the login body; everyone else is unaffected. The check runs
+    TOTP or recovery code as ``totp`` in the login body; everyone else is unaffected. The check runs
     after the password is accepted, so a failure is audited as
     AUTH_LOGIN_FAILED and mints no tokens. A required user with no confirmed
     device is blocked, with the enrollment path in the message. A trusted device
@@ -99,6 +99,15 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     # Optional at the field level so non-privileged logins stay byte-compatible;
     # enforcement adds the requirement in validate().
     totp = serializers.CharField(required=False)
+
+    @classmethod
+    def get_token(cls, user):
+        # Only reaches a caller whose validate() below accepted the factor.
+        token = super().get_token(user)
+        device = TOTPDevice.active_for(user) if requires_mfa(user) else None
+        if device is not None:
+            token["mfa_device"] = device.pk
+        return token
 
     def validate(self, attrs):
         data = super().validate(attrs)
@@ -112,7 +121,7 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
                 code = attrs.get("totp")
                 if not code:
                     raise serializers.ValidationError({"totp": [MFA_CODE_REQUIRED]})
-                if device.consume_code(code) is None:
+                if device.consume_code(code, allow_recovery=True) is None:
                     raise serializers.ValidationError({"totp": [MFA_CODE_INVALID]})
         return data
 

@@ -817,7 +817,8 @@ class S12AnnotationContractTests(SimpleTestCase):
 
     Counts are the S11 file's exact shape (60 paths / 75 operations), raised
     to 62 paths / 77 operations by the two additive admin bulk endpoints, and
-    to 64 / 79 by the order invoice and credit note downloads:
+    to 64 / 79 by the order invoice and credit note downloads, and to
+    65 / 80 by MFA recovery codes:
     annotation must enrich descriptions, never add/remove an endpoint.
     """
 
@@ -830,15 +831,15 @@ class S12AnnotationContractTests(SimpleTestCase):
     def _op(self, path, method):
         return self.paths[path][method]
 
-    def test_endpoint_set_is_at_64_paths_79_operations(self):
-        self.assertEqual(len(self.paths), 64)
+    def test_endpoint_set_is_at_65_paths_80_operations(self):
+        self.assertEqual(len(self.paths), 65)
         operation_count = sum(
             1
             for path_item in self.paths.values()
             for method in path_item
             if method.lower() in HTTP_METHODS
         )
-        self.assertEqual(operation_count, 79)
+        self.assertEqual(operation_count, 80)
 
     def test_admin_bulk_price_and_stock_contracts(self):
         price = self._op("/api/v1/admin/products/bulk-price/", "post")

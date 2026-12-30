@@ -15,7 +15,7 @@ Create and revoke keys under **API keys** in the admin (`/admin/api-keys/`).
 - The key is shown once. Only a hash and the first 12 characters are kept.
 - It expires after 90 days unless you choose otherwise (at most 365).
 - Changing, resetting or disabling your password revokes all your keys, and so
-  does disabling or re-enrolling MFA, or being deactivated or losing staff
+  does disabling, resetting or re-enrolling MFA, or being deactivated or losing staff
   status. Revoked keys never come back: create new ones. (A direct database or
   bulk `update()` change sends no event: the key is refused while the account is
   ineligible, but is not revoked.)

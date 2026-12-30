@@ -1,0 +1,25 @@
+{% extends "admin/base_site.html" %}
+
+{% block title %}{{ title }} — {{ site_title }}{% endblock %}
+
+{% block content %}
+  {% if refusal %}
+    <p class="errornote">{{ refusal }}</p>
+  {% elif token %}
+    <p><strong>Enrollment token for {{ target.username }}. It is shown only once.</strong></p>
+    <p><code>{{ token }}</code></p>
+    <p>
+      {% if emailed %}It was also emailed to them.{% else %}No email was sent, so give it to them yourself.{% endif %}
+      They enter it with their username and password at <a href="{{ mfa_enroll_url }}">{{ mfa_enroll_url }}</a>.
+    </p>
+  {% else %}
+    <p>{{ warning }}</p>
+    <form method="post">
+      {% csrf_token %}
+      <div class="submit-row">
+        <input type="submit" class="default" value="{{ title }}" />
+      </div>
+    </form>
+  {% endif %}
+  <p><a href="{{ back_url }}">Back to {{ target.username }}</a></p>
+{% endblock %}

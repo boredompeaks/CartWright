@@ -71,10 +71,10 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
 
     totp = forms.CharField(
         label="Authentication code",
+        help_text="Lost your phone? Enter a recovery code.",
         required=False,
         widget=forms.TextInput(
             attrs={
-                "inputmode": "numeric",
                 "autocomplete": "one-time-code",
             }
         ),
@@ -113,6 +113,6 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
         code = cleaned_data.get("totp")
         if not code:
             raise forms.ValidationError(MFA_CODE_REQUIRED)
-        if device.consume_code(code) is None:
+        if device.consume_code(code, allow_recovery=True) is None:
             raise forms.ValidationError(MFA_CODE_INVALID)
         return cleaned_data

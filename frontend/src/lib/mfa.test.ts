@@ -12,7 +12,11 @@ import {
   MFA_SETUP_PATH,
 } from "./mfa";
 
-const CREDS = { username: " boss ", password: "S3cure-Passphrase!" };
+const CREDS = {
+  username: " boss ",
+  password: "S3cure-Passphrase!",
+  token: " issued-token ",
+};
 
 describe("enrollment steps (SPEC-20-13 reach)", () => {
   it("step 1 posts the credential proof to the setup endpoint", () => {
@@ -24,6 +28,7 @@ describe("enrollment steps (SPEC-20-13 reach)", () => {
     expect(req.body).toEqual({
       username: "boss",
       password: "S3cure-Passphrase!",
+      enrollment_token: "issued-token",
     });
   });
 
@@ -45,6 +50,7 @@ describe("enrollment steps (SPEC-20-13 reach)", () => {
     expect(req.body).toEqual({
       username: "boss",
       password: "S3cure-Passphrase!",
+      enrollment_token: "issued-token",
       code: "654321",
     });
   });

@@ -1,13 +1,8 @@
-"""``manage.py enroll_superuser_mfa <username>``: out-of-band MFA for a superuser.
+"""``manage.py enroll_superuser_mfa <username> [--reset]``: MFA for a superuser.
 
-#109 closes the password-only MFA bootstrap for the Django superuser trust
-anchor, because a staff admin who can reset a superuser's password would
-otherwise attach a device they control. A superuser therefore enrolls out of
-band: an operator with shell access runs this command, which mints an active
-device and prints its secret and provisioning URI once. Shell access can
-already create a superuser, so this adds no privilege; it is deliberately
-restricted to superuser targets so it cannot become a general enrollment
-backdoor.
+Superusers never enroll over the API, so a staff admin cannot attach a device to
+one. Shell access can already create a superuser, so this adds no privilege; it
+refuses every other account.
 """
 
 from django.contrib.auth.models import User
@@ -15,21 +10,28 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 
+from accounts.mfa_enrollment import end_access, replace_recovery_codes
 from accounts.models import TOTPDevice
 from common import totp
+from common.models import AuditEvent
+from orders.locking import lock_user
 
 
 class Command(BaseCommand):
     help = (
-        "Mint an active TOTP device for a Django superuser and print its "
-        "secret and otpauth URI once. Out-of-band enrollment for the trust "
-        "anchor (#109); refuses non-superusers and existing active devices."
+        "Enroll a Django superuser's authenticator and print the secret and "
+        "recovery codes once. --reset replaces a lost device."
     )
 
     def add_arguments(self, parser):
         parser.add_argument(
             "username",
             help="The superuser account to enroll.",
+        )
+        parser.add_argument(
+            "--reset",
+            action="store_true",
+            help="Replace a lost device; also signs the account out everywhere.",
         )
 
     def handle(self, *args, **options):
@@ -39,18 +41,23 @@ class Command(BaseCommand):
             raise CommandError(f"[enroll_superuser_mfa] no user named {username!r}.")
         if not user.is_superuser:
             raise CommandError(
-                f"[enroll_superuser_mfa] {username!r} is not a superuser; "
-                "this command only enrolls the trust anchor."
+                f"[enroll_superuser_mfa] {username!r} is not a superuser. Issue "
+                "staff an enrollment token from their user page in the admin."
             )
         with transaction.atomic():
-            # Serialize enrollment: a concurrent run waits here, then sees
-            # the active device the winner committed and refuses, instead of
-            # overwriting its secret with one the first operator never saw.
-            user = User.objects.select_for_update().get(pk=user.pk)
-            if TOTPDevice.active_for(user) is not None:
+            # A concurrent run waits here, then sees the winner's device and
+            # refuses instead of replacing a secret its operator just received.
+            user = lock_user(user)
+            if options["reset"]:
+                end_access(user)
+                AuditEvent.record(
+                    "auth.mfa_reset",
+                    detail={"target_id": user.pk, "target_username": username},
+                )
+            elif TOTPDevice.active_for(user) is not None:
                 raise CommandError(
                     f"[enroll_superuser_mfa] {username!r} already has an active "
-                    "device; refusing to replace it."
+                    "device. If it is lost, run again with --reset."
                 )
             device, _ = TOTPDevice.objects.get_or_create(user=user)
             device.secret = totp.generate_secret()
@@ -67,10 +74,10 @@ class Command(BaseCommand):
                     "trusted_until",
                 ]
             )
+            codes = replace_recovery_codes(user)
             uri = totp.otpauth_uri(device.secret, user.username)
-            # Emit inside the transaction: if stdout fails, the device write
-            # rolls back and a retry starts clean, rather than locking the
-            # superuser out with a secret the operator never received.
+            # Emit inside the transaction: if stdout fails, the write rolls back
+            # and a retry starts clean.
             self.stdout.write(
                 "[enroll_superuser_mfa] store this provisioning data now; "
                 "it is not printed again"
@@ -78,3 +85,6 @@ class Command(BaseCommand):
             self.stdout.write(f"  user: {username}")
             self.stdout.write(f"  secret: {device.secret}")
             self.stdout.write(f"  otpauth_uri: {uri}")
+            self.stdout.write("  recovery codes (each works once):")
+            for code in codes:
+                self.stdout.write(f"    {code}")

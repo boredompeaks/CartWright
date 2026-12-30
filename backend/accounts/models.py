@@ -1,3 +1,5 @@
+import hashlib
+import re
 from datetime import timedelta
 
 from django.conf import settings
@@ -20,6 +22,71 @@ from orders.locking import lock_user
 MAX_FAILED_CODES = 5
 CODE_LOCKOUT = timedelta(minutes=15)
 MFA_LOCKED_EVENT = "auth.mfa_locked"
+MFA_RECOVERY_USED_EVENT = "auth.mfa_recovery_code_used"
+
+
+def secret_digest(value):
+    # A fast hash is enough: every value stored this way is at least 80 random bits.
+    # surrogatepass: a JSON body can carry lone surrogates, which must not 500.
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class MFAEnrollmentToken(models.Model):
+    """The admin-issued proof that a staff member may enroll a device.
+
+    One row per user, so issuing a new token ends the old one.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="mfa_enrollment_token",
+    )
+    digest = models.CharField(max_length=64)
+    expires_at = models.DateTimeField()
+
+    def __str__(self):
+        return f"Enrollment token for {self.user}"
+
+    @classmethod
+    def is_live(cls, user, raw):
+        return cls.objects.filter(
+            user=user,
+            digest=secret_digest(str(raw or "").strip()),
+            expires_at__gt=timezone.now(),
+        ).exists()
+
+
+class RecoveryCode(models.Model):
+    """A single-use stand-in for the TOTP code. Spending one deletes it."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="mfa_recovery_codes",
+    )
+    digest = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "digest"], name="uniq_user_recovery_code"
+            ),
+        ]
+
+    def __str__(self):
+        return f"Recovery code for {self.user}"
+
+    @staticmethod
+    def digest_of(code):
+        """Case, spaces and dashes are forgiven: people type these by hand."""
+        return secret_digest(re.sub(r"[\s-]", "", str(code)).lower())
+
+    @classmethod
+    def spend(cls, user, code):
+        deleted, _ = cls.objects.filter(user=user, digest=cls.digest_of(code)).delete()
+        return deleted == 1
 
 
 class TOTPDevice(models.Model):
@@ -77,9 +144,11 @@ class TOTPDevice(models.Model):
             self.last_used_counter = counter
         return bool(updated)
 
-    def consume_code(self, code):
-        """The only door for a submitted code: return the matched counter, or
-        None when it is wrong, already used, or the device is locked.
+    def consume_code(self, code, allow_recovery=False):
+        """The only door for a submitted code.
+
+        None when wrong, already used, or locked; otherwise the matched TOTP
+        counter, or True for a spent recovery code.
         """
         if code is None or code == "":
             return None
@@ -101,7 +170,12 @@ class TOTPDevice(models.Model):
                 or (row.locked_until is not None and row.locked_until > now)
             ):
                 return None
-            matched = counter is not None and row.advance_watermark(counter)
+            if counter is not None:
+                matched = row.advance_watermark(counter)
+            else:
+                matched = allow_recovery and RecoveryCode.spend(user, code)
+                if matched:
+                    AuditEvent.record(MFA_RECOVERY_USED_EVENT, actor=user)
             row.failed_attempts = 0 if matched else row.failed_attempts + 1
             row.locked_until = None
             if row.failed_attempts >= MAX_FAILED_CODES:
@@ -111,6 +185,8 @@ class TOTPDevice(models.Model):
             row.save(update_fields=["failed_attempts", "locked_until"])
         if not matched:
             return None
+        if counter is None:
+            return True
         self.last_used_counter = counter
         return counter
 

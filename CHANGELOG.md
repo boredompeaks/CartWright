@@ -7,6 +7,20 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **Staff enrollment needs a token.** `mfa/setup/` and `mfa/confirm/` without a
+  signed-in session take `enrollment_token` beside the username and password. An
+  admin issues it from the staff user page. Enrolled accounts need no change.
+  Run the migration as usual.
+
+### Added
+
+- Staff onboarding and recovery: single-use recovery codes (returned by
+  `mfa/confirm/`, replaced at `mfa/recovery-codes/`), "Reset MFA" in the admin,
+  and `enroll_superuser_mfa --reset`. Already-enrolled staff can create recovery
+  codes with a current code.
+
 ## [1.0.0] - 2026-12-29
 
 The first tagged release. It adds tax and GST documents, cash on delivery, a

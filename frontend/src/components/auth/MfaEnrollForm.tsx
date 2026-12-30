@@ -16,16 +16,17 @@ import { inputClass } from "@/lib/ui";
 type Phase =
   | { kind: "credentials" }
   | { kind: "scan"; setup: MfaSetup }
-  | { kind: "enabled" };
+  | { kind: "enabled"; recoveryCodes: string[] };
 
 /**
- * Both steps prove the first factor with username+password because an
- * unenrolled account cannot hold a JWT yet. The password stays in component
- * state only; the secret is rendered once and never persisted.
+ * Both steps send username, password and the enrollment token because an
+ * unenrolled account cannot hold a JWT yet. They stay in component state only;
+ * the secret and recovery codes are rendered once and never persisted.
  */
 export default function MfaEnrollForm() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [token, setToken] = useState("");
   const [code, setCode] = useState("");
   const [phase, setPhase] = useState<Phase>({ kind: "credentials" });
   const [error, setError] = useState<string | null>(null);
@@ -53,7 +54,7 @@ export default function MfaEnrollForm() {
     e.preventDefault();
     try {
       const setup = await send<MfaSetup>(
-        enrollmentSetupRequest({ username, password }),
+        enrollmentSetupRequest({ username, password, token }),
       );
       setPhase({ kind: "scan", setup });
     } catch (err) {
@@ -69,12 +70,13 @@ export default function MfaEnrollForm() {
   const onConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await send<{ enabled: boolean }>(
-        enrollmentConfirmRequest({ username, password }, code),
+      const { recovery_codes } = await send<{ recovery_codes: string[] }>(
+        enrollmentConfirmRequest({ username, password, token }, code),
       );
-      setPhase({ kind: "enabled" });
+      setPhase({ kind: "enabled", recoveryCodes: recovery_codes });
       setCode("");
       setPassword("");
+      setToken("");
     } catch (err) {
       setError(
         message(err, "We couldn't confirm that code. Try again in a moment."),
@@ -89,6 +91,19 @@ export default function MfaEnrollForm() {
           Multi-factor authentication is on. Sign in with your username,
           password and a fresh code from your authenticator app.
         </p>
+        <div className="border border-hairline p-4 text-sm">
+          <p>
+            Save these recovery codes now; they are not shown again. If you
+            lose your phone, each one signs you in once in place of the code.
+          </p>
+          <ul className="mt-2 space-y-1">
+            {phase.recoveryCodes.map((recoveryCode) => (
+              <li key={recoveryCode}>
+                <code>{recoveryCode}</code>
+              </li>
+            ))}
+          </ul>
+        </div>
         <Link
           href="/staff/login"
           className="underline underline-offset-4 transition-colors hover:text-bronze"
@@ -177,9 +192,9 @@ export default function MfaEnrollForm() {
   return (
     <form onSubmit={onSetup} className="space-y-4" noValidate>
       <p className="text-sm text-ink-secondary">
-        Multi-factor authentication is mandatory for staff accounts. Sign in
-        with your credentials once to generate a secret, then scan it with
-        your authenticator app.
+        Multi-factor authentication is mandatory for staff accounts. Enter your
+        credentials and the enrollment token an administrator sent you, then
+        scan the code with your authenticator app.
       </p>
       <div>
         <label htmlFor="enroll-username" className="mb-1 block text-sm">
@@ -210,6 +225,22 @@ export default function MfaEnrollForm() {
         />
       </div>
 
+      <div>
+        <label htmlFor="enroll-token" className="mb-1 block text-sm">
+          Enrollment token
+        </label>
+        <input
+          id="enroll-token"
+          type="text"
+          autoComplete="off"
+          spellCheck={false}
+          value={token}
+          onChange={(e) => setToken(e.target.value)}
+          className={`${inputClass} w-full`}
+          required
+        />
+      </div>
+
       {error && (
         <p role="alert" className="text-sm text-bronze" aria-live="polite">
           {error}
@@ -218,7 +249,7 @@ export default function MfaEnrollForm() {
 
       <button
         type="submit"
-        disabled={pending || !username.trim() || !password}
+        disabled={pending || !username.trim() || !password || !token.trim()}
         className="w-full bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze disabled:opacity-60"
       >
         {pending ? "Generating…" : "Generate my setup key"}

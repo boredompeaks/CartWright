@@ -6,7 +6,9 @@ in any models module.
 
 MFA_ENROLLMENT_REQUIRED = (
     "Multi-factor authentication is mandatory for this account. "
-    "Enroll a device at /api/v1/account/mfa/setup/ before signing in."
+    "Ask an administrator for an enrollment token, then enroll on the staff "
+    "enrollment page or at /api/v1/account/mfa/setup/. Superusers: run "
+    "manage.py enroll_superuser_mfa."
 )
 MFA_CODE_REQUIRED = "Enter your authentication code."
 MFA_CODE_INVALID = "Invalid or expired authentication code."

@@ -77,7 +77,7 @@ from common.roles import (
     ROLE_SUPPORT,
     STAFF_ROLES,
 )
-from common.testing import TEST_TOTP_SECRET, ApiTestCase
+from common.testing import TEST_TOTP_SECRET, ApiTestCase, allow_enrollment
 
 PASSWORD = "S3cure-Passphrase!"
 
@@ -545,6 +545,7 @@ class MFAEnrollmentTests(ApiTestCase):
 
     def bootstrap_setup(self, username="boss", **extra):
         payload = {"username": username, "password": PASSWORD}
+        payload["enrollment_token"] = allow_enrollment(username)
         payload.update(extra)
         return self.client.post("/api/v1/account/mfa/setup/", payload, format="json")
 
@@ -553,6 +554,7 @@ class MFAEnrollmentTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": username,
+                "enrollment_token": allow_enrollment(username),
                 "password": PASSWORD,
                 "code": totp.hotp(secret, counter),
             },
@@ -698,6 +700,7 @@ class MFAEnrollmentTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "stranger",
+                "enrollment_token": allow_enrollment("stranger"),
                 "password": PASSWORD,
                 "code": "000000",
             },
@@ -799,6 +802,7 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
 
     def bootstrap(self, path, username, **extra):
         payload = {"username": username, "password": PASSWORD}
+        payload["enrollment_token"] = allow_enrollment(username)
         payload.update(extra)
         return self.client.post(path, payload, format="json")
 
@@ -1008,7 +1012,11 @@ class MFAEnrollmentReachTests(ApiTestCase):
     def test_enrollment_reach_needs_no_jwt_then_login_works(self):
         res = self.client.post(
             "/api/v1/account/mfa/setup/",
-            {"username": "boss", "password": PASSWORD},
+            {
+                "username": "boss",
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment("boss"),
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
@@ -1022,6 +1030,7 @@ class MFAEnrollmentReachTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "boss",
+                "enrollment_token": allow_enrollment("boss"),
                 "password": PASSWORD,
                 "code": totp.hotp(secret, totp.now() // totp.STEP),
             },
@@ -1077,7 +1086,11 @@ class MFAEnrollmentQrTests(ApiTestCase):
     def bootstrap_setup(self):
         return self.client.post(
             "/api/v1/account/mfa/setup/",
-            {"username": "boss", "password": PASSWORD},
+            {
+                "username": "boss",
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment("boss"),
+            },
             format="json",
         )
 
@@ -1094,6 +1107,7 @@ class MFAEnrollmentQrTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "boss",
+                "enrollment_token": allow_enrollment("boss"),
                 "password": PASSWORD,
                 "code": totp.hotp(first["secret"], totp.now() // totp.STEP),
             },
@@ -1121,6 +1135,7 @@ class MFAEnrollmentQrTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "boss",
+                "enrollment_token": allow_enrollment("boss"),
                 "password": PASSWORD,
                 "code": totp.hotp(secret, totp.now() // totp.STEP),
             },
@@ -1336,13 +1351,18 @@ class MfaTrustDeviceTests(ApiTestCase):
         newbie = make_privileged("newbie")
         res = self.client.post(
             "/api/v1/account/mfa/setup/",
-            {"username": "newbie", "password": PASSWORD},
+            {
+                "username": "newbie",
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment("newbie"),
+            },
             format="json",
         )
         self.client.post(
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "newbie",
+                "enrollment_token": allow_enrollment("newbie"),
                 "password": PASSWORD,
                 "code": totp.hotp(res.data["secret"], totp.now() // totp.STEP),
             },
@@ -2269,6 +2289,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
                         "/api/v1/account/mfa/confirm/",
                         {
                             "username": user.username,
+                            "enrollment_token": allow_enrollment(user.username),
                             "password": PASSWORD,
                             "code": code,
                         },
@@ -2286,6 +2307,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
                 "/api/v1/account/mfa/confirm/",
                 {
                     "username": user.username,
+                    "enrollment_token": allow_enrollment(user.username),
                     "password": PASSWORD,
                     "code": code,
                 },
@@ -2302,7 +2324,12 @@ class TOTPConsumeRaceTests(TransactionTestCase):
         wrong = totp.hotp(pending2.secret, race_counter + 5)
         res = client.post(
             "/api/v1/account/mfa/confirm/",
-            {"username": user2.username, "password": PASSWORD, "code": wrong},
+            {
+                "username": user2.username,
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment(user2.username),
+                "code": wrong,
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 400)
@@ -2315,6 +2342,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": user2.username,
+                "enrollment_token": allow_enrollment(user2.username),
                 "password": PASSWORD,
                 "code": totp.hotp(pending2.secret, next_counter),
             },
