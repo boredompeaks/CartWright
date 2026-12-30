@@ -37,6 +37,7 @@ from common.money import currency_exponent, is_supported_currency, quantize_mone
 # a model either; the SDK import stays inside init_sentry, so an unconfigured
 # process still never loads it.
 from common.sentry import init_sentry
+from config.api_tags import TAGS
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -1711,12 +1712,30 @@ def _repo_version():
 SPECTACULAR_SETTINGS = {
     "TITLE": "Cartwright API",
     "DESCRIPTION": (
-        "Cartwright headless commerce core -- storefront, accounts, admin "
-        "operations and the payment/carrier webhooks, under /api/v1/. "
-        "Money travels as decimal JSON values (minor units exist only at "
-        "the payment gateway). Every error response uses one envelope: "
-        "{error, code, details}."
+        "Store and staff API for Cartwright. All paths start with `/api/v1/` "
+        "on your store's host.\n\n"
+        "**Sign in**\n\n"
+        "- Shoppers: `account/storefront/login/`. Staff: `account/login/`. "
+        "Send the token as `Authorization: Bearer <access>`.\n"
+        "- Integrations: `Authorization: Api-Key <key>`, on operations that "
+        "list it. Operations name the scope a key needs; product list and "
+        "detail reads take any key, and product delete refuses keys.\n"
+        "- Guests: carts use cookies, so on writes send `X-CSRFToken` with the "
+        "value of the `csrftoken` cookie; guest orders use "
+        "`X-Guest-Order-Token`. A server-side client over HTTPS must also "
+        "send `Origin` or `Referer` with the API's own origin on those writes."
+        "\n\n"
+        "**Idempotency-Key**: checkout and refunds require it. Staff order, "
+        "product and stock writes accept it, and API keys must send it there; "
+        "other operations ignore it. Use a new value for each action, and "
+        "reuse it only to retry that action.\n\n"
+        "**Errors** are `{error, code, details}`; carrier webhooks answer with "
+        "no body.\n\n"
+        "**Money** is usually a decimal string. Refund responses and "
+        "`amount_in_rupees` are JSON numbers, and the payment `amount` and "
+        "gateway events use minor units."
     ),
+    "TAGS": TAGS,
     "VERSION": _repo_version(),
     "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
     # The schema/UIs are browser pages, so staff reach them with the Django
@@ -1734,6 +1753,8 @@ SPECTACULAR_SETTINGS = {
     "POSTPROCESSING_HOOKS": [
         "drf_spectacular.hooks.postprocess_schema_enums",
         "config.openapi.type_blank_string_alternatives",
+        "config.openapi.deprecate_aliases",
+        "config.openapi.apply_response_notes",
     ],
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",

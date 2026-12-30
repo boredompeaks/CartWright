@@ -9,6 +9,7 @@ from rest_framework.exceptions import PermissionDenied
 from common.money import quantize_money
 from common.permissions import user_has_capability
 from config.openapi import enum_ref_field
+from products.api_docs import PREVIEW_HELP
 
 from .models import (
     NON_NEGATIVE_PRICE,
@@ -59,7 +60,7 @@ class BulkPriceResponseSerializer(serializers.Serializer):
     updated = BulkPriceUpdatedSerializer(many=True)
     dry_run = serializers.BooleanField(required=False)
     preview = BulkPricePreviewSerializer(
-        many=True, required=False, help_text="Only with `dry_run`: nothing was written."
+        many=True, required=False, help_text=PREVIEW_HELP
     )
 
 
@@ -99,7 +100,7 @@ class BulkStockResponseSerializer(serializers.Serializer):
     adjusted = BulkStockAdjustedSerializer(many=True)
     dry_run = serializers.BooleanField(required=False)
     preview = BulkStockPreviewSerializer(
-        many=True, required=False, help_text="Only with `dry_run`: nothing was written."
+        many=True, required=False, help_text=PREVIEW_HELP
     )
 
 
@@ -202,7 +203,7 @@ class _ProductVariantSerializer(serializers.ModelSerializer):
 
 
 class _ProductVariantWriteSerializer(serializers.ModelSerializer):
-    """Nested variant write surface: pool image is a ProductImage primary key."""
+    """A variant to create or update. `image` is a gallery image id."""
 
     price = serializers.DecimalField(
         max_digits=10,
@@ -240,13 +241,10 @@ class _ProductVariantWriteSerializer(serializers.ModelSerializer):
 
 
 class ProductSerializer(serializers.ModelSerializer):
-    """Public product surface: an explicit whitelist instead of ``__all__``, so
-    future model columns are never auto-exposed; the field set is pinned by a
-    test.
+    """A product. `price` and `stock` come from its active variants."""
 
-    ``price`` and ``stock`` are strictly variant-derived (active variants
-    only); the legacy product columns are never a read fallback.
-    """
+    # An explicit whitelist so new model columns are never auto-exposed; the legacy
+    # product price/stock columns are never a fallback.
 
     # task: T-20261120-009
     price = serializers.SerializerMethodField()
@@ -318,12 +316,10 @@ class ProductSerializer(serializers.ModelSerializer):
 
 
 class _ProductWriteSerializer(serializers.ModelSerializer):
-    """Staff write surface: product identity, photo and variants.
+    """Product details and variants. Price and stock belong on variants."""
 
-    Strict cutover: product-level price/stock/size/weight/tax keys and any
-    unknown key are rejected with 400. Variants are required on create and
-    may be replaced on update; a create without them is never minted a default.
-    """
+    # Unknown keys are rejected with 400; a create without variants is never given a
+    # default one.
 
     _REJECTED_KEYS = frozenset(
         {"price", "stock", "size", "weight_grams", "tax_code", "hsn_code"}

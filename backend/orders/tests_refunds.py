@@ -400,6 +400,13 @@ class FullRefundTests(RefundTestBase):
         self.assertEqual(Decimal(res.data["refunded_total"]), Decimal("900.00"))
         self.assertEqual(Decimal(res.data["refundable_remaining"]), Decimal("0.00"))
         self.assertIsNotNone(order.refunded_at)
+        body = res.json()
+        for value in (
+            body["refunded_total"],
+            body["refundable_remaining"],
+            body["refund"]["amount"],
+        ):
+            self.assertIsInstance(value, float)
 
         refund = Refund.objects.get()
         self.assertEqual(refund.order_id, order.id)

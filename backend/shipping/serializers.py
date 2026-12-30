@@ -13,11 +13,7 @@ from .models import Shipment, ShipmentEvent
 
 
 class ShippingOptionSerializer(serializers.Serializer):
-    """One delivery option priced for one destination.
-
-    Read-only by construction; the response name ``method`` maps onto the
-    quote's ``method_code`` so clients only ever choose an identifier.
-    """
+    """One delivery option and its price."""
 
     method = serializers.SlugField(source="method_code")
     name = serializers.CharField(source="method_name")
@@ -29,11 +25,9 @@ class ShippingOptionSerializer(serializers.Serializer):
 
 
 class ShipmentEventSerializer(serializers.ModelSerializer):
-    """One customer-visible step of a tracking trail.
+    """One tracking step."""
 
-    Two fields only: warehouse notes and the staff actor are deliberately
-    absent from the customer contract.
-    """
+    # Warehouse notes and the staff actor are deliberately absent.
 
     status = enum_ref_field("ShipmentTrackingStatusEnum", source="to_status")
     occurred_at = serializers.DateTimeField(source="created_at")
@@ -44,12 +38,9 @@ class ShipmentEventSerializer(serializers.ModelSerializer):
 
 
 class ShipmentTrackingSerializer(serializers.ModelSerializer):
-    """What a customer is shown about one parcel.
+    """One parcel."""
 
-    Customer-appropriate by spec: no address, recipient, money or
-    ``internal_note``; the provider exposes only its code and rendered link.
-    Every field is read-only, so a client can never post a tracking number.
-    """
+    # No address, recipient, money or internal_note; all fields read-only.
 
     order_number = serializers.CharField(source="order.order_number", read_only=True)
     provider = serializers.SerializerMethodField()

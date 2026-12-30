@@ -31,7 +31,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--reset",
             action="store_true",
-            help="Replace a lost device; also signs the account out everywhere.",
+            help="Replace a lost device; also revokes API keys and ends sign-ins "
+            "(access tokens already issued work until they expire).",
         )
 
     def handle(self, *args, **options):

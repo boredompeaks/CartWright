@@ -3,15 +3,15 @@
 from drf_spectacular.utils import OpenApiParameter
 from rest_framework.exceptions import ValidationError
 
+from config.api_docs import DRY_RUN_HELP
+
 PARAMETER = "dry_run"
 DRY_RUN_PARAMETER = OpenApiParameter(
     name=PARAMETER,
     type=bool,
     location=OpenApiParameter.QUERY,
     required=False,
-    description="With `true`, validate and return current and resulting values "
-    "without changing store data. Needs no `Idempotency-Key`. Send it once; any "
-    "other query parameter is refused.",
+    description=DRY_RUN_HELP,
 )
 
 

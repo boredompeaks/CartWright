@@ -604,8 +604,12 @@ class SessionTests(OnboardingCase):
         refusal = self.post("mfa/setup", {}, mine)
 
         self.assertEqual(refusal.status_code, 403, refusal.data)
-        for way in ("refresh", "sign in again", "administrator"):
+        for way in ("refresh", "administrator", "enroll_superuser_mfa"):
             self.assertIn(way, refusal.data["error"].lower())
+        # Signing in again is not a way back: it needs an active device.
+        self.assertNotIn("sign in again", refusal.data["error"].lower())
+        again = self.post("login", self.proof(totp=self.codes[1]))
+        self.assertEqual(again.status_code, 400, again.data)
 
     def test_a_device_swap_ends_the_other_sessions_at_setup(self):
         mine, other = self.sign_in(self.codes[0]), self.sign_in(self.codes[1])
