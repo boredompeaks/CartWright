@@ -23,7 +23,7 @@ from accounts.tests_mfa_enrollment import (
     staff,
 )
 from accounts.tokens import password_reset_token_generator
-from common import totp
+from common import db_timeouts, totp
 from common.roles import ROLE_CATALOGUE, ROLE_FINANCE
 from common.testing import TEST_TOTP_SECRET
 from tests.lock_wait_support import relaxed_lock_timeout
@@ -339,7 +339,7 @@ class EnrollmentRacingSignInTests(TransactionTestCase):
         with (
             relaxed_lock_timeout(),
             mock.patch.object(mfa_enrollment, "replace_recovery_codes", paused),
-            mock.patch("common.db_timeouts.PATH_TIMEOUTS", (("/api/", (0, 0)),)),
+            mock.patch.object(db_timeouts, "PATH_TIMEOUTS", (("/api/", (0, 0)),)),
         ):
             enrollment = threading.Thread(target=enroll)
             enrollment.start()
