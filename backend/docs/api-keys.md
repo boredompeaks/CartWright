@@ -127,8 +127,8 @@ So that a preview can never turn into a write:
 
 - on those two routes, send `dry_run` once, as `true` or `false`, and no other
   query parameter;
-- every other write route a key can reach refuses `dry_run` (in any spelling)
-  with `400` "not supported here".
+- every other write route a key can reach refuses `dry_run` (in any spelling),
+  in the query or the body, with `400` "not supported here".
 
 ### Errors and limits
 
