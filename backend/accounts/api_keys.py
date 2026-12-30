@@ -23,7 +23,14 @@ from common.permissions import user_has_capability
 from common.roles import KEY_SCOPES
 from orders.locking import lock_user
 
-from .models import ApiKey, TOTPDevice
+from .mfa_messages import MFA_APP_CODE_NEEDED
+from .models import (
+    ApiKey,
+    FactorGeneration,
+    MFAEnrollmentToken,
+    RecoveryCode,
+    TOTPDevice,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +146,7 @@ def create_key(
     scopes,
     refund_limit=None,
     refund_daily_limit=None,
+    generation=None,
 ):
     """``(row, secret)`` for ``user``; the secret exists nowhere else."""
     if not 1 <= days <= MAX_LIFETIME_DAYS:
@@ -149,6 +157,8 @@ def create_key(
         # committed since this request signed in must not be outlived by a new key.
         if current.password != user.password or TOTPDevice.active_for(current) is None:
             raise KeyRefused("This account cannot create API keys.")
+        if generation is not None and generation != FactorGeneration.of(current):
+            raise CodeRefused("Your authenticator changed. Enter a code from it.")
         grant = check_grant(current, scopes, refund_limit, refund_daily_limit)
         mode = install_mode()
         token = f"cw_{mode}_{secrets.token_urlsafe(32)}"
@@ -182,12 +192,17 @@ def create_key_with_code(user, code, name, days=DEFAULT_LIFETIME_DAYS, **grant):
     """:func:`create_key` behind a fresh authenticator code, for every surface."""
     # First, so a mistake in the form does not spend the code.
     check_grant(user, **grant)
+    # Not a guess at the app code, so it must not count towards the lockout.
+    if RecoveryCode.looks_like(code):
+        raise CodeRefused(MFA_APP_CODE_NEEDED)
+    # Before the device, so a change racing this leaves the number stale.
+    generation = FactorGeneration.of(user)
     device = TOTPDevice.active_for(user)
     if device is None:
         raise KeyRefused("Set up multi-factor authentication first.")
     if device.consume_code(code) is None:
         raise CodeRefused("That code is not valid. Wait for the next one.")
-    return create_key(user, name, days, **grant)
+    return create_key(user, name, days, generation=generation, **grant)
 
 
 def visible_keys(user):
@@ -261,7 +276,7 @@ def revoke_keys_before_user_save(
     ends = not instance._state.adding and _save_ends_keys(instance, update_fields)
     instance._ends_api_keys = ends
     if ends:
-        revoke_user_keys(instance)
+        _end_issued_credentials(instance)
 
 
 def revoke_keys_after_user_save(
@@ -269,7 +284,12 @@ def revoke_keys_after_user_save(
 ) -> None:
     """Again after it, for a key created before the row lock was held."""
     if getattr(instance, "_ends_api_keys", False):
-        revoke_user_keys(instance)
+        _end_issued_credentials(instance)
+
+
+def _end_issued_credentials(user: User) -> None:
+    revoke_user_keys(user)
+    MFAEnrollmentToken.objects.filter(user=user).delete()
 
 
 def revoke_keys_before_factor_save(

@@ -19,7 +19,13 @@ _CODE = {"code": "123456"}
 _THROTTLED = "Too many attempts. Wait for the `Retry-After` time."
 _MAIL_DOWN = "The email could not be sent. Try again later."
 _SIGNED_OUT = "Send a valid access token."
-_NOT_STAFF = "Sign in as staff whose role uses two-factor authentication."
+_NOT_STAFF = "Send the access token of staff whose role uses two-factor."
+_FIRST_DEVICE = {
+    "username": "staff_example",
+    "password": "correct-horse-battery-example",
+    "enrollment_token": "example-enrollment-token",
+}
+_RECOVERY_CODES = ["0a1b2-c3d4e-5f607-18293", "4a5b6-c7d8e-9f001-12233"]
 
 register = operation(
     STORE_ACCOUNT,
@@ -72,9 +78,9 @@ request_password_reset = operation(
 reset_password = operation(
     STORE_ACCOUNT,
     "Set a new password",
-    "Completes a reset with the `uid` and `token` from the email. Success revokes "
-    "all refresh tokens and API keys; access tokens already issued work until "
-    "they expire.",
+    "Completes a reset with the `uid` and `token` from the email. Success ends "
+    "refresh tokens, admin sessions, API keys and any unused enrollment token; "
+    "access tokens already issued work until they expire.",
     sends={
         "uid": "MTI",
         "token": "example-reset-token",
@@ -103,8 +109,10 @@ login = operation(
     ADMIN_SIGN_IN,
     "Sign in a staff member",
     "Returns an access token and sets the refresh token as an HttpOnly cookie. "
-    "Two-factor roles also send `totp`, unless this device is trusted; enrol "
-    "first at `account/mfa/setup/`.",
+    "Two-factor roles also send an authenticator or recovery code as `totp`, "
+    "unless this device is trusted. For a first device, get an enrollment token "
+    "from an administrator, then call `account/mfa/setup/`; superusers enroll "
+    "on the server.",
     sends={
         "username": "staff_example",
         "password": "correct-horse-battery-example",
@@ -241,7 +249,7 @@ api_key_create = operation(
         "refund_daily_limit": "2000.00",
         "code": "123456",
     },
-    returns={"key": "cw_test_example-secret-shown-once", "api_key": _API_KEY},
+    returns={"key": "cw_test_EXAMPLE1-secret-shown-once", "api_key": _API_KEY},
     status=201,
     errors={
         400: "Fix what `error` or `details` names. Two-factor must be on, and "
@@ -267,38 +275,59 @@ mfa_status = operation(
 mfa_setup = operation(
     ADMIN_SIGN_IN,
     "Start two-factor setup",
-    "Returns a new authenticator secret and QR code. If two-factor is on, send "
-    "`code`; it is then off until you confirm, and your API keys are revoked. "
-    "Without a device, non-superusers "
-    "may send `username` and `password` instead of a token.",
-    sends={"username": "staff_example", "password": "correct-horse-battery-example"},
+    "Returns a new authenticator secret. A first device needs `username`, "
+    "`password` and the administrator's `enrollment_token`; to replace one, sign "
+    "in and send a current or recovery `code`. Replacing turns the old device "
+    "off at once and ends your API keys and other sign-ins.",
+    sends=_FIRST_DEVICE,
     errors={
-        400: "Send a current `code` to replace the active device.",
-        401: "Check the credentials or token.",
-        403: "This account cannot set up this way; see `error`.",
+        400: "Send a current or recovery `code` to replace the active device.",
+        401: "Check the username and password, or the access token.",
+        403: "See `error`. For a refused enrollment token, a client with a "
+        "refresh cookie calls `token/refresh/` first and retries.",
     },
 )
 mfa_confirm = operation(
     ADMIN_SIGN_IN,
     "Confirm two-factor setup",
-    "Turns two-factor authentication on using a code from the authenticator "
-    "app. It accepts the same credentials as setup.",
+    "Turns two-factor on with a `code` from the new authenticator; send the same "
+    "credentials as for setup, or be signed in. The response lists your recovery "
+    "codes, shown only once, and your other sign-ins end. After a 409, wait for "
+    "a new code and retry.",
+    sends={**_FIRST_DEVICE, "code": "123456"},
+    returns={"enabled": True, "recovery_codes": _RECOVERY_CODES},
+    errors={
+        400: "The code is wrong or already used, or no setup is pending.",
+        401: "Check the username and password, or the access token.",
+        403: "See `error`; it says what to do next.",
+    },
+)
+mfa_recovery_codes = operation(
+    ADMIN_SIGN_IN,
+    "Replace recovery codes",
+    "Returns new recovery codes, shown only once; the old ones stop working. "
+    "Send a current `code` from the authenticator app, not a recovery code. "
+    "After a 409, wait for a new code and retry.",
     sends=_CODE,
+    returns={"recovery_codes": _RECOVERY_CODES},
+    errors={400: "The code is wrong, or two-factor is off.", 403: _NOT_STAFF},
 )
 mfa_disable = operation(
     ADMIN_SIGN_IN,
     "Turn off two-factor",
-    "Turns two-factor off with a current `code`, and revokes your API keys. "
-    "Your role still requires it, so set it up again before signing out, or your "
-    "next sign-in is refused.",
+    "Turns two-factor off with a current app `code`, ending your API keys and "
+    "other sign-ins; after a 409, retry with a new code. To enroll again, call "
+    "`token/refresh/` with the new refresh cookie, then setup. Without that cookie "
+    "you need an enrollment token from an administrator.",
     sends=_CODE,
     errors={400: "The code is wrong, or two-factor is already off.", 403: _NOT_STAFF},
 )
 mfa_trust = operation(
     ADMIN_SIGN_IN,
     "Trust this device",
-    "Skips the sign-in code on this device for a while. It needs a new code, "
-    "and relies on the cookie set by this response.",
+    "Skips the sign-in code on this device for `trust_days` days, using a cookie "
+    "set by this response. It needs a new code from the authenticator app. "
+    "Replacing, turning off or resetting two-factor ends the trust.",
     sends=_CODE,
     errors={400: "The code is wrong, or two-factor is off.", 403: _NOT_STAFF},
 )

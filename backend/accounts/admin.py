@@ -1,4 +1,5 @@
 from django import forms
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.admin.utils import unquote
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
@@ -7,9 +8,14 @@ from django.contrib.auth.models import Group, User
 from django.core.exceptions import PermissionDenied
 from django.db.models import Count, IntegerField, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
-from django.urls import reverse
+from django.http import Http404, HttpResponseRedirect
+from django.template.response import TemplateResponse
+from django.urls import path, reverse
+from django.utils import timezone
+from django.utils.decorators import method_decorator
 from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
+from django.views.decorators.debug import sensitive_variables
 
 from backoffice.role_descriptions import (
     ROLE_DESCRIPTIONS,
@@ -23,6 +29,15 @@ from common.permissions import user_has_capability, user_may_assign_role
 from common.roles import ROLE_SUPERADMIN, STAFF_ROLES
 from orders.models import Order
 
+from .mfa_enrollment import (
+    Refused,
+    issue_token,
+    refusal_to_manage,
+    reset_mfa,
+    send_token_email,
+    storefront_enroll_url,
+)
+
 # The login form and throttle live in ``mfa_form`` so config.admin can import
 # them without this models-bearing module; re-exported for existing callers.
 from .mfa_form import (  # noqa: F401
@@ -30,7 +45,7 @@ from .mfa_form import (  # noqa: F401
     AdminLoginThrottle,
     MFAAdminAuthenticationForm,
 )
-from .models import TOTPDevice
+from .models import FactorGeneration, MFAEnrollmentToken, TOTPDevice
 
 admin.site.unregister(User)
 
@@ -41,6 +56,25 @@ ROLE_CHANGE_WARNING = (
     "adds or removes staff authority on this account. Confirm to continue."
 )
 SELF_EDIT_MESSAGE = "You can't change your own roles or permissions. Ask another admin."
+
+# Carries a new token across the redirect: signed, read once, never server-side.
+MFA_TOKEN_COOKIE = "mfa_new_token"
+
+# URL slug -> (service, button label, what the confirmation page says).
+MFA_ACTIONS = {
+    "enrollment-token": (
+        issue_token,
+        "Issue enrollment token",
+        "Any earlier token for this account stops working, and they are signed out "
+        "of older admin sessions.",
+    ),
+    "reset": (
+        reset_mfa,
+        "Reset MFA",
+        "Removes their device and recovery codes, signs them out, revokes their "
+        "API keys and issues a new enrollment token.",
+    ),
+}
 
 
 class RoleCardsWidget(forms.CheckboxSelectMultiple):
@@ -176,6 +210,7 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             "Staff roles",
             {"fields": ("account_summary", "staff_roles")},
         ),
+        ("Multi-factor authentication", {"fields": ("mfa_controls",)}),
         ("Access", {"fields": ("is_active",)}),
         (
             "Advanced (Django permissions)",
@@ -208,7 +243,7 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         # roles are never editable here, whatever your tier.
         drop = set()
         if not (self._map_grants(request, "change") and obj.is_staff):
-            drop |= {"account_summary", "staff_roles"}
+            drop |= {"account_summary", "staff_roles", "mfa_controls"}
         if self._is_self_edit(request, obj):
             drop.add("staff_roles")
             fieldsets = (
@@ -399,6 +434,7 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         readonly = tuple(super().get_readonly_fields(request, obj)) + (
             "account_summary",
             "self_edit_notice",
+            "mfa_controls",
         )
         if obj is not None and (
             not request.user.is_superuser or self._is_self_edit(request, obj)
@@ -416,6 +452,102 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     def self_edit_notice(self, obj):
         """The plain-English reason your own roles are read-only here."""
         return SELF_EDIT_MESSAGE
+
+    @admin.display(description="Status")
+    def mfa_controls(self, obj):
+        if TOTPDevice.active_for(obj) is not None:
+            state = "A device is enrolled."
+        else:
+            token = MFAEnrollmentToken.objects.filter(
+                user=obj, expires_at__gt=timezone.now()
+            ).first()
+            state = (
+                "Not enrolled; a token is waiting to be used."
+                if token
+                else "Not enrolled."
+            )
+        links = format_html_join(
+            " | ",
+            '<a href="{}">{}</a>',
+            (
+                (reverse("admin:auth_user_mfa", args=[obj.pk, action]), label)
+                for action, (_, label, _) in MFA_ACTIONS.items()
+            ),
+        )
+        return format_html("<p>{}</p><p>{}</p>", state, links)
+
+    def get_urls(self):
+        route = path(
+            "<int:object_id>/mfa/<str:action>/",
+            self.admin_site.admin_view(self.mfa_action_view),
+            name="auth_user_mfa",
+        )
+        return [route, *super().get_urls()]
+
+    @method_decorator(sensitive_variables("token"))
+    def mfa_action_view(self, request, object_id, action):
+        if not self._map_grants(request, "change") or action not in MFA_ACTIONS:
+            raise PermissionDenied
+        # get_object is queryset-filtered: a hidden account stays a 404.
+        target = self.get_object(request, str(object_id))
+        if target is None:
+            raise Http404
+        perform, label, warning = MFA_ACTIONS[action]
+        refusal = refusal_to_manage(request.user, target)
+        if request.method == "POST" and not refusal:
+            try:
+                token = perform(request.user, target, request.POST.get("generation"))
+            except Refused as refused:
+                refusal = str(refused)
+            else:
+                return self._redirect_with_token(
+                    request, token, send_token_email(target, token)
+                )
+        context = {
+            **self.admin_site.each_context(request),
+            "title": label,
+            "warning": warning,
+            "target": target,
+            "back_url": self._change_url(target),
+            "refusal": refusal,
+            "generation": FactorGeneration.of(target),
+        }
+        shown = None
+        if request.method == "GET" and not refusal:
+            shown = request.get_signed_cookie(
+                MFA_TOKEN_COOKIE, None, salt=request.path, max_age=60
+            )
+        if shown:
+            context["emailed"] = shown[0] == "1"
+            context["token"] = shown[1:]
+            context["enroll_url"] = storefront_enroll_url()
+        response = TemplateResponse(
+            request,
+            "admin/mfa_action.html",
+            context,
+            status=403 if refusal else 200,
+        )
+        if shown:
+            response.delete_cookie(
+                MFA_TOKEN_COOKIE, path=request.path, samesite="Strict"
+            )
+        return response
+
+    @sensitive_variables("token")
+    def _redirect_with_token(self, request, token, emailed):
+        """Redirect after POST, so reloading the page cannot act twice."""
+        response = HttpResponseRedirect(request.path)
+        response.set_signed_cookie(
+            MFA_TOKEN_COOKIE,
+            f"{int(emailed)}{token}",
+            salt=request.path,
+            max_age=60,
+            path=request.path,
+            httponly=True,
+            secure=settings.SESSION_COOKIE_SECURE,
+            samesite="Strict",
+        )
+        return response
 
     @admin.display(description="What this account can do")
     def account_summary(self, obj):

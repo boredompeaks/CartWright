@@ -8,6 +8,7 @@ from .views import (
     LogoutView,
     MFAConfirmView,
     MFADisableView,
+    MFARecoveryCodesView,
     MFASetupView,
     MFAStatusView,
     MFATrustDeviceView,
@@ -48,6 +49,11 @@ urlpatterns = [
     path("mfa/confirm/", MFAConfirmView.as_view(), name="mfa-confirm"),
     path("mfa/disable/", MFADisableView.as_view(), name="mfa-disable"),
     path("mfa/trust/", MFATrustDeviceView.as_view(), name="mfa-trust"),
+    path(
+        "mfa/recovery-codes/",
+        MFARecoveryCodesView.as_view(),
+        name="mfa-recovery-codes",
+    ),
     path(
         "addresses/",
         AddressViewSet.as_view({"get": "list", "post": "create"}),

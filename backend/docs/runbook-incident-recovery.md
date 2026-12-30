@@ -203,6 +203,12 @@ dj shell -c 'from accounts.models import TOTPDevice; TOTPDevice.objects.filter(u
 If the owner cannot explain the `auth.mfa_locked` event, reset their password
 first.
 
+### 3f. Lost or stolen phone
+
+Staff: "Reset MFA" on their user page in the admin. Superuser:
+`enroll_superuser_mfa <username> --reset`. Both end sessions and API keys. If the
+password may be known to someone else, change it first.
+
 ## 4. Close the incident
 
 1. `/health/` shows `status: ok`.

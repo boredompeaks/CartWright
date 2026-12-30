@@ -59,6 +59,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock, skipUnless
@@ -72,6 +73,7 @@ from jsonschema import Draft202012Validator
 
 import config.settings as config_settings
 from accounts.api_key_auth import PUBLIC, KeyScopePermission
+from accounts.api_keys import PREFIX_LENGTH
 from common.testing import ApiTestCase
 from config.openapi import only_v1_endpoints, type_blank_string_alternatives
 from config.schema_views import CachedSchemaAPIView
@@ -819,7 +821,8 @@ class S12AnnotationContractTests(SimpleTestCase):
 
     Counts are the S11 file's exact shape (60 paths / 75 operations), raised
     to 62 paths / 77 operations by the two additive admin bulk endpoints, and
-    to 64 / 79 by the order invoice and credit note downloads:
+    to 64 / 79 by the order invoice and credit note downloads, and to
+    65 / 80 by MFA recovery codes:
     annotation must enrich descriptions, never add/remove an endpoint.
     """
 
@@ -832,15 +835,15 @@ class S12AnnotationContractTests(SimpleTestCase):
     def _op(self, path, method):
         return self.paths[path][method]
 
-    def test_endpoint_set_is_at_66_paths_82_operations(self):
-        self.assertEqual(len(self.paths), 66)
+    def test_endpoint_set_is_at_67_paths_83_operations(self):
+        self.assertEqual(len(self.paths), 67)
         operation_count = sum(
             1
             for path_item in self.paths.values()
             for method in path_item
             if method.lower() in HTTP_METHODS
         )
-        self.assertEqual(operation_count, 82)
+        self.assertEqual(operation_count, 83)
 
     def test_admin_bulk_price_and_stock_contracts(self):
         price = self._op("/api/v1/admin/products/bulk-price/", "post")
@@ -1319,6 +1322,8 @@ DESCRIPTION_WORDS = 60
 # Operations an integrator meets first: each shows what a success looks like.
 RESPONSE_EXAMPLE_REQUIRED = {
     "account_login_create",
+    "account_mfa_confirm_create",
+    "account_mfa_recovery_codes_create",
     "account_storefront_login_create",
     "store_products_retrieve",
     "store_products_retrieve_2",
@@ -1476,6 +1481,20 @@ class OpenApiReadabilityTests(SimpleTestCase):
                         ),
                         "no success example",
                     )
+
+    def _example(self, path, method, status):
+        responses = self.document["paths"][path][method]["responses"]
+        content = responses[status]["content"]["application/json"]
+        return content["examples"]["Response"]["value"]
+
+    def test_the_key_examples_agree_with_each_other(self):
+        created = self._example("/api/v1/admin/keys/", "post", "201")
+        self.assertEqual(created["api_key"]["prefix"], created["key"][:PREFIX_LENGTH])
+        refund = self._example("/api/v1/admin/orders/{order_id}/refund/", "post", "201")
+        self.assertLessEqual(
+            Decimal(str(refund["refund"]["amount"])),
+            Decimal(created["api_key"]["refund_limit"]),
+        )
 
     def test_every_example_validates_against_its_own_schema(self):
         components = self.document["components"]["schemas"]

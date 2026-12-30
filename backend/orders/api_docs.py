@@ -347,17 +347,17 @@ admin_refund = operation(
     "Refunds a paid order, for finance and admin roles; only signed-in staff "
     "may omit `amount` to refund the whole balance. To retry, send the same "
     "Idempotency-Key, amount and reason. " + key_scope("refunds.create"),
-    sends={"amount": "1499.00", "reason": "Damaged item"},
+    sends={"amount": "250.00", "reason": "Damaged item"},
     returns={
         "message": "Refund issued",
         "order_id": 501,
         "status": "confirmed",
         "payment_status": "partially_refunded",
-        "refunded_total": 1499.0,
-        "refundable_remaining": 1199.2,
+        "refunded_total": 250.0,
+        "refundable_remaining": 2448.2,
         "refund": {
             "id": 77,
-            "amount": 1499.0,
+            "amount": 250.0,
             "kind": "partial",
             "status": "processed",
             "reason": "Damaged item",
@@ -376,9 +376,11 @@ admin_refund = operation(
         404: "No such order.",
         409: "Refused, over an API key's 24-hour limit, in progress or "
         "unresolved; see `error`. Do not switch to a new Idempotency-Key while "
-        "a refund may be pending.",
-        502: "Outcome unknown. Resend the same request. A 409 saying it is in "
-        "progress is then expected: check the order and retry later.",
+        "a refund may be pending; other refunds on the order can be refused "
+        "until it is resolved.",
+        502: "Outcome unknown. Resend the same request. It can answer 409 "
+        '"already in progress" for up to about 15 minutes, so keep resending a '
+        "few minutes apart, with the same Idempotency-Key.",
     },
 )
 razorpay_webhook = operation(

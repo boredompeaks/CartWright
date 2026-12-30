@@ -19,7 +19,11 @@ TAGS = [
         (STORE_CART, "The shopper's basket, signed in or guest."),
         (STORE_CHECKOUT, "Delivery quotes, placing orders and taking payment."),
         (STORE_ORDERS, "A shopper's own orders, tracking, documents and returns."),
-        (ADMIN_SIGN_IN, "Staff sign-in, two-factor authentication and API keys."),
+        (
+            ADMIN_SIGN_IN,
+            "Staff sign-in, two-factor setup and recovery, and API keys. A first "
+            "device needs an enrollment token from an administrator.",
+        ),
         (ADMIN_ORDERS, "Staff order handling and refunds."),
         (ADMIN_CATALOGUE, "Staff product, price and stock changes."),
         (ADMIN_OPERATIONS, "Service health and this document."),

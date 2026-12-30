@@ -10,11 +10,11 @@ from common.permissions import requires_mfa
 from products.serializers import ProductSerializer
 
 from . import mfa_trust
+from .mfa_messages import MFA_SIGN_IN_CODE_INVALID, MFA_SIGN_IN_CODE_REQUIRED
 from .models import (
-    MFA_CODE_INVALID,
-    MFA_CODE_REQUIRED,
     MFA_ENROLLMENT_REQUIRED,
     Address,
+    FactorGeneration,
     PendingEmailVerification,
     TOTPDevice,
     WishlistItem,
@@ -86,7 +86,8 @@ class RegisterSerializer(serializers.ModelSerializer):
 
 
 class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Staff sign-in. Two-factor roles send `totp` unless the device is trusted."""
+    """Staff sign-in. Two-factor roles send `totp`, an authenticator or recovery
+    code, unless the device is trusted."""
 
     # The TOTP check runs after the password, so a failure is audited and mints no
     # tokens. A required user with no confirmed device is blocked.
@@ -94,6 +95,14 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     # Optional at the field level so non-privileged logins stay byte-compatible;
     # enforcement adds the requirement in validate().
     totp = serializers.CharField(required=False)
+
+    @classmethod
+    def get_token(cls, user):
+        # Only reaches a caller whose validate() below accepted the factor.
+        token = super().get_token(user)
+        if requires_mfa(user):
+            token["mfa_generation"] = FactorGeneration.of(user)
+        return token
 
     def validate(self, attrs):
         data = super().validate(attrs)
@@ -106,9 +115,13 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
             ):
                 code = attrs.get("totp")
                 if not code:
-                    raise serializers.ValidationError({"totp": [MFA_CODE_REQUIRED]})
-                if device.consume_code(code) is None:
-                    raise serializers.ValidationError({"totp": [MFA_CODE_INVALID]})
+                    raise serializers.ValidationError(
+                        {"totp": [MFA_SIGN_IN_CODE_REQUIRED]}
+                    )
+                if device.consume_code(code, allow_recovery=True) is None:
+                    raise serializers.ValidationError(
+                        {"totp": [MFA_SIGN_IN_CODE_INVALID]}
+                    )
         return data
 
 

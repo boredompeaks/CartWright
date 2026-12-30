@@ -72,23 +72,71 @@ answered 503, and a payment whose browser never returns is not recorded.
 
 ### Staff second factor
 
-Superusers enrol with `enroll_superuser_mfa` (see `INSTALL.md`); the API refuses
-them. Another staff account needs "Staff status" and its role (below) first,
-then enrols itself:
+Every staff role that handles money, stock or customer data signs in with a
+password and a code from an authenticator app.
+
+**First install, in order:**
+
+1. The owner is a superuser, enrolled on the server with
+   `enroll_superuser_mfa` (see [INSTALL.md](INSTALL.md#install-the-core)).
+2. In the admin, the owner adds a user, ticks "Staff status", saves, and gives
+   them a staff role (below).
+3. On that user's page, "Multi-factor authentication", "Issue enrollment token".
+   It is emailed and shown once. It works once, for 24 hours; a new one ends the
+   old one.
+4. The staff member opens `MFA_ENROLL_URL` (the storefront's
+   `/staff/mfa/enroll`) and enters username, password and token. Without a
+   storefront:
 
 ```bash
 API=http://localhost:8000/api/v1
-CREDS='"username":"<username>","password":"<password>"'
+CREDS='"username":"<username>","password":"<password>","enrollment_token":"<token>"'
 curl -s -X POST $API/account/mfa/setup/ -H 'Content-Type: application/json' -d "{$CREDS}"
 # add "secret" from the reply to an authenticator app, then send its current code
 curl -s -X POST $API/account/mfa/confirm/ -H 'Content-Type: application/json' -d "{$CREDS,\"code\":\"<code>\"}"
 # wait for the next code; superusers start here
-curl -s -X POST $API/account/login/ -H 'Content-Type: application/json' -d "{$CREDS,\"totp\":\"<code>\"}"
+curl -s -X POST $API/account/login/ -H 'Content-Type: application/json' -d '{"username":"<username>","password":"<password>","totp":"<code>"}'
 ```
 
 The last reply carries `access`, the Bearer token for staff calls. Each code
-works once. The enrolment link on the admin sign-in page opens the storefront at
-`MFA_ENROLL_URL`, so without a storefront use these calls.
+works once.
+
+`confirm` returns eight `recovery_codes`, shown only then. Keep them: each one
+works once in `totp` at sign-in.
+
+**Lost phone, with a recovery code.** Sign in with one code, then enroll the new
+phone with another:
+
+```bash
+curl -s -X POST $API/account/login/ -c jar -H 'Content-Type: application/json' -d '{"username":"<username>","password":"<password>","totp":"<recovery code 1>"}'
+AUTH="Authorization: Bearer <access from that reply>"
+curl -s -X POST $API/account/mfa/setup/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<recovery code 2>"}'
+# add the new "secret" to the app, then send its current code
+curl -s -X POST $API/account/mfa/confirm/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
+```
+
+`setup` turns the old device off, revokes your API keys and signs out your other
+sessions; `confirm` returns eight new codes. Keeping the cookie jar keeps this
+one signed in. To see the secret again before confirming, call `token/refresh/`
+with the jar, then `setup` with the new Bearer token and no `code`.
+
+**New recovery codes** need a code from the app, not a recovery code:
+
+```bash
+curl -s -X POST $API/account/mfa/recovery-codes/ -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
+```
+
+**Lost phone, no recovery code:**
+
+- Staff: an administrator opens your user page and chooses "Reset MFA". This
+  signs you out, revokes your API keys and issues a new enrollment token. An
+  administrator cannot reset themselves, a superuser, or anyone with rights they
+  lack, and a `superadmin` role cannot issue tokens for roles it cannot grant.
+  Access tokens already issued run out within 15 minutes.
+- Superuser: `manage.py enroll_superuser_mfa <username> --reset`.
+
+A changed password, a deactivation or removing "Staff status" ends an unused
+enrollment token; issue a new one.
 
 ### Staff roles and variant stock
 
