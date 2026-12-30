@@ -32,6 +32,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from config.openapi import ERROR_ENVELOPE_REF
+from products import api_docs
 
 from .models import Product, RestockNotification
 from .notifications import preference_id_for_token
@@ -148,6 +149,10 @@ _RESTOCK_OPT_OUT = inline_serializer(
 
 
 @extend_schema_view(
+    post=api_docs.restock_subscribe,
+    delete=api_docs.restock_cancel,
+)
+@extend_schema_view(
     post=extend_schema(
         request=inline_serializer(
             name="RestockNotificationRequest",
@@ -181,7 +186,6 @@ _RESTOCK_OPT_OUT = inline_serializer(
 @throttle_classes([ScopedRateThrottle, GuestPairThrottle])
 @throttle_scope("restock")
 def restock_notification(request, slug):
-    """Customer opt-in/opt-out for one product's back-in-stock email."""
     try:
         product = Product.objects.get(slug=slug)
     except Product.DoesNotExist:
@@ -268,12 +272,15 @@ def _unsubscribe_page():
 
 
 @extend_schema_view(
+    get=api_docs.unsubscribe_page,
+    post=api_docs.unsubscribe,
+)
+@extend_schema_view(
     get=extend_schema(
         auth=[],
         responses={
             (200, "text/html"): OpenApiTypes.STR,
         },
-        description="Serves the HTML confirmation page; mutates nothing.",
     ),
     post=extend_schema(
         auth=[],
@@ -296,13 +303,8 @@ def _unsubscribe_page():
 @throttle_classes([ScopedRateThrottle])
 @throttle_scope("restock-unsubscribe")
 def restock_unsubscribe(request):
-    """Signed email-link opt-out (#241): the signature is the credential.
-
-    GET serves the confirmation page without mutating anything; POST with
-    ``preference_id`` + ``token`` in the body cancels that one opt-in. No
-    login is involved (guest rows have no account), and every failure is
-    the same 404 so the surface is not an existence oracle.
-    """
+    # The signature is the credential (guest rows have no account). Every failure is
+    # the same 404 so this is no existence oracle.
     if request.method == "GET":
         return HttpResponse(_unsubscribe_page())
     try:

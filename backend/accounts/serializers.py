@@ -86,19 +86,19 @@ class RegisterSerializer(serializers.ModelSerializer):
 
 
 class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Login serializer with mandatory TOTP for the MFA population (SPEC-17-05).
+    """Staff sign-in. Two-factor roles send `totp`, an authenticator or recovery
+    code, unless the device is trusted."""
 
-    Users :func:`common.permissions.requires_mfa` names must send a valid
-    ``totp`` code in the login body; everyone else is unaffected. The check runs
-    after the password is accepted, so a failure is audited as
-    AUTH_LOGIN_FAILED and mints no tokens. A required user with no confirmed
-    device is blocked, with the enrollment path in the message. A trusted device
-    (:func:`accounts.mfa_trust.is_trusted_device`) skips the challenge.
-    """
+    # The TOTP check runs after the password, so a failure is audited and mints no
+    # tokens. A required user with no confirmed device is blocked.
 
     # Optional at the field level so non-privileged logins stay byte-compatible;
     # enforcement adds the requirement in validate().
-    totp = serializers.CharField(required=False)
+    totp = serializers.CharField(
+        required=False,
+        help_text="Authenticator or recovery code; each works once. After 5 wrong "
+        "codes in a row, every code is refused for 15 minutes.",
+    )
 
     @classmethod
     def get_token(cls, user):
@@ -130,12 +130,10 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
 
 
 class AddressSerializer(serializers.ModelSerializer):
-    """Saved address, explicit fields and explicit caps.
+    """A saved delivery address."""
 
-    ``user`` is deliberately absent: the owner comes from the request, never from
-    the body, and the declared ``max_length`` values keep absurd values a 400
-    instead of a truncated column.
-    """
+    # `user` is deliberately absent (the owner comes from the request); max_length
+    # keeps absurd values a 400 instead of a truncated column.
 
     label = serializers.CharField(max_length=40, required=False, allow_blank=True)
     line1 = serializers.CharField(max_length=255)
@@ -164,7 +162,7 @@ class AddressSerializer(serializers.ModelSerializer):
 
 
 class WishlistItemSerializer(serializers.ModelSerializer):
-    """A wishlist entry with the product in the catalogue's own shape."""
+    """A saved product."""
 
     product = ProductSerializer(read_only=True)
 
@@ -175,32 +173,17 @@ class WishlistItemSerializer(serializers.ModelSerializer):
 
 
 class WishlistAddSerializer(serializers.Serializer):
-    """Add body: ``product_id`` only; the owner never comes from the client."""
+    """The product to save."""
 
     product_id = serializers.IntegerField()
 
 
 class StorefrontTokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Customer storefront login — no ``totp`` field at all.
+    """Shopper sign-in."""
 
-    The storefront has no TOTP: R-17.9 binds the accounts that need the
-    second factor, so a customer was being shown, and could post, an
-    authentication-code field that no server check ever read. This door
-    declares the parent's explicit ``username``/``password`` and nothing
-    more, which makes ``totp`` a non-field in both directions: the storefront
-    form cannot render it, and a body that includes it is ignored rather than
-    half-honoured.
-
-    An account :func:`common.permissions.requires_mfa` covers is REFUSED
-    here instead of being authenticated. This serializer has no factor to
-    demand, so letting one through would turn the customer door into a way
-    around the very rule that made it necessary — the caller is pointed at
-    the door that does enforce R-17.9. PRISTINE-13b: the refusal asks the
-    same predicate the enforcing doors ask, so finance, support, inventory
-    and marketing cannot slip through the shop door either. The answer
-    reveals nothing the caller has not already proven with a correct
-    password.
-    """
+    # No totp field, so roles subject to MFA are refused here rather than let in
+    # without the factor. The refusal uses the same predicate the enforcing doors
+    # use, and reveals nothing a correct password has not.
 
     def validate(self, attrs):
         data = super().validate(attrs)

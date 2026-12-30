@@ -15,7 +15,12 @@ from django.db.models import Prefetch, Q, prefetch_related_objects
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
-from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import (
     api_view,
@@ -42,6 +47,7 @@ from rest_framework_simplejwt.token_blacklist.models import (
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from accounts import api_docs
 from cart.services import merge_session_cart_into_user_cart
 from common import notifications, qr, totp
 from common.models import AuditEvent
@@ -125,13 +131,17 @@ def _lock_user_addresses(user):
     return Address.objects.select_for_update().filter(user=user, is_default=True)
 
 
+@extend_schema_view(
+    list=api_docs.address_list,
+    create=api_docs.address_create,
+    retrieve=api_docs.address_retrieve,
+    update=api_docs.address_update,
+    partial_update=api_docs.address_partial_update,
+    destroy=api_docs.address_destroy,
+)
 class AddressViewSet(viewsets.ModelViewSet):
-    """CRUD for the caller's saved addresses.
-
-    The queryset is the authorization boundary: filtering by ``request.user``
-    turns a foreign id into the repo's uniform 404 rather than a 403, so the
-    endpoint reveals nothing about addresses the caller does not own.
-    """
+    # The queryset is the authorization boundary: a foreign id is the uniform 404,
+    # not a 403 that would reveal the address exists.
 
     serializer_class = AddressSerializer
     permission_classes = [IsAuthenticated]
@@ -175,20 +185,15 @@ def _wishlist_queryset():
     )
 
 
+@extend_schema_view(
+    list=api_docs.wishlist_list,
+    create=api_docs.wishlist_create,
+    destroy=api_docs.wishlist_destroy,
+)
 class WishlistViewSet(viewsets.ModelViewSet):
-    """The caller's wishlist (F8, auth-only v1): add, paginated list, remove.
-
-    Product-scoped (see ``WishlistItem``). Guests get 401 — there is no guest
-    wishlist and no merge-on-login. The queryset is always scoped to
-    ``request.user``, so a foreign or absent entry is a uniform 404. Pins:
-    first add 201, duplicate add idempotent 200 with the same entry, removing
-    an absent entry 404. A delisted product's row is retained but excluded
-    from the list; its owner can still remove it. Unknown and delisted
-    products both answer the uniform ``NotFound`` on add. Visibility mirrors
-    the catalogue: a product whose variants are all inactive is not shown
-    to shoppers there, so it is neither addable nor listed here (a legacy
-    variant-less product stays visible, as in the catalogue).
-    """
+    # Unknown and delisted products answer the same 404. Visibility mirrors the
+    # catalogue (all variants inactive means hidden; variant-less stays visible),
+    # and a delisted row is kept so its owner can still remove it.
 
     serializer_class = WishlistItemSerializer
     permission_classes = [IsAuthenticated]
@@ -288,23 +293,11 @@ class _SelfServiceAccountView(APIView):
 
 
 class AccountEraseView(_SelfServiceAccountView):
-    """POST /api/v1/account/account/erase/ — tombstone the CALLER in place.
+    # The subject is only ever request.user. The TOTP row goes in the same
+    # transaction (a secret must not outlive the identity); the service is shared
+    # with staff tooling, so this surface owns that extra delete.
 
-    ``IsAuthenticated`` plus ``request.user`` is the whole authorization
-    boundary: ``user``/``id`` fields in the body are ignored, and no query
-    parameter can redirect the operation. ``auth``-throttled at the project
-    default of 10/min (``THROTTLE_AUTH_RATE``), like the other account routes.
-
-    Responses: 200 when erased; 409 when the caller is already erased; 400 when
-    the service refuses the reason as identity-bearing. Both refusals carry the
-    same constant, non-identifying body.
-
-    The device row is deleted inside the same transaction as the service call:
-    a TOTP secret is a credential and must not outlive the erased identity. The
-    service is shared with staff tooling and is intentionally unchanged, so the
-    request surface owns this extra deletion.
-    """
-
+    @api_docs.erase
     @extend_schema(
         request=inline_serializer(
             name="AccountEraseRequest",
@@ -413,16 +406,10 @@ def _export_order(order):
 
 
 class AccountExportView(_SelfServiceAccountView):
-    """GET /api/v1/account/account/export/ — the CALLER's own data only.
+    # Orders are read through the reverse relation so accounts gains no import of
+    # orders. The projection carries no secrets, staff flags or other users' rows.
 
-    ``request.user`` scopes every query (profile, addresses, orders); no path
-    or query value can select another account's rows. The projection carries
-    no password hash, TOTP secret, token, staff flag or group membership, and
-    no other user's rows. ``auth``-throttled at 10/min like the rest of the
-    account API. Orders are read through the reverse relation, so this module
-    gains no accounts-to-orders import edge.
-    """
-
+    @api_docs.export
     @extend_schema(
         responses={
             200: {
@@ -595,14 +582,8 @@ class AccountExportView(_SelfServiceAccountView):
         )
 
 
+@extend_schema_view(post=api_docs.login)
 class LoginView(TokenObtainPairView):
-    """JWT login behind the 'auth' throttle scope — the STAFF door.
-
-    Uses the MFA-aware serializer, keeps the refresh token out of the JSON body
-    and in an HttpOnly cookie, and audits both successful and rejected attempts;
-    throttling bounds credential stuffing.
-    """
-
     # Public: a login door cannot require the credential it issues.
     permission_classes = [AllowAny]
     throttle_scope = "auth"
@@ -660,14 +641,10 @@ class LoginView(TokenObtainPairView):
         )
 
 
+@extend_schema_view(post=api_docs.storefront_login)
 class StorefrontLoginView(LoginView):
-    """POST /api/v1/account/storefront/login/ — the CUSTOMER door.
-
-    Inherited wholesale from LoginView, so the throttle, audit trail and HttpOnly
-    refresh cookie are the same code; only the serializer differs — no ``totp``
-    field, and privileged accounts are refused rather than authenticated without
-    the factor.
-    """
+    # Same throttle, audit and cookie code as LoginView; only the serializer
+    # differs.
 
     # Public: same credential-free customer door.
     permission_classes = [AllowAny]
@@ -797,14 +774,10 @@ def _record_throttled_refusal(request, view):
         logger.exception("Throttled auth refusal audit write failed")
 
 
+@extend_schema_view(post=api_docs.refresh)
 class RefreshView(TokenRefreshView):
-    """JWT refresh behind the 'auth' throttle scope.
-
-    The refresh token is read from the HttpOnly cookie (a body token still works
-    while the dual-accept window is open), rotation runs in one transaction under
-    the presented token's row lock, and a rejected refresh sweeps the cookie so a
-    dead token cannot pin the browser into retrying it.
-    """
+    # Rotation runs under the presented token's row lock, and a rejected refresh
+    # sweeps the cookie so a dead token cannot pin the browser into retrying it.
 
     # Public: a caller whose access token expired has no credential to present.
     permission_classes = [AllowAny]
@@ -838,17 +811,10 @@ class RefreshView(TokenRefreshView):
 
 
 class LogoutView(APIView):
-    """Secure logout: blacklist the presented refresh token.
-
-    POST /api/v1/account/logout/ with a valid access token blacklists the refresh
-    token and clears its HttpOnly cookie, so a stolen token can no longer mint
-    access tokens. The cookie is the browser source; an explicit body token works
-    for non-browser clients. Authentication is required and 'auth'-throttled.
-    """
-
     permission_classes = [IsAuthenticated]
     throttle_scope = "auth"
 
+    @api_docs.logout
     @extend_schema(
         request=inline_serializer(
             name="LogoutRequest",
@@ -999,6 +965,7 @@ class _UsernameProbeHardThrottle(SimpleRateThrottle):
         }
 
 
+@api_docs.register
 @extend_schema(
     request=RegisterSerializer,
     responses={
@@ -1029,12 +996,7 @@ class _UsernameProbeHardThrottle(SimpleRateThrottle):
 @permission_classes([AllowAny])
 @throttle_scope("register")
 def register(request):
-    """POST /api/v1/account/register/ — the access gate.
-
-    Throttled on its own ``register`` scope and gated by the signed-challenge
-    hook when configured. The response carries no numeric ``user.id``: an
-    auto-incrementing id in an anonymous response leaks sign-up ordering.
-    """
+    # No numeric user id in the response: it would leak sign-up ordering.
     _enforce_access_challenge(request)
 
     serializer = RegisterSerializer(data=request.data)
@@ -1077,6 +1039,7 @@ def register(request):
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@api_docs.username_available
 @extend_schema(
     parameters=[
         OpenApiParameter(
@@ -1111,15 +1074,8 @@ def register(request):
 @throttle_scope("username-probe")
 @throttle_classes([ScopedRateThrottle, _UsernameProbeHardThrottle])
 def username_available(request):
-    """The username probe behind a server-issued challenge. task: T-20261119-008
-
-    The route stays public because the caller has no account yet, but only a
-    fresh, unspent token earns the truthful boolean. The message and keys stay
-    constant on both outcomes, so the body differs in that value only. A
-    missing, foreign, stale or replayed token is refused identically, and an
-    unset secret fails closed. The 'username-probe' scope (5/min) plus a hard
-    3/min layer bound volume while issuance lives outside this service.
-    """
+    # Public because the caller has no account yet, so only a fresh, unspent
+    # challenge earns an answer; unset secret fails closed. Refusals are identical.
     _enforce_probe_challenge(request)
     username = request.query_params.get("username", "").strip()
 
@@ -1134,6 +1090,7 @@ def username_available(request):
 
 
 # Token-carrying account mutations use the 'auth' budget; token entropy bounds them.
+@api_docs.verify_email
 @extend_schema(
     request=_UID_TOKEN_REQUEST,
     responses={200: _MESSAGE_RESPONSE, 400: ERROR_ENVELOPE_REF},
@@ -1156,6 +1113,7 @@ def verify_email(request):
 
 
 # Recovery endpoints send mail, so the tighter 'recovery' scope bounds mail-bomb volume.
+@api_docs.resend_verification
 @extend_schema(
     request=_EMAIL_REQUEST,
     responses={
@@ -1186,6 +1144,7 @@ def resend_verification(request):
     )
 
 
+@api_docs.forgot_username
 @extend_schema(
     request=_EMAIL_REQUEST,
     responses={
@@ -1219,6 +1178,7 @@ def forgot_username(request):
     )
 
 
+@api_docs.request_password_reset
 @extend_schema(
     request=_EMAIL_REQUEST,
     responses={
@@ -1262,6 +1222,7 @@ def request_password_reset(request):
     )
 
 
+@api_docs.reset_password
 @extend_schema(
     request=inline_serializer(
         name="ResetPasswordRequest",
@@ -1450,12 +1411,13 @@ def _keep_signed_in(request, user):
 
 
 class MFAStatusView(APIView):
-    """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
+    # Never returns the secret.
 
     permission_classes = [IsMfaRequired]
     # URLConf wiring guard requires a scope; 'auth' matches sibling MFA endpoints.
     throttle_scope = "auth"
 
+    @api_docs.mfa_status
     @extend_schema(responses={200: _ENABLED_RESPONSE, 403: ERROR_ENVELOPE_REF})
     def get(self, request):
         return Response({"enabled": TOTPDevice.active_for(request.user) is not None})
@@ -1467,7 +1429,7 @@ class MFASetupView(APIView):
     Send username, password and the enrollment token an administrator issued,
     or a signed-in session with a current `code` to replace a device.
 
-    Replacing turns the old device off and ends every other sign-in at once. A
+    Replacing turns the old device off and ends other refresh tokens at once. A
     refresh cookie sent with the request is replaced: to get the secret again,
     call token/refresh, then this endpoint without a `code`.
     """
@@ -1477,6 +1439,7 @@ class MFASetupView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @api_docs.mfa_setup
     @extend_schema(
         request=inline_serializer(
             name="MfaSetupRequest",
@@ -1498,7 +1461,10 @@ class MFASetupView(APIView):
             200: inline_serializer(
                 name="MfaSetupResponse",
                 fields={
-                    "secret": serializers.CharField(),
+                    "secret": serializers.CharField(
+                        help_text="New on every call. If the reply sets a new "
+                        "refresh cookie, keep it: the old one stops working."
+                    ),
                     "otpauth_uri": serializers.CharField(),
                     "qr_data_uri": serializers.CharField(),
                 },
@@ -1556,6 +1522,7 @@ class MFAConfirmView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @api_docs.mfa_confirm
     @extend_schema(
         request=inline_serializer(
             name="MfaConfirmRequest",
@@ -1567,16 +1534,24 @@ class MFAConfirmView(APIView):
                 "enrollment_token": serializers.CharField(
                     required=False, help_text="Required when not signed in."
                 ),
-                "code": serializers.CharField(),
+                "code": serializers.CharField(
+                    help_text="From the new authenticator. After 5 wrong codes "
+                    "in a row, every code is refused for 15 minutes. After a "
+                    "409, wait for a new code."
+                ),
             },
         ),
         responses={
             200: inline_serializer(
                 name="MfaConfirmResponse",
                 fields={
-                    "enabled": serializers.BooleanField(),
+                    "enabled": serializers.BooleanField(
+                        help_text="If the reply sets a new refresh cookie, keep it."
+                    ),
                     "recovery_codes": serializers.ListField(
-                        child=serializers.CharField()
+                        child=serializers.CharField(),
+                        help_text="Shown only here; each works once. Replacing a "
+                        "lost phone takes two: one to sign in, one for setup.",
                     ),
                 },
             ),
@@ -1623,24 +1598,22 @@ class MFAConfirmView(APIView):
 
 
 class MFADisableView(APIView):
-    """POST /api/v1/account/mfa/disable/ {code} — turn MFA off.
-
-    Disabling requires a valid code from the enabled device, so a stolen session
-    or password alone cannot strip the factor. The row survives (enrollment
-    history) but the secret is dead for verification; re-enrollment mints a new one.
-
-    Other sign-ins end. A refresh cookie sent with this request is replaced:
-    call token/refresh, then mfa/setup to enroll again. A Bearer-only client
-    cannot, so it needs an enrollment token from an administrator.
-    """
+    # A code is required so a stolen session or password cannot strip the factor.
+    # The row survives as enrollment history.
 
     permission_classes = [IsMfaRequired]
     throttle_scope = "auth"
 
+    @api_docs.mfa_disable
     @extend_schema(
         request=inline_serializer(
             name="MfaCodeRequest",
-            fields={"code": serializers.CharField()},
+            fields={
+                "code": serializers.CharField(
+                    help_text="A current code from the authenticator app. After "
+                    "a 409, retry with a new code."
+                )
+            },
         ),
         responses={
             200: _ENABLED_RESPONSE,
@@ -1682,6 +1655,7 @@ class MFARecoveryCodesView(APIView):
     permission_classes = [IsMfaRequired]
     throttle_scope = "auth"
 
+    @api_docs.mfa_recovery_codes
     @extend_schema(
         request=inline_serializer(
             name="MfaRecoveryCodesRequest",
@@ -1722,24 +1696,13 @@ class MFARecoveryCodesView(APIView):
 
 
 class MFATrustDeviceView(APIView):
-    """POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
-
-    SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
-    never reached implicitly — the MFA-required user asks for it, from a
-    session that already holds a JWT (which itself required the factor), and
-    this call re-proves the factor with a FRESH code. That second proof is
-    deliberate: a stolen session must not be able to convert itself into
-    thirty days of challenge-free logins, and the fresh code goes through
-    the same ``TOTPDevice.consume_code`` as every other code, so
-    granting trust spends a one-time code exactly once.
-
-    Gated and throttled exactly like its siblings (IsMfaRequired, 'auth'),
-    and it can only ever write to the caller's own device row.
-    """
+    # A fresh code is required so a stolen session cannot convert itself into days
+    # of challenge-free logins.
 
     permission_classes = [IsMfaRequired]
     throttle_scope = "auth"
 
+    @api_docs.mfa_trust
     @extend_schema(
         request=inline_serializer(
             name="MfaTrustRequest",
