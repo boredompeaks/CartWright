@@ -1,5 +1,6 @@
 """Staff onboarding and recovery: enrollment tokens, recovery codes, resets."""
 
+import json
 import re
 import threading
 from datetime import timedelta
@@ -197,7 +198,6 @@ class EnrollmentTokenTests(OnboardingCase):
         self.assertContains(response, action_url(self.joiner, "enrollment-token"))
         self.assertContains(response, action_url(self.joiner, "reset"))
 
-
     def test_a_late_setup_cannot_disable_an_enrolled_device(self):
         token = self.issue()
         enrolled(self.joiner)
@@ -213,7 +213,12 @@ class EnrollmentTokenTests(OnboardingCase):
         self.assertFalse(TOTPDevice.objects.exists())
 
     def test_a_malformed_token_is_just_wrong(self):
-        self.assert_token_refused("\ud800")
+        # Sent as raw JSON: a lone surrogate cannot be rendered by the client.
+        body = json.dumps(self.proof("\ud800"))
+        response = APIClient().post(
+            f"{BASE}/mfa/setup/", body, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 403, response.data)
 
 
 class RecoveryCodeTests(OnboardingCase):
@@ -328,7 +333,6 @@ class ResetTests(OnboardingCase):
                     self.assertIn(response.status_code, (403, 404))
                 self.assertTrue(TOTPDevice.objects.filter(pk=enrolled_before.pk))
                 self.assertFalse(MFAEnrollmentToken.objects.exists())
-
 
     def test_erasing_an_account_drops_its_recovery_material(self):
         self.enroll(self.issue())

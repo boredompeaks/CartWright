@@ -89,7 +89,7 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     """Login serializer with mandatory TOTP for the MFA population (SPEC-17-05).
 
     Users :func:`common.permissions.requires_mfa` names must send a valid
-    TOTP or recovery code as ``totp`` in the login body; everyone else is unaffected. The check runs
+    ``totp`` code in the login body; everyone else is unaffected. The check runs
     after the password is accepted, so a failure is audited as
     AUTH_LOGIN_FAILED and mints no tokens. A required user with no confirmed
     device is blocked, with the enrollment path in the message. A trusted device
