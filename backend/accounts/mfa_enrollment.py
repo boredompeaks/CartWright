@@ -21,7 +21,6 @@ from common.roles import STAFF_ROLES
 from orders.locking import lock_user
 
 from .api_keys import revoke_user_keys
-from .mfa_messages import MFA_CODE_INVALID
 from .models import MFAEnrollmentToken, RecoveryCode, TOTPDevice, secret_digest
 from .sessions import end_user_sessions
 
@@ -46,6 +45,14 @@ class Refused(Exception):
 
 class CodeRefused(Refused):
     """The code, or the device it belonged to, is no longer good."""
+
+
+class TokenRefused(Refused):
+    """No live enrollment token."""
+
+
+class AlreadyEnrolled(Refused):
+    """A device became active first."""
 
 
 def refusal_to_manage(actor, target):
@@ -178,14 +185,14 @@ def begin_enrollment(user, current, token, session_device_id):
         device = TOTPDevice.objects.filter(user=user).first()
         if current is not None and current.enabled:
             if device is None or device.secret != current.secret:
-                raise CodeRefused(MFA_CODE_INVALID)
+                raise CodeRefused
         elif device is not None and device.enabled:
-            raise Refused(ALREADY_ENROLLED)
+            raise AlreadyEnrolled
         elif not (
             (device is not None and device.pk == session_device_id)
             or MFAEnrollmentToken.is_live(user, token)
         ):
-            raise Refused(TOKEN_REFUSED)
+            raise TokenRefused
         if device is None:
             device = TOTPDevice(user=user)
         _rotate_secret(device)
@@ -210,9 +217,9 @@ def finish_enrollment(user, device, token, token_required):
         row = TOTPDevice.objects.select_for_update().filter(pk=device.pk).first()
         # A reset, a newer setup or another confirm since the code matched wins.
         if row is None or row.secret != device.secret or row.enabled:
-            raise CodeRefused(MFA_CODE_INVALID)
+            raise CodeRefused
         if token_required and not MFAEnrollmentToken.is_live(user, token):
-            raise Refused(TOKEN_REFUSED)
+            raise TokenRefused
         row.confirmed_at = timezone.now()
         row.enabled = True
         row.save(update_fields=["confirmed_at", "enabled"])
@@ -228,7 +235,7 @@ def regenerate_recovery_codes(user, device):
         user = lock_user(user)
         live = TOTPDevice.active_for(user)
         if live is None or live.secret != device.secret:
-            raise CodeRefused(MFA_CODE_INVALID)
+            raise CodeRefused
         codes = replace_recovery_codes(user)
         AuditEvent.record("auth.mfa_recovery_codes_regenerated", actor=user)
     return codes

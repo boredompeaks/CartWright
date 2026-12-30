@@ -1393,9 +1393,14 @@ def _refusal(message):
 
 
 def _enrollment_refusal(refused):
+    # Fixed text per type: nothing read off an exception reaches the client.
     if isinstance(refused, mfa_enrollment.CodeRefused):
-        return Response({"code": [str(refused)]}, status=status.HTTP_400_BAD_REQUEST)
-    return _refusal(str(refused))
+        return Response(
+            {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+        )
+    if isinstance(refused, mfa_enrollment.TokenRefused):
+        return _refusal(mfa_enrollment.TOKEN_REFUSED)
+    return _refusal(mfa_enrollment.ALREADY_ENROLLED)
 
 
 def _session_device_id(request):
