@@ -102,7 +102,8 @@ The last reply carries `access`, the Bearer token for staff calls. Each code
 works once.
 
 `confirm` returns eight `recovery_codes`, shown only then. Keep them: each one
-works once in `totp` at sign-in.
+works once in `totp` at sign-in. After 5 wrong codes in a row, every code is
+refused for 15 minutes.
 
 **Lost phone, with a recovery code.** Sign in with one code, then enroll the new
 phone with another:
@@ -115,10 +116,12 @@ curl -s -X POST $API/account/mfa/setup/ -b jar -c jar -H "$AUTH" -H 'Content-Typ
 curl -s -X POST $API/account/mfa/confirm/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
 ```
 
-`setup` turns the old device off, revokes your API keys and signs out your other
-sessions; `confirm` returns eight new codes. Keeping the cookie jar keeps this
-one signed in. To see the secret again before confirming, call `token/refresh/`
-with the jar, then `setup` with the new Bearer token and no `code`.
+`setup` turns the old device off and revokes your API keys at once. Your other
+sessions can no longer refresh, but access tokens already issued work until they
+expire (15 minutes by default). `confirm` returns eight new codes. Keeping the
+cookie jar keeps this one signed in. `setup` issues a new secret each time: to
+get one again before confirming, call `token/refresh/` with the jar, then `setup`
+with the new Bearer token and no `code`.
 
 **New recovery codes** need a code from the app, not a recovery code:
 
@@ -129,10 +132,10 @@ curl -s -X POST $API/account/mfa/recovery-codes/ -H "$AUTH" -H 'Content-Type: ap
 **Lost phone, no recovery code:**
 
 - Staff: an administrator opens your user page and chooses "Reset MFA". This
-  signs you out, revokes your API keys and issues a new enrollment token. An
+  ends your sign-ins, revokes your API keys and issues a new enrollment token. An
   administrator cannot reset themselves, a superuser, or anyone with rights they
   lack, and a `superadmin` role cannot issue tokens for roles it cannot grant.
-  Access tokens already issued run out within 15 minutes.
+  Access tokens already issued work until they expire (15 minutes by default).
 - Superuser: `manage.py enroll_superuser_mfa <username> --reset`.
 
 A changed password, a deactivation or removing "Staff status" ends an unused

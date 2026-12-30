@@ -277,8 +277,9 @@ mfa_setup = operation(
     "Start two-factor setup",
     "Returns a new authenticator secret. A first device needs `username`, "
     "`password` and the administrator's `enrollment_token`; to replace one, sign "
-    "in and send a current or recovery `code`. Replacing turns the old device "
-    "off at once and ends your API keys and other sign-ins.",
+    "in and send a current or recovery `code`. Replacing turns off the old device "
+    "and your API keys at once, and other sign-ins can no longer refresh, but "
+    "access tokens already issued work until they expire (15 minutes by default).",
     sends=_FIRST_DEVICE,
     errors={
         400: "Send a current or recovery `code` to replace the active device.",
@@ -291,9 +292,10 @@ mfa_confirm = operation(
     ADMIN_SIGN_IN,
     "Confirm two-factor setup",
     "Turns two-factor on with a `code` from the new authenticator; send the same "
-    "credentials as for setup, or be signed in. The response lists your recovery "
-    "codes, shown only once, and your other sign-ins end. After a 409, wait for "
-    "a new code and retry.",
+    "credentials as for setup, or be signed in. It returns no access token; if "
+    "you were not signed in, now sign in at `account/login/` with the next code. "
+    "Other sign-ins can no longer refresh, but access tokens already issued work "
+    "until they expire (15 minutes by default).",
     sends={**_FIRST_DEVICE, "code": "123456"},
     returns={"enabled": True, "recovery_codes": _RECOVERY_CODES},
     errors={
@@ -315,10 +317,11 @@ mfa_recovery_codes = operation(
 mfa_disable = operation(
     ADMIN_SIGN_IN,
     "Turn off two-factor",
-    "Turns two-factor off with a current app `code`, ending your API keys and "
-    "other sign-ins; after a 409, retry with a new code. To enroll again, call "
-    "`token/refresh/` with the new refresh cookie, then setup. Without that cookie "
-    "you need an enrollment token from an administrator.",
+    "Turns two-factor off with a current app `code`, ending your API keys at once; "
+    "other sign-ins can no longer refresh, but issued access tokens work until "
+    "they expire (15 minutes by default). To enroll again, call `token/refresh/` "
+    "with the new cookie, then setup. Without it, staff need an administrator's "
+    "token; superusers enroll on the server.",
     sends=_CODE,
     errors={400: "The code is wrong, or two-factor is already off.", 403: _NOT_STAFF},
 )

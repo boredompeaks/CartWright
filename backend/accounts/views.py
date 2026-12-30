@@ -1429,7 +1429,7 @@ class MFASetupView(APIView):
     Send username, password and the enrollment token an administrator issued,
     or a signed-in session with a current `code` to replace a device.
 
-    Replacing turns the old device off and ends every other sign-in at once. A
+    Replacing turns the old device off and ends other refresh tokens at once. A
     refresh cookie sent with the request is replaced: to get the secret again,
     call token/refresh, then this endpoint without a `code`.
     """
@@ -1461,7 +1461,10 @@ class MFASetupView(APIView):
             200: inline_serializer(
                 name="MfaSetupResponse",
                 fields={
-                    "secret": serializers.CharField(),
+                    "secret": serializers.CharField(
+                        help_text="New on every call. If the reply sets a new "
+                        "refresh cookie, keep it: the old one stops working."
+                    ),
                     "otpauth_uri": serializers.CharField(),
                     "qr_data_uri": serializers.CharField(),
                 },
@@ -1531,16 +1534,24 @@ class MFAConfirmView(APIView):
                 "enrollment_token": serializers.CharField(
                     required=False, help_text="Required when not signed in."
                 ),
-                "code": serializers.CharField(),
+                "code": serializers.CharField(
+                    help_text="From the new authenticator. After 5 wrong codes "
+                    "in a row, every code is refused for 15 minutes. After a "
+                    "409, wait for a new code."
+                ),
             },
         ),
         responses={
             200: inline_serializer(
                 name="MfaConfirmResponse",
                 fields={
-                    "enabled": serializers.BooleanField(),
+                    "enabled": serializers.BooleanField(
+                        help_text="If the reply sets a new refresh cookie, keep it."
+                    ),
                     "recovery_codes": serializers.ListField(
-                        child=serializers.CharField()
+                        child=serializers.CharField(),
+                        help_text="Shown only here; each works once. Replacing a "
+                        "lost phone takes two: one to sign in, one for setup.",
                     ),
                 },
             ),
@@ -1597,7 +1608,12 @@ class MFADisableView(APIView):
     @extend_schema(
         request=inline_serializer(
             name="MfaCodeRequest",
-            fields={"code": serializers.CharField()},
+            fields={
+                "code": serializers.CharField(
+                    help_text="A current code from the authenticator app. After "
+                    "a 409, retry with a new code."
+                )
+            },
         ),
         responses={
             200: _ENABLED_RESPONSE,

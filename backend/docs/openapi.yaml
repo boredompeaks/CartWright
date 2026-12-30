@@ -524,9 +524,10 @@ paths:
     post:
       operationId: account_mfa_confirm_create
       description: Turns two-factor on with a `code` from the new authenticator; send
-        the same credentials as for setup, or be signed in. The response lists your
-        recovery codes, shown only once, and your other sign-ins end. After a 409,
-        wait for a new code and retry.
+        the same credentials as for setup, or be signed in. It returns no access token;
+        if you were not signed in, now sign in at `account/login/` with the next code.
+        Other sign-ins can no longer refresh, but access tokens already issued work
+        until they expire (15 minutes by default).
       summary: Confirm two-factor setup
       tags:
       - 'Admin: Sign-in'
@@ -588,9 +589,10 @@ paths:
     post:
       operationId: account_mfa_disable_create
       description: Turns two-factor off with a current app `code`, ending your API
-        keys and other sign-ins; after a 409, retry with a new code. To enroll again,
-        call `token/refresh/` with the new refresh cookie, then setup. Without that
-        cookie you need an enrollment token from an administrator.
+        keys at once; other sign-ins can no longer refresh, but issued access tokens
+        work until they expire (15 minutes by default). To enroll again, call `token/refresh/`
+        with the new cookie, then setup. Without it, staff need an administrator's
+        token; superusers enroll on the server.
       summary: Turn off two-factor
       tags:
       - 'Admin: Sign-in'
@@ -688,8 +690,9 @@ paths:
       operationId: account_mfa_setup_create
       description: Returns a new authenticator secret. A first device needs `username`,
         `password` and the administrator's `enrollment_token`; to replace one, sign
-        in and send a current or recovery `code`. Replacing turns the old device off
-        at once and ends your API keys and other sign-ins.
+        in and send a current or recovery `code`. Replacing turns off the old device
+        and your API keys at once, and other sign-ins can no longer refresh, but access
+        tokens already issued work until they expire (15 minutes by default).
       summary: Start two-factor setup
       tags:
       - 'Admin: Sign-in'
@@ -5999,6 +6002,8 @@ components:
       properties:
         totp:
           type: string
+          description: Authenticator or recovery code; each works once. After 5 wrong
+            codes in a row, every code is refused for 15 minutes.
         username:
           type: string
           writeOnly: true
@@ -6020,6 +6025,8 @@ components:
       properties:
         code:
           type: string
+          description: A current code from the authenticator app. After a 409, retry
+            with a new code.
       required:
       - code
     MfaConfirmRequest:
@@ -6035,6 +6042,8 @@ components:
           description: Required when not signed in.
         code:
           type: string
+          description: From the new authenticator. After 5 wrong codes in a row, every
+            code is refused for 15 minutes. After a 409, wait for a new code.
       required:
       - code
     MfaConfirmResponse:
@@ -6042,10 +6051,13 @@ components:
       properties:
         enabled:
           type: boolean
+          description: If the reply sets a new refresh cookie, keep it.
         recovery_codes:
           type: array
           items:
             type: string
+          description: 'Shown only here; each works once. Replacing a lost phone takes
+            two: one to sign in, one for setup.'
       required:
       - enabled
       - recovery_codes
@@ -6091,6 +6103,8 @@ components:
       properties:
         secret:
           type: string
+          description: 'New on every call. If the reply sets a new refresh cookie,
+            keep it: the old one stops working.'
         otpauth_uri:
           type: string
         qr_data_uri:
@@ -7464,7 +7478,8 @@ tags:
   description: A shopper's own orders, tracking, documents and returns.
 - name: 'Admin: Sign-in'
   description: Staff sign-in, two-factor setup and recovery, and API keys. A first
-    device needs an enrollment token from an administrator.
+    device needs an enrollment token from an administrator; superusers enroll on the
+    server.
 - name: 'Admin: Orders'
   description: Staff order handling and refunds.
 - name: 'Admin: Catalogue'

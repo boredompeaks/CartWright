@@ -94,7 +94,11 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
 
     # Optional at the field level so non-privileged logins stay byte-compatible;
     # enforcement adds the requirement in validate().
-    totp = serializers.CharField(required=False)
+    totp = serializers.CharField(
+        required=False,
+        help_text="Authenticator or recovery code; each works once. After 5 wrong "
+        "codes in a row, every code is refused for 15 minutes.",
+    )
 
     @classmethod
     def get_token(cls, user):

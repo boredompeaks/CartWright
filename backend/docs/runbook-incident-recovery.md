@@ -206,8 +206,9 @@ first.
 ### 3f. Lost or stolen phone
 
 Staff: "Reset MFA" on their user page in the admin. Superuser:
-`enroll_superuser_mfa <username> --reset`. Both end sessions and API keys. If the
-password may be known to someone else, change it first.
+`enroll_superuser_mfa <username> --reset`. Both end sessions and API keys;
+access tokens already issued work until they expire (15 minutes by default).
+If the password may be known to someone else, change it first.
 
 ## 4. Close the incident
 

@@ -22,7 +22,8 @@ TAGS = [
         (
             ADMIN_SIGN_IN,
             "Staff sign-in, two-factor setup and recovery, and API keys. A first "
-            "device needs an enrollment token from an administrator.",
+            "device needs an enrollment token from an administrator; superusers "
+            "enroll on the server.",
         ),
         (ADMIN_ORDERS, "Staff order handling and refunds."),
         (ADMIN_CATALOGUE, "Staff product, price and stock changes."),

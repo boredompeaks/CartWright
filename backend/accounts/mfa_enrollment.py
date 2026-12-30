@@ -38,9 +38,9 @@ RECOVERY_CODE_COUNT = 8
 
 TOKEN_REFUSED = (
     "The enrollment token is missing, wrong or expired. If you have a refresh "
-    "cookie, call token/refresh first and retry with the new access token; if "
-    "you can sign in again, do that. Ask an administrator for a new token if "
-    "you can't."
+    "cookie, call token/refresh first and retry with the new access token. "
+    "Ask an administrator for a new token if you can't. Superusers run "
+    "manage.py enroll_superuser_mfa <username> on the server."
 )
 ALREADY_ENROLLED = (
     "A device is already enrolled. Sign in and use the authenticated setup "
