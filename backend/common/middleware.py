@@ -24,6 +24,7 @@ from common.db_timeouts import (
     sqlstate_of,
     timeouts_for_request,
 )
+from common.redact import redact_api_keys
 
 # Header name read inbound and echoed outbound.
 REQUEST_ID_HEADER = "X-Request-ID"
@@ -123,7 +124,8 @@ class RequestIDFormatter(logging.Formatter):
 
     def format(self, record):
         record.request_id = current_request_id(default=NO_REQUEST_ID)
-        return super().format(record)
+        # The finished text, so arguments and tracebacks are covered too.
+        return redact_api_keys(super().format(record))
 
 
 class RequestIDMiddleware:

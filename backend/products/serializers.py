@@ -9,6 +9,7 @@ from rest_framework.exceptions import PermissionDenied
 from common.money import quantize_money
 from common.permissions import user_has_capability
 from config.openapi import enum_ref_field
+from products.api_docs import PREVIEW_HELP
 
 from .models import (
     NON_NEGATIVE_PRICE,
@@ -49,8 +50,18 @@ class BulkPriceUpdatedSerializer(serializers.Serializer):
     price = serializers.CharField(allow_null=True)
 
 
+class BulkPricePreviewSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    current_price = serializers.CharField(allow_null=True)
+    resulting_price = serializers.CharField()
+
+
 class BulkPriceResponseSerializer(serializers.Serializer):
     updated = BulkPriceUpdatedSerializer(many=True)
+    dry_run = serializers.BooleanField(required=False)
+    preview = BulkPricePreviewSerializer(
+        many=True, required=False, help_text=PREVIEW_HELP
+    )
 
 
 class BulkStockItemSerializer(serializers.Serializer):
@@ -77,8 +88,20 @@ class BulkStockAdjustedSerializer(serializers.Serializer):
     note = serializers.CharField()
 
 
+class BulkStockPreviewSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    variant_id = serializers.IntegerField(allow_null=True)
+    delta = serializers.IntegerField()
+    current_stock = serializers.IntegerField()
+    resulting_stock = serializers.IntegerField()
+
+
 class BulkStockResponseSerializer(serializers.Serializer):
     adjusted = BulkStockAdjustedSerializer(many=True)
+    dry_run = serializers.BooleanField(required=False)
+    preview = BulkStockPreviewSerializer(
+        many=True, required=False, help_text=PREVIEW_HELP
+    )
 
 
 class ProductImageSerializer(serializers.ModelSerializer):

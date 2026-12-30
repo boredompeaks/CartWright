@@ -38,6 +38,10 @@ class _NonObjectBody:
         return False
 
 
+def is_non_object_body(data):
+    return isinstance(data, _NonObjectBody)
+
+
 class ObjectJSONParser(JSONParser):
     """JSONParser swapping non-dict write bodies for ``_NonObjectBody``."""
 

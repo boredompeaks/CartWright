@@ -73,7 +73,8 @@ reset_password = operation(
     STORE_ACCOUNT,
     "Set a new password",
     "Completes a reset with the `uid` and `token` from the email. Success revokes "
-    "all refresh tokens; access tokens already issued work until they expire.",
+    "all refresh tokens and API keys; access tokens already issued work until "
+    "they expire.",
     sends={
         "uid": "MTI",
         "token": "example-reset-token",
@@ -200,6 +201,63 @@ wishlist_destroy = operation(
     "Removes one of the signed-in shopper's wishlist entries, by entry `id`, "
     "not product id.",
 )
+_API_KEY = {
+    "id": 3,
+    "name": "Stock sync",
+    "prefix": "cw_test_EXAMPLE1",
+    "owner": "staff_example",
+    "mode": "test",
+    "scopes": ["orders.read", "refunds.create"],
+    "refund_limit": "500.00",
+    "refund_daily_limit": "2000.00",
+    "refund_currency": "INR",
+    "created_at": "2026-01-15T10:30:00Z",
+    "expires_at": "2026-04-15T10:30:00Z",
+    "last_used_at": None,
+    "revoked_at": None,
+}
+_STAFF_TOKEN = "Send a staff access token. API keys are refused here."
+_STAFF_ONLY = "Only staff can manage API keys."
+
+api_key_list = operation(
+    ADMIN_SIGN_IN,
+    "List API keys",
+    "Returns your keys, or everyone's with `staff.manage`, never their secrets. "
+    "Sign in yourself; a key cannot list keys.",
+    returns=_API_KEY,
+    errors={401: _STAFF_TOKEN, 403: _STAFF_ONLY},
+)
+api_key_create = operation(
+    ADMIN_SIGN_IN,
+    "Create an API key",
+    "Creates a key for yourself with scopes your roles allow, using a fresh "
+    "authenticator `code`; a key cannot create keys. The secret is shown only "
+    "once; if you lose the response, revoke that key and create another.",
+    sends={
+        "name": "Stock sync",
+        "days": 90,
+        "scopes": ["orders.read", "refunds.create"],
+        "refund_limit": "500.00",
+        "refund_daily_limit": "2000.00",
+        "code": "123456",
+    },
+    returns={"key": "cw_test_example-secret-shown-once", "api_key": _API_KEY},
+    status=201,
+    errors={
+        400: "Fix what `error` or `details` names. Two-factor must be on, and "
+        "each code works once.",
+        401: _STAFF_TOKEN,
+        403: _STAFF_ONLY,
+    },
+)
+api_key_revoke = operation(
+    ADMIN_SIGN_IN,
+    "Revoke an API key",
+    "Turns a key off at once and for good; repeating it is harmless. You can "
+    "revoke your own keys, or anyone's with `staff.manage`.",
+    returns={**_API_KEY, "revoked_at": "2026-02-01T09:00:00Z"},
+    errors={401: _STAFF_TOKEN, 403: _STAFF_ONLY, 404: "No such key you can see."},
+)
 mfa_status = operation(
     ADMIN_SIGN_IN,
     "Check two-factor status",
@@ -210,7 +268,8 @@ mfa_setup = operation(
     ADMIN_SIGN_IN,
     "Start two-factor setup",
     "Returns a new authenticator secret and QR code. If two-factor is on, send "
-    "`code`; it is then off until you confirm. Without a device, non-superusers "
+    "`code`; it is then off until you confirm, and your API keys are revoked. "
+    "Without a device, non-superusers "
     "may send `username` and `password` instead of a token.",
     sends={"username": "staff_example", "password": "correct-horse-battery-example"},
     errors={
@@ -229,9 +288,9 @@ mfa_confirm = operation(
 mfa_disable = operation(
     ADMIN_SIGN_IN,
     "Turn off two-factor",
-    "Turns two-factor off and needs a current `code`. Your role still requires "
-    "it, so set it up again before signing out, or your next sign-in is "
-    "refused.",
+    "Turns two-factor off with a current `code`, and revokes your API keys. "
+    "Your role still requires it, so set it up again before signing out, or your "
+    "next sign-in is refused.",
     sends=_CODE,
     errors={400: "The code is wrong, or two-factor is already off.", 403: _NOT_STAFF},
 )

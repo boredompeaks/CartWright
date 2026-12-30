@@ -7,8 +7,9 @@ incident, so Sentry's rate limits and sampling bound spend instead.
 import logging
 import math
 import os
-import re
 from urllib.parse import urlparse
+
+from common.redact import redact_api_keys
 
 logger = logging.getLogger(__name__)
 
@@ -112,14 +113,13 @@ def _is_denied_path(event):
     return False
 
 
-# Staff API keys (accounts.api_keys) can sit in a frame local or a header repr.
-_API_KEY = re.compile(r"cwk_[A-Za-z0-9_-]{8,}")
-
-
 def _scrub_api_keys(node):
-    """Redact keys in place; returns the (possibly new) node."""
+    """Redact keys in place; returns the (possibly new) node.
+
+    A staff key can sit in a frame local or a header repr.
+    """
     if isinstance(node, str):
-        return _API_KEY.sub("[api key]", node)
+        return redact_api_keys(node)
     if isinstance(node, dict):
         for key, value in node.items():
             node[key] = _scrub_api_keys(value)

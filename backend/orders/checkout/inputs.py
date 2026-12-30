@@ -8,7 +8,11 @@ from django.core.validators import validate_email
 from rest_framework import status
 from rest_framework.response import Response
 
-from common.idempotency import IDEMPOTENCY_KEY_HEADER  # noqa: F401 -- re-export
+from common.idempotency import (  # noqa: F401 -- re-export
+    IDEMPOTENCY_KEY_HEADER,
+    IDEMPOTENCY_KEY_MAX_LENGTH,
+    IDEMPOTENCY_KEY_PATTERN,
+)
 
 from ..models import Order
 from ..state import PAYMENT_METHOD_COD, PAYMENT_METHOD_PREPAID
@@ -47,16 +51,6 @@ def requested_payment_method(body):
             status=status.HTTP_400_BAD_REQUEST,
         )
     return normalized, None
-
-
-# Mirrors the Order.idempotency_key width: a 400 here, not a database error.
-IDEMPOTENCY_KEY_MAX_LENGTH = 128
-
-
-# The key is stored and matched by equality, so it must be printable and stable:
-# no whitespace, commas, controls (Postgres refuses NUL) or non-ASCII
-# confusables (zero-width, emoji).
-IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
 
 
 # Shared with the storefront's AddressForm. "000000" is not a pincode.

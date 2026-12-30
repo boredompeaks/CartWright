@@ -1715,7 +1715,7 @@ SPECTACULAR_SETTINGS = {
         "- Shoppers: `account/storefront/login/`. Staff: `account/login/`. "
         "Send the token as `Authorization: Bearer <access>`.\n"
         "- Integrations: `Authorization: Api-Key <key>`, on operations that "
-        "list it.\n"
+        "list it. Each names the scope a key needs.\n"
         "- Guests: carts use cookies, so on writes send `X-CSRFToken` with the "
         "value of the `csrftoken` cookie; guest orders use "
         "`X-Guest-Order-Token`.\n\n"

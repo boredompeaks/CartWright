@@ -63,7 +63,14 @@ def get_user_roles(user: User | AnonymousUser | None) -> frozenset[str]:
 
 def user_has_capability(user: User | AnonymousUser | None, capability: str) -> bool:
     """True when one of the user's roles grants ``capability``; unknown
-    identifiers deny by default."""
+    identifiers deny by default.
+
+    A user signed in with an API key also needs it among the key's scopes. The
+    check is here so that no caller of this function can forget it.
+    """
+    key = getattr(user, "acting_api_key", None)
+    if key is not None and capability not in key.capabilities:
+        return False
     return bool(get_user_roles(user) & CAPABILITY_ROLES.get(capability, frozenset()))
 
 

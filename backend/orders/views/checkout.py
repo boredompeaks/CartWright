@@ -10,6 +10,12 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from cart.services import resolve_cart
+from common.idempotency import (
+    IDEMPOTENCY_KEY_INVALID,
+    IDEMPOTENCY_KEY_RULE,
+    IDEMPOTENCY_KEY_SCHEMA,
+    is_valid_idempotency_key,
+)
 from config.openapi import ERROR_ENVELOPE_REF
 from orders import api_docs
 
@@ -23,12 +29,7 @@ from ..access import (
     resolve_owned_order,
 )
 from ..checkout.coupons import coupon_merchandise_discount, validate_redeemable_coupon
-from ..checkout.inputs import (
-    IDEMPOTENCY_KEY_HEADER,
-    IDEMPOTENCY_KEY_MAX_LENGTH,
-    IDEMPOTENCY_KEY_PATTERN,
-    object_body,
-)
+from ..checkout.inputs import IDEMPOTENCY_KEY_HEADER, object_body
 from ..checkout.placement import place_order
 from ..inventory import with_deadlock_retries
 from ..maintenance import maintenance_active
@@ -116,12 +117,12 @@ _APPLY_COUPON_REQUEST = inline_serializer(
     parameters=[
         OpenApiParameter(
             name=IDEMPOTENCY_KEY_HEADER,
-            type=str,
+            type=IDEMPOTENCY_KEY_SCHEMA,
             location=OpenApiParameter.HEADER,
             required=True,
-            description="Required submission key (max 128 chars); a missing "
-            "or blank key is refused 400, and a retry with the same key "
-            "collapses onto the order it placed.",
+            description="Required submission key: "
+            f"{IDEMPOTENCY_KEY_RULE}. A missing or blank key is refused 400, "
+            "and a retry with the same key collapses onto the order it placed.",
         )
     ],
     responses={
@@ -151,21 +152,9 @@ def create_order(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if len(raw_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
+    if not is_valid_idempotency_key(raw_key):
         return Response(
-            {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
-        )
-
-    # Matched exactly as received: strip() would hide non-ASCII edge whitespace.
-    if not IDEMPOTENCY_KEY_PATTERN.fullmatch(raw_key):
-        return Response(
-            {
-                "error": (
-                    "Idempotency-Key may contain only letters, digits, "
-                    "'.', '_', ':' and '-'"
-                )
-            },
-            status=status.HTTP_400_BAD_REQUEST,
+            {"error": IDEMPOTENCY_KEY_INVALID}, status=status.HTTP_400_BAD_REQUEST
         )
     idempotency_key = raw_key
 

@@ -13,7 +13,7 @@ Version: `1.0.0` ([`VERSION`](VERSION)).
 |---|---|---|
 | Backend tests on PostgreSQL 17 | 6,521 ran; passed, with 1 skipped and 2 expected failures | [CI run 52547094985](https://github.com/boredompeaks/CartWright/actions/runs/52547094985), commit `4a3873e3` on `main`, 29 December 2026; the payment gateway is faked |
 | Backend coverage, statements and branches | 97.38% (CI fails under 90%) | same run |
-| API surface | 64 paths, 79 operations | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml); CI fails when it differs from the code |
+| API surface | 66 paths, 82 operations | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml); CI fails when it differs from the code |
 | Two buyers, one unit left | one checkout answers 201 and the other 409; of two payment verifications, one captures and one is refused | [`backend/tests/test_e2e_concurrency.py`](backend/tests/test_e2e_concurrency.py), in the same run; two concurrent requests, not a load test |
 
 No throughput, latency or memory figures are published here.

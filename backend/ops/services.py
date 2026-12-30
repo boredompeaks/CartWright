@@ -28,6 +28,7 @@ from django.utils import timezone
 from backoffice.timezones import site_timezone
 from cart.models import Cart
 from common.connection_budget import known_budget
+from common.gateway_mode import razorpay_mode
 from common.models import (
     NotificationDrainHeartbeat,
     NotificationIntent,
@@ -217,15 +218,6 @@ def _media_writable() -> bool:
         return True
     except Exception:
         return False
-
-
-def _razorpay_mode() -> str:
-    key = getattr(settings, "RAZORPAY_KEY_ID", "") or ""
-    if key.startswith("rzp_test_"):
-        return "test"
-    if key.startswith("rzp_live_"):
-        return "live"
-    return "unset"
 
 
 def _shipping_configured() -> bool:
@@ -476,8 +468,52 @@ def _notification_health_unavailable() -> dict:
     return dict(_NOTIFICATION_HEALTH_EMPTY)
 
 
+def _database_reachable() -> bool:
+    try:
+        Order.objects.exists()
+        Cart.objects.exists()
+    except Exception:
+        return False
+    return True
+
+
+def _shipping_check() -> bool:
+    # Not part of `status`: an unconfigured store is pre-launch, not an outage.
+    # An unmigrated database has no shipping table; other errors stay loud.
+    try:
+        return _shipping_configured()
+    except OperationalError:
+        return False
+
+
+def _status(checks) -> str:
+    healthy = (
+        checks["database"]
+        and checks["media_writable"]
+        and checks["notification_outbox_healthy"]
+    )
+    return "ok" if healthy else "degraded"
+
+
+def get_public_health() -> dict:
+    """Only what the public probe publishes; no staff counts."""
+    database = _database_reachable()
+    notifications = (
+        _notification_health_checks()
+        if database
+        else _notification_health_unavailable()
+    )
+    checks = {
+        "database": database,
+        "media_writable": _media_writable(),
+        "shipping_configured": _shipping_check(),
+        "notification_outbox_healthy": notifications["notification_outbox_healthy"],
+    }
+    return {"status": _status(checks), "checks": checks}
+
+
 def get_health() -> dict:
-    """Cheap checks only — no network calls, safe to poll."""
+    """The full staff payload; no network calls."""
     checks = _channel_status_checks()
     try:
         pending_orders = Order.objects.filter(status="pending").count()
@@ -492,15 +528,8 @@ def get_health() -> dict:
     checks["smtp_configured"] = bool(
         settings.EMAIL_HOST_USER and settings.EMAIL_HOST_PASSWORD
     )
-    checks["razorpay_mode"] = _razorpay_mode()
-    # Reported beside the other config checks; deliberately NOT part of
-    # `status`: an unconfigured store is pre-launch, not an outage, and a 503
-    # would page staff on every poll.
-    # PR201-delta2: unmigrated DB has no shipping table; degraded, not a 500. Other errors stay loud.
-    try:
-        checks["shipping_configured"] = _shipping_configured()
-    except OperationalError:
-        checks["shipping_configured"] = False
+    checks["razorpay_mode"] = razorpay_mode()
+    checks["shipping_configured"] = _shipping_check()
 
     low_stock = 0
     out_of_stock = 0
@@ -531,13 +560,7 @@ def get_health() -> dict:
     checks["catalogue_degraded"] = catalogue["degraded"]
 
     return {
-        "status": (
-            "ok"
-            if checks["database"]
-            and checks["media_writable"]
-            and checks["notification_outbox_healthy"]
-            else "degraded"
-        ),
+        "status": _status(checks),
         "checks": checks,
         "pending_orders": pending_orders,
         "carts": carts,

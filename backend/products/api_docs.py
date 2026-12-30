@@ -1,6 +1,6 @@
 """Published text for the catalogue, stock and restock-alert operations."""
 
-from config.api_docs import operation
+from config.api_docs import key_scope, operation
 from config.api_tags import ADMIN_CATALOGUE, STORE_CATALOGUE
 
 EXAMPLE_PRODUCT = {
@@ -46,8 +46,10 @@ _ADJUSTMENT = {
     "note": "Example delivery",
 }
 
+PREVIEW_HELP = "Only with `dry_run`: nothing was written."
+
 _SIGN_IN = "Send a staff token or API key."
-_NO_PERMISSION = "Your role or key lacks the permission for this."
+_NO_PERMISSION = "Your role or key scope does not allow this; see `error`."
 _NO_PRODUCT = "No such product."
 _KEY_REUSED = "That Idempotency-Key was used for a different request."
 _WRITE_ERRORS = {401: _SIGN_IN, 403: _NO_PERMISSION}
@@ -70,8 +72,8 @@ list_products = operation(
 create_product = operation(
     ADMIN_CATALOGUE,
     "Create a product",
-    "Adds a product with at least one variant; needs product write access. Send "
-    "JSON, then add a photo with a multipart PATCH.",
+    "Adds a product with at least one variant. Send JSON, then add a photo with "
+    "a multipart PATCH. " + key_scope("products.write"),
     sends=_NEW_PRODUCT,
     returns=EXAMPLE_PRODUCT,
     status=201,
@@ -98,8 +100,8 @@ _UPDATE_ERRORS = {
 replace_product = operation(
     ADMIN_CATALOGUE,
     "Replace a product",
-    "Overwrites a product; needs product write access. Sending `variants` "
-    "replaces the whole set.",
+    "Overwrites a product, and `variants` replaces the whole set. Changing "
+    "variant stock also needs `inventory.adjust`. " + key_scope("products.write"),
     sends=_NEW_PRODUCT,
     returns=EXAMPLE_PRODUCT,
     errors=_UPDATE_ERRORS,
@@ -107,8 +109,9 @@ replace_product = operation(
 update_product = operation(
     ADMIN_CATALOGUE,
     "Edit a product",
-    "Changes only the fields you send; needs product write access. Sending "
-    "`variants` still replaces the whole set.",
+    "Changes only the fields you send, but `variants` replaces the whole set. "
+    "Changing variant stock also needs `inventory.adjust`. "
+    + key_scope("products.write"),
     sends={"description": "An updated example description."},
     returns={**EXAMPLE_PRODUCT, "description": "An updated example description."},
     errors=_UPDATE_ERRORS,
@@ -116,19 +119,21 @@ update_product = operation(
 delete_product = operation(
     ADMIN_CATALOGUE,
     "Delete a product",
-    "Permanently removes a product; needs product write access. Products with "
-    "stock history cannot be deleted, so take them off sale instead.",
+    "Permanently removes a product; sign in with product write access, as API "
+    "keys cannot delete. Products with stock history cannot be deleted, so take "
+    "them off sale instead.",
     errors={
+        401: "Send a staff access token.",
+        403: "Your role does not allow this, or you used an API key.",
         404: _NO_PRODUCT,
         409: "The product has stock history, or the Idempotency-Key was reused.",
-        **_WRITE_ERRORS,
     },
 )
 inventory_adjust = operation(
     ADMIN_CATALOGUE,
     "Adjust stock",
-    "Adds or removes stock for one product or variant; needs the stock "
-    "permission. `delta` is a change, not the new total.",
+    "Adds or removes stock for one product or variant. `delta` is a change, not "
+    "the new total. " + key_scope("inventory.adjust"),
     sends=_ADJUSTMENT,
     returns={
         "movement_id": 301,
@@ -140,7 +145,7 @@ inventory_adjust = operation(
     },
     status=201,
     errors={
-        400: "Invalid field, or stock would go below zero.",
+        400: "Invalid field or Idempotency-Key, or stock would go below zero.",
         404: "No such product or variant.",
         409: _KEY_REUSED,
         **_WRITE_ERRORS,
@@ -149,11 +154,22 @@ inventory_adjust = operation(
 bulk_price = operation(
     ADMIN_CATALOGUE,
     "Set prices in bulk",
-    "Updates many prices at once; needs product write access. One bad item "
-    "rejects the whole batch, and each product must have exactly one active "
-    "variant.",
+    "Updates many prices at once; one bad item rejects the whole batch. Each "
+    "product needs exactly one active variant, and `dry_run=true` previews the "
+    "result. " + key_scope("products.write"),
     sends={"items": [{"product_id": 7, "price": "1599.00"}]},
     returns={"updated": [{"product_id": 7, "price": "1599.00"}]},
+    preview={
+        "updated": [],
+        "dry_run": True,
+        "preview": [
+            {
+                "product_id": 7,
+                "current_price": "1499.00",
+                "resulting_price": "1599.00",
+            }
+        ],
+    },
     errors={
         400: "Nothing was changed; `error` names the bad item.",
         409: _KEY_REUSED,
@@ -163,8 +179,8 @@ bulk_price = operation(
 bulk_stock = operation(
     ADMIN_CATALOGUE,
     "Adjust stock in bulk",
-    "Applies many stock changes at once; needs the stock permission. One bad "
-    "item rejects the whole batch.",
+    "Applies many stock changes at once; one bad item rejects the whole batch. "
+    "Preview the result with `dry_run=true`. " + key_scope("inventory.adjust"),
     sends={"items": [_ADJUSTMENT]},
     returns={
         "adjusted": [
@@ -180,6 +196,19 @@ bulk_stock = operation(
         ]
     },
     status=201,
+    preview={
+        "adjusted": [],
+        "dry_run": True,
+        "preview": [
+            {
+                "product_id": 7,
+                "variant_id": 12,
+                "delta": 10,
+                "current_stock": 25,
+                "resulting_stock": 35,
+            }
+        ],
+    },
     errors={
         400: "Nothing was changed; `error` names the bad item.",
         409: _KEY_REUSED,

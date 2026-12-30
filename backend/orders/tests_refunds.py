@@ -56,6 +56,7 @@ from orders.refunds import (
     issue_refund,
     parse_amount,
     refund_payment,
+    reserve_refund,
 )
 from orders.refunds import audit as refund_audit
 from orders.refunds import gateway as refund_gateway
@@ -1327,7 +1328,7 @@ class RefundExpiredReopenTests(RefundTestBase):
             return issue_refund(
                 self.request_by(self.finance),
                 order_id=order.pk,
-                reason="Retry after expiry",
+                reason="Damaged in transit",
                 source="test",
                 idempotency_key=self.KEY,
             )
@@ -1369,6 +1370,74 @@ class RefundExpiredReopenTests(RefundTestBase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def recover(self, order, adapter, **request):
+        with mock.patch.object(
+            refund_gateway, "get_provider_adapter", return_value=adapter
+        ):
+            return issue_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                idempotency_key=self.KEY,
+                source="test",
+                **{"reason": "Damaged in transit", **request},
+            )
+
+    def test_another_request_is_refused_only_after_paid_money_is_recorded(self):
+        for request in ({"reason": "Goodwill"}, {"amount": "1.00"}):
+            with self.subTest(request=request):
+                order = self.captured_order(payment_id=f"pay_{next(iter(request))}")
+                row = self.expired_row(order, gateway_refund_id=None)
+                row.idempotency_key = self.KEY
+                adapter = _ReopenStubAdapter(
+                    record=self.record(order, id=f"rfnd_{next(iter(request))}")
+                )
+                Refund.objects.filter(pk=row.pk).update(
+                    gateway_refund_id=adapter.record.id
+                )
+
+                with self.assertRaises(RefundRefused) as caught:
+                    self.recover(order, adapter, **request)
+
+                self.assertEqual(caught.exception.code, "conflict")
+                self.assertIn("new Idempotency-Key", caught.exception.message)
+                self.assertEqual(adapter.create_calls, [])
+                row.refresh_from_db()
+                self.assertEqual(row.status, Refund.Status.PROCESSED)
+                # The same refusal again, and the original request still replays.
+                with self.assertRaises(RefundRefused):
+                    self.recover(order, adapter, **request)
+                self.assertTrue(self.recover(order, adapter).replayed)
+
+    def test_a_paid_refund_the_ledger_cannot_absorb_outranks_a_mismatch(self):
+        order = self.captured_order()
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="Booked since",
+            status=Refund.Status.PROCESSED,
+        )
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order))
+
+        with self.assertRaisesMessage(RefundGatewayError, "settle_overdrawn"):
+            self.recover(order, adapter, reason="Goodwill")
+
+        self.assertEqual(adapter.create_calls, [])
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, Refund.FailureCode.SETTLE_OVERDRAWN)
+
+    def test_a_row_derived_key_recovers_whatever_it_recomputes(self):
+        order = self.captured_order()
+        self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order))
+
+        receipt = self.recover(
+            order, adapter, reason="Recomputed", amount="1.00", key_is_identity=True
+        )
+
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(adapter.create_calls, [])
 
     def test_gateway_refund_pending_keeps_failed_attached_no_new_call(self):
         order = self.captured_order()
@@ -1574,6 +1643,120 @@ class RefundReplayTests(RefundTestBase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertEqual(Refund.refunded_total(order), Decimal("300.00"))
+
+    def test_a_failed_attempts_key_refuses_another_reason_without_a_call(self):
+        order = self.captured_order()
+        client = self.gateway()
+        row = Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="Damaged in transit",
+            idempotency_key="refund-attempt-1",
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+        )
+
+        def refund(reason, **extra):
+            return issue_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                reason=reason,
+                idempotency_key="refund-attempt-1",
+                **extra,
+            )
+
+        with self.assertRaises(RefundRefused) as caught:
+            refund("Goodwill")
+        self.assertIn("different reason", caught.exception.message)
+        client.refund.create.assert_not_called()
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+
+        receipt = refund("Goodwill", key_is_identity=True)
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        client.refund.create.assert_called_once()
+
+    def test_a_still_overdrawn_attempts_key_refuses_another_request(self):
+        order = self.captured_order()
+        client = self.gateway()
+        Refund.objects.create(
+            order=order,
+            amount=order.total_amount + Decimal("1.00"),
+            reason="Damaged in transit",
+            idempotency_key="refund-attempt-1",
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.SETTLE_OVERDRAWN,
+        )
+
+        def refund(reason, **extra):
+            return issue_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                reason=reason,
+                idempotency_key="refund-attempt-1",
+                **extra,
+            )
+
+        with self.assertRaises(RefundRefused) as caught:
+            refund("Goodwill")
+        self.assertIn("different reason", caught.exception.message)
+        self.assertTrue(refund("Damaged in transit").replayed)
+        self.assertTrue(refund("Goodwill", key_is_identity=True).replayed)
+        client.refund.create.assert_not_called()
+
+    def test_an_issued_attempt_finishes_for_a_row_derived_key(self):
+        order = self.captured_order()
+        client = self.gateway()
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="Damaged in transit",
+            idempotency_key="refund-attempt-1",
+            status=Refund.Status.PENDING,
+            gateway_refund_id="rfnd_ISSUED1",
+        )
+
+        receipt = issue_refund(
+            self.request_by(self.finance),
+            order_id=order.pk,
+            reason="Note reworded since",
+            idempotency_key="refund-attempt-1",
+            key_is_identity=True,
+        )
+
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        client.refund.create.assert_not_called()
+
+    def test_a_settled_key_refuses_another_amount_or_reason(self):
+        order = self.captured_order()
+        client = self.gateway()
+
+        def refund(**body):
+            return self.client.post(
+                self.REFUND_PATH.format(order_id=order.id),
+                {"reason": "Damaged in transit", **body},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="refund-attempt-1",
+            ).status_code
+
+        self.assertEqual(refund(amount="300.00"), 201)
+        self.assertEqual(refund(amount="300.01"), 409)
+        self.assertEqual(refund(amount="300.00", reason="Goodwill"), 409)
+        self.assertEqual(refund(reason="Goodwill"), 409)
+        # The same request, written differently.
+        self.assertEqual(refund(amount="300", reason=" Damaged in transit "), 200)
+        self.assertEqual(refund(), 200)
+
+        client.refund.create.assert_called_once()
+        self.assertEqual(Refund.refunded_total(order), Decimal("300.00"))
+        # A caller that says nothing about its key gets the strict rule.
+        with self.assertRaises(RefundRefused):
+            reserve_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                reason="Goodwill",
+                idempotency_key="refund-attempt-1",
+            )
 
     def test_an_oversized_idempotency_key_is_refused(self):
         order = self.captured_order()
@@ -2400,6 +2583,23 @@ class RefundAdminActionTests(RefundTestBase):
         self.assertEqual(refund.status, Refund.Status.PROCESSED)
         self.assertEqual(refund.idempotency_key, f"admin-refund-{action_id}")
         client.refund.create.assert_called_once()
+
+    def test_an_edited_form_under_a_spent_action_id_is_refused(self):
+        order = self.captured_order()
+        client = self.gateway()
+        action_id = uuid.uuid4().hex
+        self.admin_post(
+            order, {"amount": "300.00", "reason": "Damaged"}, action_id=action_id
+        )
+
+        edited = self.admin_post(
+            order, {"amount": "400.00", "reason": "Damaged"}, action_id=action_id
+        )
+
+        self.assertContains(edited, "used with a different amount")
+        self.assertNotContains(edited, "issued for order")
+        client.refund.create.assert_called_once()
+        self.assertEqual(Refund.refunded_total(order), Decimal("300.00"))
 
     def test_the_admin_refund_is_audited_against_the_refund(self):
         order = self.captured_order()

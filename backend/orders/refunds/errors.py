@@ -43,3 +43,7 @@ class RefundRefused(Exception):
         super().__init__(message)
         self.message = message
         self.code = code
+
+
+class RefundKeyLimit(RefundRefused):
+    """The API key making the refund is not allowed this much."""

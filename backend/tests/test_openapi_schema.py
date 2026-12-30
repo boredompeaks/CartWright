@@ -71,6 +71,7 @@ from drf_spectacular.generators import SchemaGenerator
 from jsonschema import Draft202012Validator
 
 import config.settings as config_settings
+from accounts.api_key_auth import PUBLIC, KeyScopePermission
 from common.testing import ApiTestCase
 from config.openapi import only_v1_endpoints, type_blank_string_alternatives
 from config.schema_views import CachedSchemaAPIView
@@ -831,15 +832,15 @@ class S12AnnotationContractTests(SimpleTestCase):
     def _op(self, path, method):
         return self.paths[path][method]
 
-    def test_endpoint_set_is_at_64_paths_79_operations(self):
-        self.assertEqual(len(self.paths), 64)
+    def test_endpoint_set_is_at_66_paths_82_operations(self):
+        self.assertEqual(len(self.paths), 66)
         operation_count = sum(
             1
             for path_item in self.paths.values()
             for method in path_item
             if method.lower() in HTTP_METHODS
         )
-        self.assertEqual(operation_count, 79)
+        self.assertEqual(operation_count, 82)
 
     def test_admin_bulk_price_and_stock_contracts(self):
         price = self._op("/api/v1/admin/products/bulk-price/", "post")
@@ -1340,6 +1341,9 @@ RESPONSE_EXAMPLE_REQUIRED = {
     "admin_inventory_adjustments_create",
     "admin_products_bulk_price_create",
     "admin_products_bulk_stock_create",
+    "admin_keys_list",
+    "admin_keys_create",
+    "admin_keys_revoke_create",
 }
 # Where the published schema is narrower than the wire (a shape fix, not a text
 # one): login answers `access`/`cart_id`; `guest_token` and `refresh` are listed
@@ -1416,6 +1420,28 @@ class OpenApiReadabilityTests(SimpleTestCase):
                 self.assertEqual(len(operation.get("tags", [])), 1)
                 self.assertIn(operation["tags"][0], tags)
 
+    def test_key_operations_name_the_scope_the_view_enforces(self):
+        generator = SchemaGenerator()
+        generator.get_schema(request=None, public=True)
+        scoped = 0
+        for path, _, method, view in generator.endpoints:
+            gates = [
+                gate
+                for gate in view.cls.permission_classes
+                if isinstance(gate, type) and issubclass(gate, KeyScopePermission)
+            ]
+            if not gates:
+                continue
+            scope = gates[0].scopes.get(method)
+            text = self.document["paths"][path][method.lower()]["description"]
+            with self.subTest(f"{method} {path}"):
+                if scope is None:
+                    self.assertIn("API keys cannot", text)
+                elif scope != PUBLIC:
+                    self.assertTrue(text.endswith(f"API key scope: `{scope}`."), text)
+                    scoped += 1
+        self.assertGreater(scoped, 0)
+
     def test_internal_id_pattern_spares_ordinary_text(self):
         for text in ("AUD-025", "see F8.", "B04", "(S10)", "SC-3.6", "Q-S3"):
             with self.subTest(text):
@@ -1433,6 +1459,8 @@ class OpenApiReadabilityTests(SimpleTestCase):
                     self.assertLessEqual(len(text.split()), DESCRIPTION_WORDS, text)
 
     def test_bodies_and_first_contact_responses_have_examples(self):
+        published = {operation["operationId"] for _, operation in self._operations()}
+        self.assertEqual(RESPONSE_EXAMPLE_REQUIRED - published, set())
         for name, operation in self._operations():
             with self.subTest(name):
                 body = operation.get("requestBody", {}).get("content", {})

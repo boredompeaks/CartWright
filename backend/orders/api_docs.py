@@ -1,6 +1,6 @@
 """Published text for checkout, payment, order and refund operations."""
 
-from config.api_docs import operation
+from config.api_docs import key_scope, operation
 from config.api_tags import (
     ADMIN_ORDERS,
     STORE_CHECKOUT,
@@ -73,12 +73,16 @@ _PAGE = {
 }
 _ORDER_PAGE = {**_PAGE, "results": [_ORDER]}
 
+TO_STATUS_HELP = (
+    "The status this call should move the order to. Refused (409) unless it is "
+    "the order's next step. Required with an API key."
+)
+
 _SIGN_IN = "Send a valid access token."
 _STAFF_SIGN_IN = "Send a staff token or API key."
-_NO_PERMISSION = "Your role or key lacks the permission for this."
+_NO_PERMISSION = "Your role or key scope does not allow this; see `error`."
 _NO_ORDER = "No such order for this caller. Check the id and credentials."
 _BAD_GUEST_TOKEN = "No order matches. Use guest recovery to get a new token."
-_KEY_REUSED = "That Idempotency-Key was used for a different request."
 _MAINTENANCE = "The store is in maintenance. Retry later."
 
 apply_coupon = operation(
@@ -279,23 +283,31 @@ refund_request = operation(
 admin_order_list = operation(
     ADMIN_ORDERS,
     "List all orders",
-    "Returns every customer's orders, newest first; needs order read access.",
+    "Returns every customer's orders, newest first, narrowed by every filter "
+    "you send. An unknown or impossible filter is refused, never ignored. "
+    + key_scope("orders.read"),
     returns=_ORDER_PAGE,
-    errors={401: _STAFF_SIGN_IN, 403: _NO_PERMISSION},
+    errors={
+        400: "A filter or query name is invalid; see `details`. In a URL, write "
+        "the `+` of a time offset as `%2B`.",
+        401: _STAFF_SIGN_IN,
+        403: _NO_PERMISSION,
+    },
 )
 admin_order_detail = operation(
     ADMIN_ORDERS,
     "Get any order",
-    "Returns any customer's order; needs order read access.",
+    "Returns any customer's order, including their contact details. "
+    + key_scope("orders.read"),
     returns=_ORDER,
     errors={401: _STAFF_SIGN_IN, 403: _NO_PERMISSION, 404: "No such order."},
 )
 admin_fulfil = operation(
     ADMIN_ORDERS,
     "Advance an order's fulfilment",
-    "Moves an order one step: confirmed, shipped, delivered. Send `to_status` "
-    "(required with an API key) so a repeat is refused instead of advancing "
-    "again. Without it, send an Idempotency-Key and reuse it to retry.",
+    "Moves an order one step: confirmed, shipped, delivered. Name the step in "
+    "`to_status` so a repeat is refused instead of advancing again; API keys "
+    "must send it and an Idempotency-Key. " + key_scope("orders.fulfill"),
     sends={"to_status": "shipped"},
     returns={
         "message": "Order status advanced to shipped",
@@ -303,11 +315,13 @@ admin_fulfil = operation(
         "status": "shipped",
     },
     errors={
-        400: "Check `to_status` and Idempotency-Key; API keys need both.",
+        400: "Check `to_status` and the Idempotency-Key; API keys need both. "
+        "There is no `dry_run` here.",
         401: _STAFF_SIGN_IN,
         403: _NO_PERMISSION,
         404: "No such order, or it is outside your fulfilment queue.",
-        409: "Not the next step, or not ready to advance; see `error`.",
+        409: "Not the next step, not ready to advance, or the Idempotency-Key "
+        "was used for another request; see `error`.",
     },
 )
 admin_cancel = operation(
@@ -315,21 +329,24 @@ admin_cancel = operation(
     "Cancel an order",
     "Cancels an unpaid order and releases its stock; paid orders must be "
     "refunded instead. Cancelling twice is harmless, and API keys must send an "
-    "Idempotency-Key.",
+    "Idempotency-Key. " + key_scope("orders.cancel"),
     returns={"message": "Order cancelled", "order_id": 501, "status": "cancelled"},
     errors={
+        400: "Send a valid Idempotency-Key (required with an API key) and no "
+        "`dry_run`.",
         401: _STAFF_SIGN_IN,
         403: _NO_PERMISSION,
         404: "No such order.",
-        409: "Money is held or the order has moved on; see `error`.",
+        409: "Money is held, the order has moved on, or the Idempotency-Key was "
+        "used for another request; see `error`.",
     },
 )
 admin_refund = operation(
     ADMIN_ORDERS,
     "Refund an order",
-    "Refunds a paid order; finance and admin roles only. Omit `amount` to "
-    "refund the whole remaining balance. Retry with the same Idempotency-Key, "
-    "so money is never sent twice.",
+    "Refunds a paid order, for finance and admin roles; only signed-in staff "
+    "may omit `amount` to refund the whole balance. To retry, send the same "
+    "Idempotency-Key, amount and reason. " + key_scope("refunds.create"),
     sends={"amount": "1499.00", "reason": "Damaged item"},
     returns={
         "message": "Refund issued",
@@ -351,13 +368,17 @@ admin_refund = operation(
     },
     status=201,
     errors={
-        400: "Check the key, reason and amount; cash on delivery cannot refund.",
+        400: "Check the Idempotency-Key, reason and amount; see `error`. Cash on "
+        "delivery cannot be refunded, and an API key must name an amount within "
+        "its per-refund limit.",
         401: _STAFF_SIGN_IN,
         403: _NO_PERMISSION,
         404: "No such order.",
-        409: "Refused, in progress or unresolved; see `error`. Do not switch "
-        "keys while a refund may be pending.",
-        502: "Outcome unknown. Retry with the same Idempotency-Key.",
+        409: "Refused, over an API key's 24-hour limit, in progress or "
+        "unresolved; see `error`. Do not switch to a new Idempotency-Key while "
+        "a refund may be pending.",
+        502: "Outcome unknown. Resend the same request. A 409 saying it is in "
+        "progress is then expected: check the order and retry later.",
     },
 )
 razorpay_webhook = operation(

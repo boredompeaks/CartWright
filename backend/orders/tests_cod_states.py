@@ -1567,7 +1567,15 @@ class CodCancelTests(ApiTestCase):
         with mock.patch.object(
             shipping_lifecycle, "cancel_shipment_booking"
         ) as cancel_booking:
-            res = self._staff_client().post(f"/api/v1/admin/orders/{cod.id}/cancel/")
+            with self.captureOnCommitCallbacks() as after_commit:
+                res = self._staff_client().post(
+                    f"/api/v1/admin/orders/{cod.id}/cancel/",
+                    HTTP_IDEMPOTENCY_KEY="cancel-cod",
+                )
+            # The carrier is not called while the cancel still holds its locks.
+            cancel_booking.assert_not_called()
+            for callback in after_commit:
+                callback()
         cancel_booking.assert_called_once_with(booked)
         self.assertEqual(res.status_code, 200, res.data)
         cod.refresh_from_db()

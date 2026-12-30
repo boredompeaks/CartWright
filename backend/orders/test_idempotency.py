@@ -110,7 +110,7 @@ class IdempotencyBindingTests(IdempotencyTestBase):
         res = self.keyed_checkout(key="k" * 129)
 
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertEqual(res.data["error"], "Idempotency-Key is too long")
+        self.assertIn("1 to 128 characters", res.data["error"])
         self.assertEqual(Order.objects.count(), 0)
         self.assertEqual(
             AuditEvent.objects.filter(

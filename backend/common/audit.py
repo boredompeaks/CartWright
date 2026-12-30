@@ -75,13 +75,18 @@ def log_api_mutations(request, rows, event_type, action):
     )
 
 
+def _via_key(actor):
+    key = getattr(actor, "acting_api_key", None)
+    return "" if key is None else f" Via API key #{key.pk} ({key.name})."
+
+
 def log_api_actions(request, objs, action_flag, change_message):
     """``log_api_action`` for many objects in one insert."""
     actor = getattr(request, "user", None)
     if actor is None or actor.pk is None:
         return
     LogEntry.objects.log_actions(
-        actor.pk, objs, action_flag, change_message=change_message
+        actor.pk, objs, action_flag, change_message=change_message + _via_key(actor)
     )
 
 
@@ -100,6 +105,6 @@ def log_api_action(request, obj, action_flag, change_message):
         actor.pk,
         [obj],
         action_flag,
-        change_message=change_message,
+        change_message=change_message + _via_key(actor),
         single_object=True,
     )

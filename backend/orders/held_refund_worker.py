@@ -74,6 +74,7 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                 reason=REASON,
                 idempotency_key=key,
                 source=SOURCE,
+                key_is_identity=True,
             )
         elif refund.status == Refund.Status.PROCESSED:
             return  # replayed task execution: money already moved once
@@ -111,6 +112,7 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                     reason=REASON,
                     idempotency_key=key,
                     source=SOURCE,
+                    key_is_identity=True,
                 )
             else:
                 logger.critical(
