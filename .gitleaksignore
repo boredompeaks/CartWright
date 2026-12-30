@@ -26,6 +26,12 @@ a4dda4ca5e2c8b2eafb5afda3ec9f2eac1c02eb2:backend/config/settings.py:cartwright-e
 84c8fa71164c23f1a955c67cfc71bd324545519f:config/settings.py:cartwright-env-default:29
 74b0fc4c1c4b9d1eff99a4354d90544920db6c0d:config/settings.py:cartwright-env-default:29
 # PR465: an f-string building a scanner test case in d12f6bf7; head is clean.
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:247
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:248
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:249
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:250
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:251
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:252
 d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:credential-in-url:253
 # A settings-test key id, older than the razorpay-key-id rule.
 6caf9ebdccd0ac584b6563dfb76b3b3793f6a97d:backend/tests/test_secret_keys.py:razorpay-key-id:136
