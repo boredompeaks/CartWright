@@ -13,6 +13,7 @@ from common.roles import ROLE_ADMIN, ROLE_MARKETING, ROLE_SUPPORT
 from common.saved_filters import APPLY_PARAM, NON_SPEC_PARAMS, SPEC_FIELD
 from common.testing import ApiTestCase
 from orders.models import Order
+from products.models import Product
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 ORDER_CHANGELIST = "/admin/orders/order/"
@@ -242,6 +243,68 @@ class SavedFilterApplyTests(ApiTestCase):
                 self.assertIn("Open One", body)
                 self.assertIn("Closed One", body)
 
+    def test_a_view_that_is_gone_says_so(self):
+        url = f"{ORDER_CHANGELIST}?{APPLY_PARAM}={self.saved.pk}"
+        self.assertNotIn("was not applied", self._listing(url))
+        self.assertNotIn("was not applied", self._listing())
+        self.saved.delete()
+        self.assertIn("was not applied", self._listing(url))
+
+    def test_a_bulk_action_under_a_deleted_view_changes_nothing(self):
+        self.client.force_login(make_role_user(ROLE_ADMIN, "apply-chief"))
+        self.make_product(name="Kept Rose")
+        url = f"{PRODUCT_CHANGELIST}?{APPLY_PARAM}=99999"
+        res = self.client.post(
+            url,
+            {
+                "action": "delete_selected",
+                "select_across": "1",
+                "_selected_action": [str(Product.objects.get().pk)],
+                "post": "yes",
+            },
+            follow=True,
+        )
+        self.assertRedirects(res, PRODUCT_CHANGELIST)
+        self.assertContains(res, "Nothing was changed.")
+        self.assertEqual(Product.objects.count(), 1)
+
+    def test_an_unreadable_marker_warns_instead_of_failing(self):
+        pk = self.saved.pk
+        for raw in ("%C2%B2", "9" * 19, "9" * 5000, "", f"{pk}&{APPLY_PARAM}="):
+            with self.subTest(raw=raw[:30]):
+                body = self._listing(f"{ORDER_CHANGELIST}?{APPLY_PARAM}={raw}")
+                self.assertIn("was not applied", body)
+
+    def test_a_view_that_narrows_less_than_saved_warns_and_refuses_actions(self):
+        self.client.force_login(make_role_user(ROLE_ADMIN, "apply-chief"))
+        self.make_product(name="Kept Rose")
+        damaged = ({}, {"q": ""}, {"q": 5}, {"q": "Rose", "p": 2}, ["q"])
+        cases = [("empty", ""), ("repeated", f"99999&{APPLY_PARAM}=")]
+        for number, params in enumerate(damaged):
+            saved = SavedFilter.objects.create(
+                user=User.objects.get(username="apply-chief"),
+                content_type=content_type_of(Product),
+                name=f"damaged {number}",
+                params=params,
+            )
+            cases.append((str(params), str(saved.pk)))
+        for label, raw in cases:
+            with self.subTest(label):
+                url = f"{PRODUCT_CHANGELIST}?{APPLY_PARAM}={raw}"
+                warned = self.client.get(url).context["messages"]
+                self.assertIn("saved view", " ".join(map(str, warned)))
+                res = self.client.post(url, self._delete_all(), follow=True)
+                self.assertContains(res, "Nothing was changed.")
+                self.assertEqual(Product.objects.count(), 1)
+
+    def _delete_all(self):
+        return {
+            "action": "delete_selected",
+            "select_across": "1",
+            "_selected_action": [str(Product.objects.get().pk)],
+            "post": "yes",
+        }
+
     def test_a_saved_filter_cannot_reach_rows_the_user_cannot_list(self):
         self.client.force_login(make_role_user(ROLE_MARKETING, "apply-marketing"))
         res = self.client.get(f"{ORDER_CHANGELIST}?{APPLY_PARAM}={self.saved.pk}")
@@ -351,6 +414,15 @@ class SavedFilterSpecTests(ApiTestCase):
         body = res.content.decode()
         self.assertIn("Dropped One", body)
         self.assertNotIn("Kept One", body)
+
+    def test_a_view_that_would_filter_nothing_is_not_saved(self):
+        for spec in ("q=", "q=+++", "q=&status__exact="):
+            with self.subTest(spec=spec):
+                res = save_view(self.client, ORDER_SAVE, "Blank", spec)
+                self.assertContains(res, "Nothing to save")
+                self.assertFalse(SavedFilter.objects.exists())
+        save_view(self.client, ORDER_SAVE, "Open", "q=&status__exact=pending")
+        self.assertEqual(SavedFilter.objects.get().params, {"status__exact": "pending"})
 
     def test_the_save_form_carries_the_selection_on_screen(self):
         res = self.client.get(f"{ORDER_CHANGELIST}?status__exact=pending&p=2")

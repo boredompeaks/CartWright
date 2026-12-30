@@ -11,6 +11,9 @@
 
 {% block content %}
   <div id="content-main">
+    {% if filter_error %}
+      <p class="errornote">{{ filter_error }} No entries are shown. <a href="/admin/audit-log/">Show the full log</a></p>
+    {% else %}
     <div class="module">
       <h2 style="padding: 8px 10px; margin: 0;">Privileged actions — newest first</h2>
       <table class="bo-fit-table">
@@ -38,11 +41,12 @@
               </td>
             </tr>
           {% empty %}
-            <tr><td colspan="5">No audit entries yet.</td></tr>
+            <tr><td colspan="5">{% if filter_querystring %}No entries match these filters.{% else %}No audit entries yet.{% endif %}</td></tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
+    {% endif %}
 
     {% if entries.has_previous or entries.has_next %}
       <p class="paginator">
