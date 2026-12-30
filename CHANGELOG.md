@@ -25,6 +25,8 @@ All notable changes to Cartwright are recorded here. The format follows
 - The other write routes that accept API keys refuse `dry_run`, in the query or
   the body (400), instead of ignoring it and writing. Those routes now read every
   request body, so one that cannot be parsed is a 400 or 415.
+- **`GET admin/orders/` no longer ignores query names.** A parameter that used to
+  be ignored may now filter the list, and an unknown one is a 400.
 
 ### Added
 
@@ -45,6 +47,9 @@ All notable changes to Cartwright are recorded here. The format follows
 - Audit events and admin log entries name the API key that made a change, and a
   known key being refused is recorded. Log lines never show a key.
 - An API key may make 60 writes a minute, counted apart from its 120 reads.
+- `GET admin/orders/` filters by `status`, `payment_status`, `fulfilment_status`,
+  `created_after`, `created_before` and `q` (part of the order number). A value
+  that cannot match is a 400.
 
 ### Changed
 

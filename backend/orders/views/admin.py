@@ -54,6 +54,7 @@ from ..state import (
 
 # Same page-number envelope and page-size cap as the customer history.
 from .order import HISTORY_PAGE_SIZE_QUERY_PARAM, _history_page_size
+from .order_filters import OrderFilters, filter_orders, refuse_unknown
 
 _ORDER_PAGE = inline_serializer(
     name="AdminOrderPage",
@@ -100,8 +101,15 @@ _PAGE_PARAMS = [
 
 
 @extend_schema(
-    parameters=_PAGE_PARAMS,
-    responses={200: _ORDER_PAGE, 401: ERROR_ENVELOPE_REF, 403: ERROR_ENVELOPE_REF},
+    description="All filters given must match. Unknown query names and values that "
+    "cannot match are refused. In a URL, write the `+` of a time offset as `%2B`.",
+    parameters=[OrderFilters, *_PAGE_PARAMS],
+    responses={
+        200: _ORDER_PAGE,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+    },
 )
 @api_view(["GET"])
 @accepts_api_key("orders.read")
@@ -109,7 +117,10 @@ _PAGE_PARAMS = [
 def admin_order_list(request):
     """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
     is the gate, so the queryset is unscoped unlike the customer list."""
-    orders = with_order_read_relations(Order.objects).order_by("-created_at", "-id")
+    refuse_unknown(request.query_params, "page", HISTORY_PAGE_SIZE_QUERY_PARAM)
+    orders = filter_orders(
+        with_order_read_relations(Order.objects), request.query_params
+    ).order_by("-created_at", "-id")
 
     paginator = Paginator(
         orders,

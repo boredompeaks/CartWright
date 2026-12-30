@@ -75,6 +75,26 @@ and no scope exists for customers, staff, settings or platform configuration.
 phone and address, and a guest's email. Give it only to a tool that may hold that.
 Changing a variant's stock through a product edit needs `inventory.adjust` too.
 
+### Finding orders
+
+`GET admin/orders/` takes these filters, for a key and for a signed-in person.
+All those given must match.
+
+| Filter | Value |
+|---|---|
+| `status`, `payment_status`, `fulfilment_status` | one value each, as in `openapi.yaml` |
+| `created_after`, `created_before` | ISO 8601 time: from the first, up to but not including the second |
+| `q` | part of the order number, in any letter case |
+
+A value that does not exist, a blank one or a repeated filter is a `400`, never an
+empty or unfiltered list. So is any query name other than these filters, `page`,
+`page_size` and `format`. Give times an offset, such as `2026-12-01T00:00:00Z`;
+without one they are read in the server's time zone. In a URL, write the `+` of an
+offset as `%2B`.
+
+When acting on a filtered list changes it (fulfilling every `unfulfilled` order,
+say), the rows move up: read page 1 again instead of going on to page 2.
+
 ### Example: a refund bot
 
 On the server, create a key for a finance or admin user who has MFA set up. The
