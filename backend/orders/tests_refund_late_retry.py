@@ -470,6 +470,36 @@ class EchoBeforeSweepTests(_Base):
         row.refresh_from_db()
         self.assertEqual((row.status, row.gateway_refund_id), ("processed", record.id))
 
+    def test_each_attempt_has_its_own_listing_wait(self):
+        order = self.captured_order()
+        for amount in ("300.00", "200.00"):
+            self.reconcile_row(order, amount=amount)
+            self.delivery(
+                order,
+                self.provider.pay(
+                    order.razorpay_payment_id, int(Decimal(amount) * 100), note=None
+                ),
+            )
+        asked = []
+        self.provider.on_list = lambda: asked.append(1)
+
+        self.sweep()
+
+        self.assertEqual(len(asked), 2)
+
+    def test_a_retry_settling_its_notification_is_audited_as_the_caller(self):
+        order = self.captured_order()
+        row = self.echoed(order)
+        self.provider.listing_error = ProviderUnavailable("down")
+        self.lapsed_sweep(row)
+
+        self.refund(order)
+
+        settled = AuditEvent.objects.filter(event_type="refund.settled").latest("id")
+        self.assertEqual(settled.detail["refund_id"], row.pk)
+        self.assertIsNotNone(settled.actor)
+        self.assertNotIn(settled.detail["source_surface"], (None, "SWEEP"))
+
     def test_a_provider_outage_is_retried_by_a_later_sweep(self):
         order = self.captured_order()
         row = self.echoed(order)
@@ -663,6 +693,7 @@ class StaffMailTests(_Base):
         self.sweep()
 
         [message] = self.staff_mail()
+        self.assertEqual(message.subject, "Refunds with an unknown gateway outcome")
         self.assertIn("confirmed 23 refund(s)", message.body)
         self.assertEqual(message.body.count("- order "), 20)
         self.assertIn("and 3 more", message.body)
@@ -740,9 +771,11 @@ class UnlistableAdapterTests(_Base):
         )
         Refund.objects.filter(order=other).exclude(pk=second.pk).delete()
 
+        out = StringIO()
         with self.assertRaises(CommandError):
-            self.command()
+            call_command("reconcile_refund_attempts", stdout=out)
 
+        self.assertIn("adopted 1, verified absent 0", out.getvalue())
         second.refresh_from_db()
         self.assertEqual(second.status, "processed")
 
@@ -757,6 +790,46 @@ class UnlistableAdapterTests(_Base):
         row.refresh_from_db()
         self.assertEqual((row.status, row.gateway_refund_id), ("processed", "rfnd_P1"))
         self.assertEqual(self.booked(order), (1, Decimal("600.00")))
+        settled = AuditEvent.objects.get(event_type="refund.settled")
+        self.assertEqual(settled.detail["source_surface"], "RECONCILE")
+
+    def test_an_adapter_with_no_listing_method_at_all_can_release(self):
+        _, row = self.stuck()
+
+        class NoListing:
+            pass
+
+        with mock.patch.object(
+            reconcile_command, "get_provider_adapter", return_value=NoListing()
+        ):
+            out = self.by_hand(row, "--no-money-moved")
+
+        row.refresh_from_db()
+        self.assertIsNotNone(row.reconciled_absent_at)
+        self.assertIsNone(row.gateway_attempted_at)
+        self.assertIn("can be refunded again", out)
+        released = AuditEvent.objects.get(
+            event_type="payment.refund_reconcile_no_money_moved"
+        )
+        self.assertEqual(released.detail, {"refund_id": row.pk, "amount": "600.00"})
+
+    def test_a_release_that_loses_a_race_with_a_retry_is_not_reported_done(self):
+        _, row = self.stuck()
+        retried_at = timezone.now() - timedelta(minutes=30)
+
+        def retried(payment_id):
+            Refund.objects.filter(pk=row.pk).update(gateway_attempted_at=retried_at)
+            return []
+
+        self.provider.list_refunds_for_payment = retried
+
+        with self.assertRaisesMessage(CommandError, "not recorded"):
+            self.by_hand(row, "--no-money-moved")
+
+        row.refresh_from_db()
+        self.assertEqual(
+            (row.reconciled_absent_at, row.gateway_attempted_at), (None, retried_at)
+        )
 
     def test_done_is_refused_unless_the_gateway_refund_fits_the_attempt(self):
         order, row = self.stuck()
@@ -785,6 +858,32 @@ class UnlistableAdapterTests(_Base):
         row.refresh_from_db()
         self.assertEqual((row.status, row.gateway_refund_id), ("failed", None))
 
+    def test_done_is_refused_for_a_refund_another_row_of_that_amount_holds(self):
+        order, row = self.stuck()
+        holders = {
+            "a keyed refund": {"status": "processed", "idempotency_key": "other"},
+            "a pending one": {"status": "pending"},
+            "another order's": {
+                "status": "processed",
+                "order": self.captured_order(),
+            },
+        }
+        for name, fields in holders.items():
+            with self.subTest(name):
+                holder = Refund.objects.create(
+                    **{
+                        "order": order,
+                        "amount": Decimal("600.00"),
+                        "reason": name,
+                        "kind": Refund.Kind.PARTIAL,
+                        "gateway_refund_id": "rfnd_P1",
+                        **fields,
+                    }
+                )
+                with self.assertRaisesMessage(CommandError, "another refund"):
+                    self.by_hand(row, "--done", "rfnd_P1")
+                holder.delete()
+
     def test_a_refund_never_sent_is_released_and_the_retry_sends_it(self):
         order, row = self.stuck()
         self.provider.refunds.clear()
@@ -808,6 +907,31 @@ class UnlistableAdapterTests(_Base):
 
         row.refresh_from_db()
         self.assertIsNone(row.reconciled_absent_at)
+
+    def test_a_resolved_or_unknown_row_cannot_be_recorded_by_hand(self):
+        order, row = self.stuck()
+        refused = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="refused by the gateway",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+        )
+        done = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="done",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_DONE",
+        )
+        for pk in (refused.pk, done.pk, row.pk + 1000):
+            with self.subTest(pk), self.assertRaisesMessage(CommandError, "not an"):
+                self.command("--refund", str(pk), "--no-money-moved")
+        self.by_hand(row, "--no-money-moved")
+        with self.assertRaisesMessage(CommandError, "not an"):
+            self.by_hand(row, "--no-money-moved")
 
     def test_only_an_unresolved_attempt_can_be_recorded_by_hand(self):
         row = self.lost(self.captured_order())
