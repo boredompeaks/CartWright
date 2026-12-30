@@ -25,7 +25,12 @@ from backoffice.role_descriptions import (
 from common.admin import CONFIRM_FIELD, CONFIRMATION_YES, RoleAwareModelAdmin
 from common.audit import log_mutation
 from common.models import AuditEvent
-from common.permissions import user_has_capability, user_may_assign_role
+from common.permissions import (
+    may_enroll_mfa,
+    requires_mfa,
+    user_has_capability,
+    user_may_assign_role,
+)
 from common.roles import ROLE_SUPERADMIN, STAFF_ROLES
 from orders.models import Order
 
@@ -74,6 +79,10 @@ MFA_ACTIONS = {
         "API keys and issues a new enrollment token.",
     ),
 }
+
+
+def _mfa_is_optional(user):
+    return may_enroll_mfa(user) and not requires_mfa(user)
 
 
 class RoleCardsWidget(forms.CheckboxSelectMultiple):
@@ -241,8 +250,12 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         # on staff users; rebuild the tuple, never mutate class state. Your own
         # roles are never editable here, whatever your tier.
         drop = set()
-        if not (self._map_grants(request, "change") and obj.is_staff):
-            drop |= {"account_summary", "staff_roles", "mfa_controls"}
+        may_change = self._map_grants(request, "change")
+        if not (may_change and obj.is_staff):
+            drop |= {"account_summary", "staff_roles"}
+        # A former staff member's device is still asked for, so can be reset.
+        if not (may_change and (obj.is_staff or TOTPDevice.active_for(obj))):
+            drop.add("mfa_controls")
         if self._is_self_edit(request, obj):
             drop.add("staff_roles")
             fieldsets = (
@@ -473,6 +486,8 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
                 for action, (_, label, _) in MFA_ACTIONS.items()
             ),
         )
+        if _mfa_is_optional(obj):
+            state = f"{state} Two-factor is optional for this account."
         return format_html("<p>{}</p><p>{}</p>", state, links)
 
     def get_urls(self):
@@ -499,6 +514,13 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             except Refused as refused:
                 refusal = str(refused)
             else:
+                if token is None:
+                    self.message_user(
+                        request,
+                        "Two-factor was removed. This account is not staff, so "
+                        "there is nothing to set up again.",
+                    )
+                    return HttpResponseRedirect(self._change_url(target))
                 return self._redirect_with_token(
                     request, token, send_token_email(target, token)
                 )
@@ -506,6 +528,7 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             **self.admin_site.each_context(request),
             "title": label,
             "warning": warning,
+            "optional": _mfa_is_optional(target),
             "target": target,
             "back_url": self._change_url(target),
             "refusal": refusal,

@@ -289,6 +289,11 @@ def requires_mfa(user: User | AnonymousUser | None) -> bool:
     )
 
 
+def may_enroll_mfa(user: User | AnonymousUser | None) -> bool:
+    """Who MAY set up a second factor; :func:`requires_mfa` is who MUST."""
+    return requires_mfa(user) or bool(user and user.is_active and user.is_staff)
+
+
 class IsPrivilegedRole(BasePermission):
     """Permission twin of :func:`is_privileged` for the MFA endpoints; the
     superuser bypass keeps enrollment from dead-locking the trust anchor."""

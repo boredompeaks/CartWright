@@ -3,6 +3,9 @@
 {% block title %}{{ title }} — {{ site_title }}{% endblock %}
 
 {% block content %}
+  {% if optional and not refusal %}
+    <p>Two-factor is optional for {{ target.username }}. They are asked for a code only once they have finished setting it up; without it they sign in with a password.</p>
+  {% endif %}
   {% if refusal %}
     <p class="errornote">{{ refusal }}</p>
   {% elif token %}

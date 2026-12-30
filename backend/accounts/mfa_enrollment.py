@@ -14,7 +14,7 @@ from common import totp
 from common.models import AuditEvent
 from common.notifications import send_email
 from common.permissions import (
-    requires_mfa,
+    may_enroll_mfa,
     user_has_capability,
     user_may_assign_role,
 )
@@ -76,10 +76,12 @@ def refusal_to_manage(actor, target):
             "Superusers are enrolled on the server: "
             "manage.py enroll_superuser_mfa <username> --reset"
         )
-    if not (target.is_active and target.is_staff and requires_mfa(target)):
+    if not (
+        target.is_active
+        and (target.is_staff or TOTPDevice.active_for(target) is not None)
+    ):
         return (
-            "This account does not use MFA. Make it active, tick Staff status "
-            "and give it a staff role first."
+            "This account does not use MFA. Make it active and tick Staff status first."
         )
     if not actor.is_superuser and _outranks(target, actor):
         return (
@@ -124,12 +126,13 @@ def issue_token(actor, target, generation):
 
 @sensitive_variables("token")
 def reset_mfa(actor, target, generation):
-    """End everything the old factor vouched for, and issue a new token."""
+    """End everything the old factor vouched for, and issue a new token if
+    the account may enroll again."""
     with transaction.atomic():
         target = _lock_manageable(actor, target, generation)
         end_access(target)
         _audit("auth.mfa_reset", actor, target)
-        return _mint_token(actor, target)
+        return _mint_token(actor, target) if may_enroll_mfa(target) else None
 
 
 def end_access(user):

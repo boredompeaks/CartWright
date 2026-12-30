@@ -36,6 +36,11 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Added
 
+- Any active staff member can turn on two-factor, so roles that do not require
+  it (such as `catalogue`) can create API keys. An admin issues the enrollment
+  token as for other staff. An account with an active device is asked for its
+  code at every sign-in, whatever its role; a former staff member who still has
+  one signs in on the staff sign-in page until an admin resets it.
 - `POST admin/orders/{id}/fulfill/` takes `to_status`, the step the caller means.
   Anything but the order's next step is a 409 that changes nothing.
 - `bulk-price` and `bulk-stock` take `?dry_run=true`: the same checks, current and

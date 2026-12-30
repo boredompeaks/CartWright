@@ -45,7 +45,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from cart.services import merge_session_cart_into_user_cart
 from common import notifications, qr, totp
 from common.models import AuditEvent
-from common.permissions import requires_mfa
+from common.permissions import may_enroll_mfa
 from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
 from orders.locking import lock_user
@@ -1317,19 +1317,22 @@ def reset_password(request):
     return Response({"message": "Password reset successfully. You can now log in."})
 
 
-# TOTP enrollment for MFA-required roles: routes are gated and 'auth'-throttled;
+# TOTP enrollment and self-service: routes are gated and 'auth'-throttled;
 # secrets leave the server only in the setup response and are never logged.
 
 
-class IsMfaRequired(BasePermission):
-    """Enrollment gate using the same requires_mfa predicate as the login doors.
+class CanManageMfa(BasePermission):
+    """Staff, plus anyone who still holds a device and so is asked for it.
     Denials raise PermissionDenied so guests get uniform 403, not 401.
     """
 
-    message = "Multi-factor authentication management requires a role subject to MFA."
+    message = "Multi-factor authentication is for staff accounts."
 
     def has_permission(self, request, view):
-        if requires_mfa(request.user):
+        user = request.user
+        if may_enroll_mfa(user) or (
+            user.is_authenticated and TOTPDevice.active_for(user) is not None
+        ):
             return True
         raise PermissionDenied(self.message)
 
@@ -1348,7 +1351,7 @@ MFA_SUPERUSER_BOOTSTRAP_REFUSED = (
 
 
 def _authorize_enrollment(request):
-    """Shared setup/confirm gate: MFA-required JWT caller, or username and
+    """Shared setup/confirm gate: eligible JWT caller, or username and
     password while no device is active. Returns (user, error_response)."""
     user = request.user
     if not user.is_authenticated:
@@ -1385,9 +1388,9 @@ def _authorize_enrollment(request):
                 {"error": MFA_SUPERUSER_BOOTSTRAP_REFUSED},
                 status=status.HTTP_403_FORBIDDEN,
             )
-    if not requires_mfa(user):
+    if not may_enroll_mfa(user):
         return None, Response(
-            {"error": IsMfaRequired.message},
+            {"error": CanManageMfa.message},
             status=status.HTTP_403_FORBIDDEN,
         )
     return user, None
@@ -1421,7 +1424,7 @@ def _app_code_refusal(code):
     return Response({"code": [MFA_APP_CODE_NEEDED]}, status=status.HTTP_400_BAD_REQUEST)
 
 
-def _keep_signed_in(request, user):
+def _keep_signed_in(request, user, replacing=False):
     """Call before the factor changes, and the result on the response after it.
 
     The change ends every sign-in; this carries the caller's own one over.
@@ -1442,6 +1445,10 @@ def _keep_signed_in(request, user):
             request.session[GENERATION_SESSION_KEY] = FactorGeneration.of(user)
         if own_refresh:
             token = MFATokenObtainPairSerializer.get_token(user)
+            if replacing:
+                # The old device was proven, so the new secret may be re-read
+                # even by someone nothing requires to have one.
+                token["mfa_generation"] = FactorGeneration.of(user)
             response.data["refresh"] = str(token)
             _set_refresh_cookie(response)
         return response
@@ -1452,7 +1459,7 @@ def _keep_signed_in(request, user):
 class MFAStatusView(APIView):
     """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     # URLConf wiring guard requires a scope; 'auth' matches sibling MFA endpoints.
     throttle_scope = "auth"
 
@@ -1525,7 +1532,11 @@ class MFASetupView(APIView):
         replacing = current is not None and current.enabled
         try:
             with transaction.atomic():
-                carry = _keep_signed_in(request, user) if replacing else None
+                carry = (
+                    _keep_signed_in(request, user, replacing=True)
+                    if replacing
+                    else None
+                )
                 device = mfa_enrollment.begin_enrollment(
                     user,
                     current,
@@ -1634,7 +1645,7 @@ class MFADisableView(APIView):
     cannot, so it needs an enrollment token from an administrator.
     """
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
     @extend_schema(
@@ -1679,7 +1690,7 @@ class MFARecoveryCodesView(APIView):
     Needs a current TOTP code. The new codes are returned only here.
     """
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
     @extend_schema(
@@ -1725,7 +1736,7 @@ class MFATrustDeviceView(APIView):
     """POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
 
     SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
-    never reached implicitly — the MFA-required user asks for it, from a
+    never reached implicitly — the enrolled user asks for it, from a
     session that already holds a JWT (which itself required the factor), and
     this call re-proves the factor with a FRESH code. That second proof is
     deliberate: a stolen session must not be able to convert itself into
@@ -1733,11 +1744,11 @@ class MFATrustDeviceView(APIView):
     the same ``TOTPDevice.consume_code`` as every other code, so
     granting trust spends a one-time code exactly once.
 
-    Gated and throttled exactly like its siblings (IsMfaRequired, 'auth'),
+    Gated and throttled exactly like its siblings (CanManageMfa, 'auth'),
     and it can only ever write to the caller's own device row.
     """
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
     @extend_schema(
