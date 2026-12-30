@@ -257,6 +257,7 @@ MIDDLEWARE = [
     "accounts.api_key_auth.RefuseStrayApiKeyMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "accounts.sessions.factor_session_middleware",
     # Staff preferences (timezone/language/theme) for /admin/, resolved from
     # the user's row and always deactivated before the next request.
     "backoffice.middleware.StaffPreferenceMiddleware",

@@ -84,8 +84,9 @@ class ApiKeyCreateSerializer(serializers.Serializer):
         default=None,
         help_text="Per 24 hours. Both limits are required with refunds.create.",
     )
+    # Room for a recovery code, so that it is refused by name, not by length.
     code = serializers.CharField(
-        max_length=16, help_text="A fresh code from your authenticator app."
+        max_length=32, help_text="A fresh code from your authenticator app."
     )
 
 

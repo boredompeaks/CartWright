@@ -1124,6 +1124,7 @@ class AuthThrottleTests(ApiTestCase):
             "mfa-confirm": "auth",
             "mfa-disable": "auth",
             "mfa-trust": "auth",
+            "mfa-recovery-codes": "auth",
             "address-list": "auth",
             "address-detail": "auth",
             "wishlist-list": "auth",

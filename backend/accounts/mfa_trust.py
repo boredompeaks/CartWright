@@ -12,6 +12,8 @@ from django.conf import settings
 from django.core import signing
 from django.utils import timezone
 
+from .models import FactorGeneration
+
 SECONDS_PER_DAY = 86400
 # Own salt: a token minted for another purpose can never be replayed as a trust cookie.
 TRUST_SALT = "accounts.mfa.trusted-device"
@@ -34,8 +36,11 @@ def grant_trust(device):
     return deadline
 
 
-def bind_trust_cookie(response, user, device):
-    """Attach the signed (user, device) trust marker to ``response``.
+def bind_trust_cookie(response, user, device, generation):
+    """Attach the signed (user, device, generation) trust marker to ``response``.
+
+    Read ``generation`` before ``device``, so that a replacement racing this
+    grant leaves a marker that is already stale.
 
     HttpOnly so injected script cannot read or forge it, and SameSite=Strict so
     it is not sent on a cross-site navigation; ``max_age`` is the device's
@@ -44,7 +49,10 @@ def bind_trust_cookie(response, user, device):
     remaining = int((device.trusted_until - timezone.now()).total_seconds())
     response.set_cookie(
         settings.MFA_TRUST_COOKIE_NAME,
-        signing.dumps({"user": user.pk, "device": device.pk}, salt=TRUST_SALT),
+        signing.dumps(
+            {"user": user.pk, "device": device.pk, "generation": generation},
+            salt=TRUST_SALT,
+        ),
         max_age=max(remaining, 0),
         httponly=True,
         secure=not settings.DEBUG,
@@ -57,8 +65,8 @@ def is_trusted_device(request, user, device):
     """True only when THIS request comes from a device ``user`` trusted.
 
     Both halves must hold: the server-side grant has not lapsed, and the caller
-    presents an unexpired, untampered marker naming this user and this very
-    device row. It is the only skip decision in the system, shared by the staff
+    presents an unexpired, untampered marker naming this user, this device row
+    and the current factor generation. It is the only skip decision in the system, shared by the staff
     API and the Django admin form.
     """
     if device.trusted_until is None or device.trusted_until <= timezone.now():
@@ -76,4 +84,8 @@ def is_trusted_device(request, user, device):
         # Tampered, wrong salt, or older than the TTL (SignatureExpired is a
         # BadSignature): all of them mean "challenge".
         return False
-    return claimed.get("user") == user.pk and claimed.get("device") == device.pk
+    return (
+        claimed.get("user") == user.pk
+        and claimed.get("device") == device.pk
+        and claimed.get("generation") == FactorGeneration.of(user)
+    )
