@@ -3,11 +3,13 @@
 from django.db.models import Q
 from django.utils import timezone
 
+import orders.refunds.gateway as gateway
 from common.money import quantize_money
 
 from ..models import Refund
 from ..provider import REFUND_ATTEMPT_NOTE
 from .amounts import minor_units
+from .errors import RefundGatewayError
 from .gateway import gateway_refund_key
 
 
@@ -133,6 +135,28 @@ def record_settles_row(record, order, expired, gateway_refund_id):
         )
     except Exception:
         return False
+
+
+def listed_attempt_refund(order, refund):
+    """The id of the refund the provider already made for this attempt, or None.
+
+    Raises ``RefundGatewayError`` when the listing cannot answer, so the caller
+    never sends again on a guess. A listing may lag a refund just created; the
+    idempotency key covers that window.
+    """
+    try:
+        records = gateway.list_refunds(order.razorpay_payment_id)
+    except Exception as exc:
+        raise RefundGatewayError(f"refund listing failed: {exc}") from exc
+    named = [record for record in records if record_is_owned_by(record, refund)]
+    if not named:
+        return None
+    if len(named) == 1 and record_settles_row(named[0], order, refund, named[0].id):
+        return named[0].id
+    ids = ", ".join(str(record.id) for record in named)
+    raise RefundGatewayError(
+        f"gateway refund(s) {ids} name this attempt but cannot settle it"
+    )
 
 
 def attach_gateway_id(expired, gateway_refund_id):

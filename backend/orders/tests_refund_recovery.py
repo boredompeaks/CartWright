@@ -17,6 +17,7 @@ from django.core.management import CommandError, call_command
 from django.db import connection
 from django.test import TransactionTestCase, override_settings, tag
 
+from common.notifications import drain_notifications
 from orders.management.commands import sweep_refund_reservations as sweep_command
 from orders.models import Refund
 from orders.provider import (
@@ -192,6 +193,12 @@ class ProviderKeyConflictTests(_Recovery, RefundInFlightBase):
 @tag("orders")
 @override_settings(ALERT_RECIPIENTS=STAFF)
 class UnknownOutcomeAlertTests(_Recovery, RefundInFlightBase):
+    def sweep(self, *args):
+        try:
+            super().sweep(*args)
+        finally:
+            drain_notifications()
+
     def test_staff_are_told_once_about_each_unknown_refund(self):
         order = self.captured_order()
         row = self.timed_out(order)
@@ -288,6 +295,9 @@ class SweepRaceTests(_Recovery, TransactionTestCase):
             return {"id": "rfnd_SLOW1"}
 
         with mock.patch.object(razorpay, "Client") as client:
+            client.return_value.payment.fetch_multiple_refund.return_value = {
+                "items": []
+            }
             client.return_value.refund.create.side_effect = create
             first = self.start(lambda: self.refund(order), errors)
             self.assertTrue(in_call.wait(timeout=20))

@@ -548,6 +548,9 @@ class ReconcileCommandTests(RefundInFlightBase):
                 self.fetch_calls.append((payment_id, refund_id))
                 raise ProviderRefundNotFound(refund_id)
 
+            def list_refunds_for_payment(self, payment_id):
+                return []
+
             def create_refund(self, payment_id, amount_minor, idempotency_key):
                 self.create_calls.append((payment_id, amount_minor, idempotency_key))
                 return "rfnd_REISSUED"
@@ -620,6 +623,9 @@ class ReconcileCommandTests(RefundInFlightBase):
                 if refund_id == "rfnd_B":
                     return _record("rfnd_B", payment_id, 10000)
                 raise ProviderRefundNotFound(refund_id)
+
+            def list_refunds_for_payment(self, payment_id):
+                return []
 
             def create_refund(self, payment_id, amount_minor, idempotency_key):
                 self.create_calls.append((payment_id, amount_minor, idempotency_key))
@@ -815,8 +821,9 @@ class ReconcileCommandTests(RefundInFlightBase):
         Refund.objects.create(
             order=order,
             amount=Decimal("300.00"),
-            reason="echo already bound",
+            reason="another attempt's refund",
             kind=Refund.Kind.PARTIAL,
+            idempotency_key="another-attempt",
             status=Refund.Status.PROCESSED,
             gateway_refund_id="rfnd_R1",
             actor=self.staff,

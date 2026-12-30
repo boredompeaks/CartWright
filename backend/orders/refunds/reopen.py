@@ -1,5 +1,7 @@
 """Verify an unresolved attempt at the provider before reopening its row."""
 
+from types import SimpleNamespace
+
 from django.db import transaction
 from django.utils import timezone
 
@@ -19,6 +21,7 @@ from .attribution import (
     echo_candidate,
     echo_may_belong_to_another,
     expired_attempt,
+    listed_attempt_refund,
     record_attempt_note,
     record_is_owned_by,
     record_settles_row,
@@ -104,6 +107,9 @@ def recover_and_settle(
                     order=locked_order,
                     remaining=locked_order.refundable_remaining,
                     replayed=False,
+                    # The echo already booked this money: refusing the row as
+                    # overdrawn would leave it recorded nowhere.
+                    issued_at_gateway=echo_pk is not None,
                 ),
                 gateway_refund_id=gateway_refund_id,
                 request=request,
@@ -112,6 +118,42 @@ def recover_and_settle(
             )
 
     return with_deadlock_retries(_once, attempts=3)
+
+
+def settle_echoed_attempt(row, *, source):
+    """Settle a swept attempt whose refund the webhook recorded as its own row.
+
+    The provider listing proves which echo carries the attempt note; the stored
+    delivery does not keep it. Returns the receipt, or None when nothing is
+    proven. Raises ``RefundGatewayError`` when the listing cannot answer.
+    """
+    order = row.order
+    echoes = Refund.objects.filter(
+        order=order,
+        status=Refund.Status.PROCESSED,
+        idempotency_key__isnull=True,
+        gateway_refund_id__isnull=False,
+        amount=row.amount,
+    )
+    if not echoes.exists():
+        return None
+    gateway_refund_id = listed_attempt_refund(order, row)
+    echo = echoes.filter(gateway_refund_id=gateway_refund_id).first()
+    if echo is None:
+        return None
+    try:
+        return recover_and_settle(
+            expired=row,
+            order=order,
+            echo_pk=echo.pk,
+            echo_owned_by_note=True,
+            gateway_refund_id=gateway_refund_id,
+            request=SimpleNamespace(user=None),
+            source=source,
+            on_settled=None,
+        )
+    except (ExpiredRowChanged, EchoNotAdoptable):
+        return None
 
 
 def _fetch_expired_refund(request, order, expired, gateway_refund_id, source):

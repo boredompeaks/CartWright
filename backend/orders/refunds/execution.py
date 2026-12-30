@@ -1,5 +1,7 @@
 """One committed reservation: the gateway call, then settlement."""
 
+from dataclasses import replace
+
 from django.db import DatabaseError, OperationalError, transaction
 from django.utils import timezone
 
@@ -9,6 +11,7 @@ import orders.refunds.settlement as settlement
 from .._deadlock import with_deadlock_retries
 from ..models import Refund
 from ._log import logger
+from .attribution import listed_attempt_refund
 from .audit import record_refused, record_unknown
 from .errors import (
     RefundGatewayError,
@@ -32,6 +35,20 @@ def execute_reservation(reservation, request, *, source, on_settled):
     refund = reservation.refund
     amount = refund.amount
     order_id = order.pk
+    settle = {"request": request, "source": source, "on_settled": on_settled}
+
+    # An earlier attempt may have reached the provider, which documents no lifetime
+    # for the key that dedupes a resend: ask what it already holds first.
+    if refund.gateway_refund_id is None and refund.gateway_attempted_at is not None:
+        try:
+            listed = listed_attempt_refund(order, refund)
+        except RefundGatewayError as exc:
+            _hold_unknown(reservation, request, source, exc)
+            raise
+        if listed is not None:
+            return _settle(
+                replace(reservation, issued_at_gateway=True), listed, **settle
+            )
 
     # Durable attempt evidence BEFORE the request can leave: if the process dies, the
     # sweep sees a possibly-moved attempt, not an untouched reservation. The
@@ -97,27 +114,38 @@ def execute_reservation(reservation, request, *, source, on_settled):
         )
         raise
     except RefundGatewayError as exc:
-        # AMBIGUOUS: money may have moved. Do NOT touch the row: it stays PENDING with
-        # its committed reserved_until, blocking a second refund until the sweep.
-        held_until = refund.reserved_until
-        logger.warning(
-            "Refund gateway outcome UNKNOWN for refund %s (order %s, "
-            "amount %s): %s. Reservation is held until %s and the row stays "
-            "PENDING for reconciliation.",
-            refund.pk,
-            order_id,
-            amount,
-            exc,
-            held_until,
-        )
-        record_unknown(request, refund, order, amount, held_until, source)
-        # task: PR193-delta2 -- release only our claim; reserved_until is NOT renewed.
-        if reservation.claim_token is not None:
-            Refund.objects.filter(
-                pk=refund.pk, claim_token=reservation.claim_token
-            ).update(claim_token=None, updated_at=timezone.now())
+        _hold_unknown(reservation, request, source, exc)
         raise
 
+    return _settle(reservation, gateway_refund_id, **settle)
+
+
+def _hold_unknown(reservation, request, source, exc):
+    """AMBIGUOUS: money may have moved, so the row stays PENDING."""
+    refund = reservation.refund
+    order = reservation.order
+    # Its committed reserved_until blocks a second refund until the sweep.
+    held_until = refund.reserved_until
+    logger.warning(
+        "Refund gateway outcome UNKNOWN for refund %s (order %s, "
+        "amount %s): %s. Reservation is held until %s and the row stays "
+        "PENDING for reconciliation.",
+        refund.pk,
+        order.pk,
+        refund.amount,
+        exc,
+        held_until,
+    )
+    record_unknown(request, refund, order, refund.amount, held_until, source)
+    # task: PR193-delta2 -- release only our claim; reserved_until is NOT renewed.
+    if reservation.claim_token is not None:
+        Refund.objects.filter(pk=refund.pk, claim_token=reservation.claim_token).update(
+            claim_token=None, updated_at=timezone.now()
+        )
+
+
+def _settle(reservation, gateway_refund_id, *, request, source, on_settled):
+    refund = reservation.refund
     try:
         # (#115) Only the settlement retries, never the gateway call.
         return with_deadlock_retries(

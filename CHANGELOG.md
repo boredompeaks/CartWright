@@ -66,6 +66,11 @@ All notable changes to Cartwright are recorded here. The format follows
   it belongs to, instead of adding a second row and leaving the order blocked.
 - A gateway conflict about the refund idempotency key is treated as an unknown
   outcome, not as a refusal that releases the money.
+- A refund retry asks the gateway what it already refunded before sending again,
+  and sends nothing while the gateway cannot say.
+- A refund whose notification arrived before the sweep now settles by itself,
+  instead of blocking the order. The unknown-outcome mail covers only refunds
+  still unresolved, including held-capture refunds, and survives a mail outage.
 - A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the

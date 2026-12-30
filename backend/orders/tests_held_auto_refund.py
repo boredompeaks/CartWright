@@ -140,6 +140,9 @@ class CountingAdapter:
             raise ProviderUnavailable("gateway timeout")
         return refund_id
 
+    def list_refunds_for_payment(self, payment_id):
+        return []  # a listing that has not caught up: the key must dedupe
+
     def fetch_refund(self, payment_id, refund_id):
         type(self).calls.append(("fetch_refund", payment_id, refund_id))
         if type(self).fetch_record is not None:

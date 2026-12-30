@@ -26,8 +26,11 @@ The sweep is deliberately visible, never a silent release:
   cannot race the writer's marker commit;
 * every swept row is logged with the reason code and printed with its order
   and amount, and the summary line reports the count;
-* staff are mailed the rows this run made ``reconcile_required``. A row is
-  swept once, so later runs do not repeat it.
+* a ``reconcile_required`` row whose refund the webhook recorded separately is
+  settled once the provider listing names it (and retried each pass until the
+  listing answers);
+* staff are mailed, once per attempt, the rows still unresolved. A held-capture
+  refund is retried by itself first, so it is mailed only if it stays unknown.
 
 ``--dry-run`` reports the same candidates and changes nothing. Any unexpected
 error exits 1 through ``CommandError`` rather than looking like a clean sweep.
@@ -37,11 +40,18 @@ import logging
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from ops.alerts import notify_refund_outcome_unknown
+from ops.alerts import queue_refund_outcome_unknown
+from orders.held_refund_worker import KEY_PREFIX
 from orders.models import Refund
-from orders.refunds import transition_refund
+from orders.refunds import (
+    RESERVATION_TTL,
+    RefundGatewayError,
+    settle_echoed_attempt,
+    transition_refund,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +91,7 @@ class Command(BaseCommand):
         )
 
         swept = 0
-        unknown = []
+        unknown = 0
         try:
             for candidate in candidates:
                 failure_code = self._settle_lapsed(candidate, now=now, dry_run=dry_run)
@@ -89,11 +99,13 @@ class Command(BaseCommand):
                     continue
                 swept += 1
                 if failure_code == Refund.FailureCode.RECONCILE_REQUIRED:
-                    unknown.append(candidate[:3])
+                    unknown += 1
+            if not dry_run:
+                self._settle_echoed()
         finally:
-            # Rows already committed are never selected again, so tell staff
-            # about them even when a later row fails.
-            notify_refund_outcome_unknown(unknown)
+            # Runs after a failed pass too: rows already committed stay unresolved.
+            if not dry_run:
+                self._report_unresolved(now)
 
         if dry_run:
             self.stdout.write(
@@ -103,7 +115,51 @@ class Command(BaseCommand):
         else:
             self.stdout.write(
                 f"swept {swept} expired refund reservation(s) "
-                f"({len(unknown)} reconcile_required)"
+                f"({unknown} reconcile_required)"
+            )
+
+    def _settle_echoed(self):
+        rows = Refund.objects.filter(
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+            reconciled_absent_at__isnull=True,
+            gateway_refund_id__isnull=True,
+        ).select_related("order")
+        for row in rows.order_by("pk"):
+            try:
+                receipt = settle_echoed_attempt(row, source="SWEEP")
+            except RefundGatewayError as exc:
+                logger.warning("Refund %s stays unresolved: %s", row.pk, exc)
+                continue
+            if receipt is not None:
+                self.stdout.write(
+                    f"settled refund {row.pk} (order {row.order_id}) "
+                    f"from its webhook record"
+                )
+
+    def _report_unresolved(self, now):
+        unknown = Q(
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+        )
+        held = Q(idempotency_key__startswith=KEY_PREFIX)
+        # A held refund retries on its own: give it a second reservation window.
+        stuck_held = held & Q(
+            gateway_attempted_at__isnull=False,
+            created_at__lte=now - 2 * RESERVATION_TTL,
+        )
+        with transaction.atomic():
+            queue_refund_outcome_unknown(
+                list(
+                    Refund.objects.select_for_update(skip_locked=True)
+                    .filter(reconciled_absent_at__isnull=True)
+                    .filter(
+                        (unknown & ~held)
+                        | (stuck_held & (unknown | Q(status=Refund.Status.PENDING)))
+                    )
+                    .order_by("pk")
+                ),
+                now=now,
             )
 
     def _settle_lapsed(self, candidate, *, now, dry_run):

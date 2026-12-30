@@ -124,7 +124,8 @@ On a timeout, a `502` or a `429`, send the same request again with the same valu
 After a timeout or a `502` the outcome is not known yet, and the resend can answer
 `409` "already in progress" for up to about 15 minutes. That is expected: keep
 resending the same request a few minutes apart, and the store then finishes it
-without paying twice. Do not use a new value, which asks for a new refund. Until
+without paying twice: it asks the gateway what it already refunded before sending
+again, and answers `502` while the gateway cannot say. Do not use a new value, which asks for a new refund. Until
 it is resolved, other refunds on that order can be refused too.
 
 A refusal carries `error` saying which of these it is:
@@ -137,7 +138,7 @@ A refusal carries `error` saying which of these it is:
 | 403 | lacks the `refunds.create` scope | Create a new key with it |
 | 403 | your role does not allow `refunds.create` | A staff administrator gives the owner a role that does |
 | 409 | already in progress | Resend the same request later |
-| 409 | gateway outcome is unknown | Resend the earlier refund's request with its own value, or staff run `manage.py reconcile_refund_attempts --order <id>` |
+| 409 | gateway outcome is unknown | The store usually settles it within 15 minutes: retry then. Otherwise resend the earlier refund's request with its own value |
 | 409 | above what is left for 24 hours | Retry later, or a signed-in person issues it |
 | 409 | no refund limits, or the key was revoked | Create a new key |
 | 409 | different amount or reason | Resend the original, or use a new value for a new refund |

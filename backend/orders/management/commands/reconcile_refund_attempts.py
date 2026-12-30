@@ -6,8 +6,8 @@ the refund admission gate is blocking the order until this command answers.
 It never guesses from local state - the provider listing is the oracle:
 
 * exactly one refund for the payment matches the row's amount and currency,
-  is ``processed`` and unbound: bind its id and settle the row PROCESSED
-  through the normal settlement path (payment dimension, audit, event);
+  is ``processed`` and unbound, or bound only to the row a webhook recorded
+  for it: bind its id and settle the row PROCESSED through the normal settlement path (payment dimension, audit, event);
 * no listed refund can be this attempt's: after a grace window longer than
   the provider socket timeout, the attempt provably moved nothing. The row
   stays FAILED reconcile_required for its trail, but ``reconciled_absent_at``
@@ -40,6 +40,7 @@ from orders.provider import (
     list_refunds_for_payment,
 )
 from orders.refunds import (
+    EchoNotAdoptable,
     ExpiredRowChanged,
     gateway_refund_key,
     recover_and_settle,
@@ -55,10 +56,24 @@ SOURCE = "RECONCILE"
 ABSENCE_GRACE = timedelta(seconds=settings.RAZORPAY_TIMEOUT + 60)
 
 
+def _echoes_of(row):
+    """Rows a webhook recorded for money that may be this attempt's."""
+    return Refund.objects.filter(
+        order_id=row.order_id,
+        status=Refund.Status.PROCESSED,
+        idempotency_key__isnull=True,
+        amount=row.amount,
+    )
+
+
 def _ids_bound_elsewhere(row):
-    """Gateway refund ids that already belong to another row."""
+    """Gateway refund ids that belong to another row.
+
+    An echo is not a rival: the attempt note on the listed refund decides.
+    """
     return set(
         Refund.objects.exclude(pk=row.pk)
+        .exclude(pk__in=_echoes_of(row).values("pk"))
         .exclude(gateway_refund_id__isnull=True)
         .exclude(gateway_refund_id="")
         .values_list("gateway_refund_id", flat=True)
@@ -279,17 +294,19 @@ class Command(BaseCommand):
         if dry_run:
             self.stdout.write(f"{label}: would adopt gateway refund {record.id}")
             return "adopted"
+        echo = _echoes_of(row).filter(gateway_refund_id=record.id).first()
         try:
             receipt = recover_and_settle(
                 expired=row,
                 order=order,
-                echo_pk=None,
+                echo_pk=echo.pk if echo else None,
+                echo_owned_by_note=echo is not None,
                 gateway_refund_id=record.id,
                 request=SimpleNamespace(user=None),
                 source=SOURCE,
                 on_settled=None,
             )
-        except ExpiredRowChanged:
+        except (ExpiredRowChanged, EchoNotAdoptable):
             self.stdout.write(f"{label}: row changed concurrently; skipped")
             return "ambiguous"
         if receipt.refund.status != Refund.Status.PROCESSED:

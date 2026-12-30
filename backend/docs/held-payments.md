@@ -80,17 +80,17 @@ Check the dashboard again (step 2), then:
 - `failed` / `provider_refused`: no money moved. Fix the cause shown in the log
   (for example gateway balance, or a partial refund as in step 2) and repeat
   step 3.
-- `pending`, or `failed` / `reconcile_required`: the outcome is unknown and the
-  store blocks a second refund. A sweep runs every five minutes, turns a
-  `pending` row older than 10 minutes into `failed` / `reconcile_required` and
-  mails `ALERT_RECIPIENTS`. If a row stays `pending` past 15 minutes, the worker
-  or beat is down: start it, or run the sweep yourself:
+- `pending`, or `failed` / `reconcile_required`: the outcome is not known yet and
+  the store blocks a second refund. Usually you do nothing: a sweep every five
+  minutes settles whatever it can prove from the gateway, and mails
+  `ALERT_RECIPIENTS` what it could not. If a row stays `pending` past 15 minutes,
+  the worker or beat is down: start it, or run the sweep yourself:
 
   ```sh
   docker compose exec backend python manage.py sweep_refund_reservations
   ```
 
-  Then ask the gateway (the first command writes nothing):
+  If you got the mail, ask the gateway (the first command writes nothing):
 
   ```sh
   docker compose exec backend python manage.py reconcile_refund_attempts --order ORDER_ID --dry-run
@@ -104,25 +104,10 @@ Check the dashboard again (step 2), then:
   | `adopted gateway refund` | the money moved and is now recorded: step 4 |
   | `verified absent at the gateway` | no money moved: repeat step 3 |
   | `younger than the absence grace window` | wait two minutes, run it again |
-  | `already bound to another row` | see "Later refunds stay blocked" |
-  | any other `operator review` | stop and escalate |
+  | any other `operator review` | do not refund again; escalate |
 
-  If the order is gone from the step 1 list, nothing more is needed.
-
-### Later refunds stay blocked
-
-A refund timed out, the gateway's webhook recorded it as a separate
-`Processed` row, and the command says `already bound to another row`. That
-money is refunded and counted: **do not refund it again**. The store will keep
-refusing admin refunds for this order.
-
-1. If money is still owed, check what the dashboard shows as refunded, then
-   refund the rest there.
-2. The store catches up from the `refund.processed` webhook: Admin → Refunds
-   shows a new `Processed` row with the dashboard's refund id, and the order
-   leaves the step 1 list once the whole total is back. Continue with step 4. If
-   no row appears, escalate.
-3. The old `failed` row stays. Note its id in your ticket.
+  If the order is gone from the step 1 list, nothing more is needed. If the
+  gateway cannot list refunds, every step here waits: try again when it can.
 
 ## 5. The gateway has money but the store does not show the order as paid
 
