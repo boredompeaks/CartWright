@@ -13,6 +13,8 @@ All notable changes to Cartwright are recorded here. The format follows
   signed-in session take `enrollment_token` beside the username and password. An
   admin issues it from the staff user page. Enrolled accounts need no change.
   Run the migration as usual.
+- **Trusted browsers are asked for a code again.** "Trust this device" from
+  1.0.0 no longer applies, and it now ends when the authenticator changes.
 
 ### Added
 

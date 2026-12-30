@@ -11,7 +11,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from accounts.mfa_enrollment import end_access, replace_recovery_codes
-from accounts.models import TOTPDevice
+from accounts.models import FactorGeneration, TOTPDevice
 from common import totp
 from common.models import AuditEvent
 from orders.locking import lock_user
@@ -75,6 +75,7 @@ class Command(BaseCommand):
                 ]
             )
             codes = replace_recovery_codes(user)
+            FactorGeneration.bump(user)
             uri = totp.otpauth_uri(device.secret, user.username)
             # Emit inside the transaction: if stdout fails, the write rolls back
             # and a retry starts clean.

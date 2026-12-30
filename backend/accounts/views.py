@@ -1618,6 +1618,10 @@ class MFADisableView(APIView):
     Disabling requires a valid code from the enabled device, so a stolen session
     or password alone cannot strip the factor. The row survives (enrollment
     history) but the secret is dead for verification; re-enrollment mints a new one.
+
+    Other sign-ins end. A refresh cookie sent with this request is replaced:
+    call token/refresh, then mfa/setup to enroll again. A Bearer-only client
+    cannot, so it needs an enrollment token from an administrator.
     """
 
     permission_classes = [IsMfaRequired]
@@ -1747,6 +1751,7 @@ class MFATrustDeviceView(APIView):
         },
     )
     def post(self, request):
+        generation = FactorGeneration.of(request.user)
         device = TOTPDevice.active_for(request.user)
         if device is None:
             return Response(
@@ -1769,4 +1774,4 @@ class MFATrustDeviceView(APIView):
                 "trust_days": settings.MFA_TRUST_DAYS,
             }
         )
-        return mfa_trust.bind_trust_cookie(response, request.user, device)
+        return mfa_trust.bind_trust_cookie(response, request.user, device, generation)

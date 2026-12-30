@@ -3,12 +3,14 @@
 import json
 import re
 import threading
+import time
 from datetime import timedelta
 from io import StringIO
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth.models import Group, Permission, User
-from django.core import mail
+from django.core import mail, signing
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
@@ -318,6 +320,14 @@ class EnrollmentTokenTests(OnboardingCase):
         self.joiner.save(update_fields=["last_login"])
         self.enroll(token)
 
+    def test_the_token_cannot_be_read_after_a_minute(self):
+        client, posted = self.act()
+        later = time.time() + 61
+        with mock.patch.object(signing.time, "time", return_value=later):
+            response = client.get(posted.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("token", response.context)
+
     def test_reloading_the_result_page_cannot_reset_again(self):
         client = self.admin(self.owner)
         url = action_url(self.joiner, "reset")
@@ -494,6 +504,58 @@ class SessionTests(OnboardingCase):
         self.assertEqual(self.refresh(mine), 200)
         self.assertEqual(self.post("mfa/setup", {}, mine).status_code, 200)
 
+    def change_factor(self, client):
+        """Replace, then disable; returns the two replies that end sign-ins."""
+        setup = self.post("mfa/setup", {"code": self.codes[2]}, client)
+        secret = setup.data["secret"]
+        replaced = self.post("mfa/confirm", {"code": code_now(secret)}, client)
+        yield replaced
+        TOTPDevice.objects.update(last_used_counter=None)
+        yield self.post("mfa/disable", {"code": code_now(secret)}, client)
+
+    def assert_no_refresh_issued(self, client, cookie=None):
+        for response in self.change_factor(client):
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertNotIn("refresh", response.data)
+            self.assertNotIn(settings.JWT_REFRESH_COOKIE_NAME, response.cookies)
+            if cookie:
+                client.cookies[settings.JWT_REFRESH_COOKIE_NAME] = cookie
+
+    def test_a_caller_without_a_refresh_cookie_is_issued_none(self):
+        mine = self.sign_in(self.codes[0])
+        mine.cookies.clear()
+        self.assert_no_refresh_issued(mine)
+
+    def test_another_users_refresh_cookie_is_not_carried_over(self):
+        mine = self.sign_in(self.codes[0])
+        User.objects.create_user("shopper", "shopper@example.com", PASSWORD)
+        theirs = APIClient()
+        self.api_login("shopper", client=theirs)
+        cookie = theirs.cookies[settings.JWT_REFRESH_COOKIE_NAME].value
+        mine.cookies[settings.JWT_REFRESH_COOKIE_NAME] = cookie
+        self.assert_no_refresh_issued(mine, cookie)
+
+    def test_another_users_session_is_not_carried_over(self):
+        mine = self.sign_in(self.codes[0])
+        colleague = staff("colleague")
+        mine.force_login(colleague)
+        for response in self.change_factor(mine):
+            self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(mine.session["mfa_generation"], 0)
+
+    def test_after_disabling_a_bearer_only_client_is_told_the_ways_back(self):
+        mine = self.sign_in(self.codes[0])
+        mine.cookies.clear()
+        TOTPDevice.objects.update(last_used_counter=None)
+        code = code_now(TOTPDevice.objects.get().secret)
+        self.post("mfa/disable", {"code": code}, mine)
+
+        refusal = self.post("mfa/setup", {}, mine)
+
+        self.assertEqual(refusal.status_code, 403, refusal.data)
+        for way in ("refresh", "sign in again", "administrator"):
+            self.assertIn(way, refusal.data["error"].lower())
+
     def test_the_browser_that_replaced_the_device_stays_signed_in(self):
         browser = self.sign_in(self.codes[0])
         browser.force_login(self.joiner)
@@ -648,6 +710,12 @@ class SuperuserCommandTests(FrozenClock, ApiTestCase):
         codes = re.findall(r"^    ([0-9a-f-]{23})$", second, re.M)
         self.assertEqual(len(codes), 8)
         self.assertTrue(RecoveryCode.spend(owner, codes[0]))
+
+    def test_enrolling_again_ends_sessions_from_before(self):
+        browser = Client()
+        browser.force_login(superuser())
+        self.run_command()
+        self.assertEqual(browser.get("/admin/").status_code, 302)
 
 
 @skipUnlessDBFeature("has_select_for_update")

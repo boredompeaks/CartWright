@@ -59,7 +59,7 @@ from rest_framework.throttling import ScopedRateThrottle
 
 from accounts import mfa_trust
 from accounts.admin import ADMIN_LOGIN_THROTTLE_MESSAGE, AdminLoginThrottle
-from accounts.models import TOTPDevice
+from accounts.models import FactorGeneration, TOTPDevice
 from accounts.serializers import StorefrontTokenObtainPairSerializer
 from common import permissions as common_permissions
 from common import qr, totp
@@ -126,9 +126,14 @@ def make_role_staff(username, role):
 
 
 def trust_marker(user, device):
-    """The signed (user, device) cookie ``mfa_trust.bind_trust_cookie`` sends."""
+    """The signed cookie ``mfa_trust.bind_trust_cookie`` sends."""
     return signing.dumps(
-        {"user": user.pk, "device": device.pk}, salt=mfa_trust.TRUST_SALT
+        {
+            "user": user.pk,
+            "device": device.pk,
+            "generation": FactorGeneration.of(user),
+        },
+        salt=mfa_trust.TRUST_SALT,
     )
 
 
@@ -1418,16 +1423,34 @@ class MfaTrustDeviceTests(ApiTestCase):
         chief_device.save(update_fields=["trusted_until"])
         self.device.trusted_until = mfa_trust.trust_deadline()
         self.device.save(update_fields=["trusted_until"])
-        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = signing.dumps(
-            {"user": chief.pk, "device": chief_device.pk}, salt=mfa_trust.TRUST_SALT
+        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = trust_marker(
+            chief, chief_device
         )
+        self.challenge(self.login())
+
+    def test_trusting_after_a_new_factor_does_not_revive_an_old_browser(self):
+        self.grant()
+        FactorGeneration.bump(self.boss)
+        # Another browser's grant puts the TTL back on the same device row.
+        self.device.trusted_until = mfa_trust.trust_deadline()
+        self.device.save(update_fields=["trusted_until"])
+        self.challenge(self.login())
+
+    def test_a_factor_replaced_while_trusting_leaves_the_marker_stale(self):
+        real = mfa_trust.grant_trust
+
+        def replaced_meanwhile(device):
+            FactorGeneration.bump(self.boss)
+            return real(device)
+
+        with mock.patch.object(mfa_trust, "grant_trust", replaced_meanwhile):
+            self.grant()
         self.challenge(self.login())
 
     def test_a_marker_for_another_device_row_is_refused(self):
         self.grant()
-        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = signing.dumps(
-            {"user": self.boss.pk, "device": self.device.pk + 999},
-            salt=mfa_trust.TRUST_SALT,
+        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = trust_marker(
+            self.boss, TOTPDevice(pk=self.device.pk + 999)
         )
         self.challenge(self.login())
 
@@ -1435,10 +1458,7 @@ class MfaTrustDeviceTests(ApiTestCase):
         self.grant()
         stale = totp.now() - (settings.MFA_TRUST_DAYS + 1) * mfa_trust.SECONDS_PER_DAY
         with mock.patch.object(signing.time, "time", return_value=stale):
-            cookie = signing.dumps(
-                {"user": self.boss.pk, "device": self.device.pk},
-                salt=mfa_trust.TRUST_SALT,
-            )
+            cookie = trust_marker(self.boss, self.device)
         self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = cookie
         with mock.patch.object(signing.time, "time", return_value=totp.now()):
             self.challenge(self.login())
@@ -1780,8 +1800,8 @@ class AdminMfaTrustDeviceTests(ApiTestCase):
         chief_device.trusted_until = mfa_trust.trust_deadline()
         chief_device.save(update_fields=["trusted_until"])
         self.grant()
-        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = signing.dumps(
-            {"user": chief.pk, "device": chief_device.pk}, salt=mfa_trust.TRUST_SALT
+        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = trust_marker(
+            chief, chief_device
         )
         self.challenged(self.admin_login())
 
