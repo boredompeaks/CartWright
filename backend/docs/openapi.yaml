@@ -616,9 +616,9 @@ paths:
   /api/v1/account/mfa/setup/:
     post:
       operationId: account_mfa_setup_create
-      description: Returns a new authenticator secret and QR code. Staff without a
-        device yet may send username and password instead of a token, and nothing
-        changes until you confirm.
+      description: Returns a new authenticator secret and QR code, and two-factor
+        stays off until you confirm it. Staff without a device yet may send username
+        and password instead of a token.
       summary: Start two-factor setup
       tags:
       - 'Admin: Sign-in'

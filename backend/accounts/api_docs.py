@@ -207,9 +207,9 @@ mfa_status = operation(
 mfa_setup = operation(
     ADMIN_SIGN_IN,
     "Start two-factor setup",
-    "Returns a new authenticator secret and QR code. Staff without a device "
-    "yet may send username and password instead of a token, and nothing "
-    "changes until you confirm.",
+    "Returns a new authenticator secret and QR code, and two-factor stays off "
+    "until you confirm it. Staff without a device yet may send username and "
+    "password instead of a token.",
     sends={"username": "staff_example", "password": "correct-horse-battery-example"},
 )
 mfa_confirm = operation(
