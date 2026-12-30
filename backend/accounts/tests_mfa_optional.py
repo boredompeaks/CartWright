@@ -198,8 +198,9 @@ class OptionalEnrollmentTests(DoorCase):
         client = self.session(self.joiner, self.fresh_code(secret))
         created = self.make_key(client, secret)
         self.assertEqual(created.status_code, 201, created.data)
+        detail = f"/api/v1/store/products/{product.slug}/"
         edited = APIClient().patch(
-            f"/api/v1/store/products/{product.slug}/",
+            detail,
             {"name": "Renamed"},
             format="json",
             HTTP_AUTHORIZATION=f"ApiKey {created.data['key']}",
