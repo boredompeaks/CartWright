@@ -27,6 +27,7 @@ from orders.models import Order
 from products.models import StockMovement
 
 from .alerts import check_payment_failure_spike, last_backup_at
+from .health_probe import public_health
 from .models import SiteSettings
 from .services import (
     check_stock_alerts,
@@ -41,53 +42,14 @@ from .services import (
 # config).
 AUDIT_PAGE_SIZE = 50
 
-# What the anonymous probe may carry: release waiters gate on the HTTP status
-# alone, so the body needs only the checks that drive it plus the pre-launch
-# shipping marker. A whitelist, not a blacklist -- counts and ages stay staff-only
-# (notification_outbox_healthy is the one notification bool the status depends on).
-PUBLIC_HEALTH_CHECKS = (
-    "database",
-    "media_writable",
-    "shipping_configured",
-    "notification_outbox_healthy",
-)
-
-# Top-level keys /health/ strips; get_health() still computes them for the
-# dashboard and health_detail.
-STAFF_ONLY_HEALTH_KEYS = frozenset(
-    {
-        "pending_orders",
-        "carts",
-        "low_stock",
-        "out_of_stock",
-        "low_stock_threshold",
-        "stock_alert_checked",
-    }
-)
-
-
-def _public_health(health):
-    """Project get_health()'s full payload onto the public contract.
-
-    Subtract by name rather than rebuilding: the error-envelope seam substitutes arbitrary 503 bodies, and dropping unknown keys would swallow the envelope the middleware is about to wrap.
-    """
-    body = {k: v for k, v in health.items() if k not in STAFF_ONLY_HEALTH_KEYS}
-    checks = body.get("checks")
-    if checks is not None:
-        body["checks"] = {k: v for k, v in checks.items() if k in PUBLIC_HEALTH_CHECKS}
-    return body
-
 
 def health(request):
-    """Public health endpoint: deploy-relevant checks only, no network calls; 200 ok / 503 degraded is the contract release waiters poll.
+    """Public probe: 200 ok / 503 degraded is the contract release waiters poll.
 
-    Deliberately side-effect-free: alerting for a degraded pipeline runs from
-    the worker tick (``common.tasks.drain_notification_outbox``), never from a
-    probe that may be polled by every release waiter and blackbox check.
+    Side-effect-free; degraded-pipeline alerts come from the worker tick.
     """
-    health = get_health()
-    body = {**_public_health(health), "load": pressure.current()["state"]}
-    return JsonResponse(body, status=200 if health["status"] == "ok" else 503)
+    body = public_health.get()
+    return JsonResponse(body, status=200 if body["status"] == "ok" else 503)
 
 
 # The staff probe payload (ops.services.get_health). ``checks`` is a named
