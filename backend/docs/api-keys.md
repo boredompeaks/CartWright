@@ -90,9 +90,10 @@ Scopes and limits are fixed for the life of the key. Then refund part of order
 1042, naming the action so a retry cannot pay twice:
 
 ```sh
+ACTION_ID=$(uuidgen)  # one per refund; a retry sends the same value
 curl -X POST https://store.example/api/v1/admin/orders/1042/refund/ \
   -H "Authorization: ApiKey $KEY" \
-  -H "Idempotency-Key: refund-1042-damaged-item" \
+  -H "Idempotency-Key: $ACTION_ID" \
   -H "Content-Type: application/json" \
   -d '{"amount": "250.00", "reason": "Item arrived damaged"}'
 ```

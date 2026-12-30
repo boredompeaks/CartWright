@@ -1,6 +1,7 @@
 """What one API key may do: its scopes, its mode, who may make it and what is kept."""
 
 import logging
+import sys
 from datetime import timedelta
 from decimal import Decimal
 from io import StringIO
@@ -582,7 +583,10 @@ class KeyCommandTests(ApiTestCase):
         """``KEY=$(manage.py api_keys create ...)`` must hold the key alone."""
         code = totp.totp(TEST_TOTP_SECRET, totp.now())
         out, err = StringIO(), StringIO()
-        with patch("sys.stdin", StringIO(f"{code}\n")), patch("sys.stdout", out):
+        with (
+            patch.object(sys, "stdin", StringIO(f"{code}\n")),
+            patch.object(sys, "stdout", out),
+        ):
             call_command(
                 "api_keys",
                 "create",
@@ -597,7 +601,10 @@ class KeyCommandTests(ApiTestCase):
         self.assertIn("Authenticator code: ", err.getvalue())
 
     def test_no_code_to_read_is_explained(self):
-        with patch("sys.stdin", StringIO()), self.assertRaises(CommandError) as raised:
+        with (
+            patch.object(sys, "stdin", StringIO()),
+            self.assertRaises(CommandError) as raised,
+        ):
             self.run_command("create", "operator", "n", "--scope=orders.read")
         self.assertIn("--code", str(raised.exception))
 
