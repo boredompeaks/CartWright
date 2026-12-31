@@ -69,6 +69,12 @@ def allow_enrollment(username):
 # Test uploads must never land in the developer's real media/ directory.
 TEST_MEDIA_ROOT = Path(mkdtemp(prefix="cartwright-tests-media-"))
 
+
+def refund_answer(refund_id, status="processed"):
+    """What an adapter answers to a refund create."""
+    return refund_record_from_raw({"id": refund_id, "status": status})
+
+
 ApiSettings = override_settings(
     EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
     RAZORPAY_KEY_ID=TEST_RAZORPAY_KEY_ID,
@@ -79,11 +85,6 @@ ApiSettings = override_settings(
 
 
 @ApiSettings
-def refund_answer(refund_id, status="processed"):
-    """What an adapter answers to a refund create."""
-    return refund_record_from_raw({"id": refund_id, "status": status})
-
-
 class ApiTestCase(TestCase):
     """Base class for every API test in the project."""
 
