@@ -2551,6 +2551,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/orders/{order_id}/fulfill/:
     post:
       operationId: admin_orders_fulfill_create
@@ -2641,6 +2647,12 @@ paths:
           description: Not the next step, not ready to advance, or the Idempotency-Key
             was used for another request; see `error`.
         '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '503':
           content:
             application/json:
               schema:
@@ -2779,6 +2791,12 @@ paths:
           description: Outcome unknown. Resend the same request. It can answer 409
             "already in progress" for up to about 15 minutes, so keep resending a
             few minutes apart, with the same Idempotency-Key.
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/products/bulk-price/:
     post:
       operationId: admin_products_bulk_price_create
@@ -4050,6 +4068,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Nothing paid to refund, or a request is already open.
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/apply-coupon/:
     post:
       operationId: store_orders_apply_coupon_create
@@ -4122,6 +4146,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '503':
           content:
             application/json:
               schema:
@@ -4466,6 +4496,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
       deprecated: true
   /api/v1/store/orders/guest-claim-account/:
     post:
@@ -4561,6 +4597,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
       deprecated: true
   /api/v1/store/orders/guest-recovery/:
     post:
@@ -4619,6 +4661,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '503':
           content:
             application/json:
               schema:
@@ -4818,6 +4866,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/guest/claim-account/:
     post:
       operationId: store_orders_guest_claim_account_create_2
@@ -4912,6 +4966,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/guest/recovery/:
     post:
       operationId: store_orders_guest_recovery_create_2
@@ -4969,6 +5029,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '503':
           content:
             application/json:
               schema:
@@ -5260,6 +5326,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: This order cannot be returned now; see `error`.
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/returns/{return_request_id}/:
     get:
       operationId: store_orders_returns_retrieve_2
@@ -6347,6 +6419,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/shipping/webhooks/shiprocket/:
     post:
       operationId: store_shipping_webhooks_shiprocket_create
@@ -6399,6 +6477,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '503':
           content:
             application/json:
               schema:

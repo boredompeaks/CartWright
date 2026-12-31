@@ -21,6 +21,7 @@ from rest_framework import serializers
 from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
 from rest_framework.throttling import ScopedRateThrottle
 
+from common.db_timeouts import is_money_request
 from config.api_docs import RESPONSE_NOTES
 
 # The one wire shape every error takes (common/errors.py), declared as a
@@ -42,7 +43,7 @@ class EnvelopeAutoSchema(AutoSchema):
         if operation is None:
             return None
         responses = operation["responses"]
-        for status_code in self._framework_refusals(operation):
+        for status_code in self._framework_refusals(path, operation):
             responses.setdefault(
                 status_code,
                 {
@@ -53,7 +54,7 @@ class EnvelopeAutoSchema(AutoSchema):
         operation["responses"] = dict(sorted(responses.items()))
         return operation
 
-    def _framework_refusals(self, operation):
+    def _framework_refusals(self, path, operation):
         view = self.view
         authenticators = {type(a).__name__ for a in view.get_authenticators()}
         takes_keys = "ApiKeyAuthentication" in authenticators
@@ -81,6 +82,9 @@ class EnvelopeAutoSchema(AutoSchema):
             if throttle.__name__ != "ApiKeyThrottle"
         ):
             yield "429"
+        # A lock timeout on a money path is retryable, not a client conflict.
+        if writes and is_money_request(path, self.method):
+            yield "503"
 
 
 def optional_response_fields(result, generator, request, public):
