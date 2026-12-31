@@ -4,14 +4,14 @@ import os
 
 from celery.schedules import crontab, schedule
 
-from .env import _env_bool, _env_int, _env_positive_int
-from .localization import TIME_ZONE
-from .shipping import (
+from .carriers import (
     DELHIVERY_ENABLED,
     DELHIVERY_TRACKING_POLL_SECONDS,
     SHIPROCKET_ENABLED,
     SHIPROCKET_TRACKING_POLL_SECONDS,
 )
+from .env import _env_bool, _env_int, _env_positive_int
+from .localization import TIME_ZONE
 
 # REDIS_URL is the single knob for the broker and the result backend; each can be
 # overridden. The localhost default carries no password, so a real deployment
@@ -86,7 +86,7 @@ if NOTIFICATION_DRAIN_INTERVAL_SECONDS < 1:
 
 # Reconciliation and purge run on wall-clock crontabs: an interval restarts on
 # every beat recreation, so frequent releases could postpone a daily one forever.
-# Reconciliation is hourly (its 24h window covers a missed tick), the purge daily.
+# Reconciliation is hourly at :11 (its 24h window covers a missed tick).
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 
 # Stranded held-capture intents (crash between reserve and enqueue) are

@@ -1,6 +1,6 @@
 """The at-rest encryption key and the published-secret check.
 
-Imported last so a boot missing several values still names the older guards first."""
+Imported after the other guards, so a boot missing several values names them first."""
 
 import base64
 import hashlib
@@ -11,10 +11,10 @@ from cryptography.fernet import Fernet
 from django.core.exceptions import ImproperlyConfigured
 
 from .accounts import ACCOUNT_CHALLENGE_SECRET
+from .carriers import DELHIVERY_WEBHOOK_TOKEN, SHIPROCKET_WEBHOOK_TOKEN
 from .core import _WEAK_SECRETS_ALLOWED, DEBUG, SECRET_KEY, _is_published
 from .env import _is_test_run, settings_logger_name
 from .payments import RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET
-from .shipping import DELHIVERY_WEBHOOK_TOKEN, SHIPROCKET_WEBHOOK_TOKEN
 
 # PRISTINE-13d2a (#52 P0 prerequisite): the key that encrypts secrets at rest
 # (common.fields.EncryptedCharField; the first consumer is the TOTP device

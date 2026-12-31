@@ -2,7 +2,8 @@
 
 Every deployment-shaped value is env-driven, and non-development boots fail closed
 when a required value is missing. One module per area; the import order below is
-the order the boot guards run in.
+the order the boot guards run in, so a boot with several faults names the same
+one first.
 
 The star imports carry every public name. Django also reads upper-case names that
 start with an underscore, so those are listed by hand, next to the helpers tests
@@ -48,11 +49,10 @@ from .database import (
 from .localization import *
 from .localization import _LANGUAGE_TAG, _env_time_zone, _env_language_code
 from .email import *
-from .payments import *
-from .shipping import *
-from .shipping import _shipping_adapters_with_shiprocket, _env_dimensions_cm
+from .carriers import *
 from .scheduling import *
 from .scheduling import _interval_schedule, _beat_schedule
+from .payments import *
 from .files import *
 from .files import _S3_MEDIA_BACKEND, _env_media_storage_options
 from .accounts import *
@@ -65,19 +65,14 @@ from .caching import (
     _default_cache_backend,
     _default_cache_location,
 )
+from .shipping import *
+from .shipping import _shipping_adapters_with_shiprocket, _env_dimensions_cm
 from .store import *
 from .store import _MONEY_MAX, _env_money, _ISO_4217, _env_currency
 from .admission import *
 from .admission import _default_max_slots, _admission_class_limits
 from .api import *
 from .api import _version_from, _repo_version
-from .observability import *
-from .observability import (
-    _VALID_LOG_LEVELS,
-    _env_log_level,
-    _build_logging,
-    _init_error_tracking,
-)
 from .security import *
 from .security import _proxy_header_name, _proxy_header_value
 from .credentials import *
@@ -85,4 +80,11 @@ from .credentials import (
     _TOTP_KEY_LABEL,
     _derive_development_totp_key,
     _totp_encryption_key,
+)
+from .observability import *
+from .observability import (
+    _VALID_LOG_LEVELS,
+    _env_log_level,
+    _build_logging,
+    _init_error_tracking,
 )
