@@ -3,7 +3,7 @@
     Run a test command and capture one honest coverage artifact per engine.
 
 .DESCRIPTION
-    The evidence wrapper `backend/docs/test-gaps.md` tells a reader to use.
+    The wrapper to use for test evidence.
     It reads `$LASTEXITCODE` on the next statement with no pipeline (a pipeline
     reports its own exit code, never the suite's), writes exactly ONE artifact
     per engine (`coverage-sqlite.json` / `coverage-pg.json`) and snapshots both,

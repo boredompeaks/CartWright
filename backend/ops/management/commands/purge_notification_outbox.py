@@ -11,6 +11,7 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
+from common.idempotency import expired_records
 from common.models import (
     NOTIFICATION_OUTBOX_DEFAULT_TTL_SECONDS,
     NotificationIntent,
@@ -28,7 +29,8 @@ class Command(BaseCommand):
         "of one-time token material, plus DONE/DEAD intents older than the "
         "same TTL (their dedup_key still embeds the payload). Rows inside "
         "their window are never touched: a pending row there is a "
-        "notification still owed. Idempotent."
+        "notification still owed. Also deletes idempotency records past "
+        "their retention. Idempotent."
     )
 
     def add_arguments(self, parser):
@@ -77,7 +79,9 @@ class Command(BaseCommand):
                 NotificationIntent.Status.DEAD,
             ],
         )
+        stale_records = expired_records()
         if options.get("dry_run"):
+            record_doomed = stale_records.count()
             doomed = spent.count()
             intent_doomed = spent_intents.count()
         else:
@@ -115,6 +119,7 @@ class Command(BaseCommand):
             with transaction.atomic():
                 doomed, _ = spent.delete()
                 intent_doomed, _ = spent_intents.delete()
+            record_doomed, _ = stale_records.delete()
             if undelivered_count:
                 alerts.notify_notification_backlog(
                     purged_undelivered=undelivered_count,
@@ -128,4 +133,5 @@ class Command(BaseCommand):
                 f"notification outbox row(s) at or before {cutoff.isoformat()} "
                 f"and {intent_doomed} terminal notification intent(s) created "
                 f"at or before {intent_cutoff.isoformat()}."
+                f" Also {verb} {record_doomed} expired idempotency record(s)."
             )

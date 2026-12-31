@@ -17,7 +17,7 @@ from accounts.login_backoff import AccountLoginBackoff, submitted_username
 from accounts.models import TOTPDevice
 from common import totp
 from common.models import AuditEvent
-from common.testing import TEST_TOTP_SECRET, ApiTestCase
+from common.testing import TEST_TOTP_SECRET, ApiTestCase, allow_enrollment
 
 BACKOFF_SETTINGS = override_settings(
     ACCOUNT_LOGIN_BACKOFF_THRESHOLD=3,
@@ -255,6 +255,7 @@ class EnrollmentBackoffTests(BackoffCase):
 
     def enroll(self, path, username, password=PASSWORD, ip=None, **extra):
         payload = {"username": username, "password": password}
+        payload["enrollment_token"] = allow_enrollment(username)
         payload.update(extra)
         kwargs = {"REMOTE_ADDR": ip} if ip else {}
         return self.client.post(path, payload, format="json", **kwargs)
@@ -366,7 +367,11 @@ class EnrollmentGateBackoffTests(BackoffCase):
     def setup_officer(self):
         return self.client.post(
             self.SETUP,
-            {"username": "officer", "password": PASSWORD},
+            {
+                "username": "officer",
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment("officer"),
+            },
             format="json",
         )
 

@@ -105,10 +105,9 @@ class PasswordResetFlowTests(ApiTestCase):
             format="json",
         )
 
+        self.assertEqual(res.status_code, 400, res.data)
         user.refresh_from_db()
-        self.assertTrue(
-            user.check_password("Ev1l-Passphrase-9")
-        )  # password did change...
+        self.assertFalse(user.check_password("Ev1l-Passphrase-9"))
         self.assertFalse(user.is_active)
         res, _ = self.api_login("deactivated", password="Ev1l-Passphrase-9")
         self.assertEqual(res.status_code, 401, res.data)

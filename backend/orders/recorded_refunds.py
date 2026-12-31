@@ -29,9 +29,10 @@ from common.money import (
 from ._deadlock import with_deadlock_retries
 from .models import Order, PaymentEvent, Refund
 from .refunds import (
-    _transition_refund,
     apply_refund_to_payment,
+    gateway_refund_key,
     run_refund_booked_hooks,
+    transition_refund,
 )
 from .state import WEBHOOK_REFUND_EVENTS
 
@@ -105,7 +106,32 @@ def _bindable_refund(gateway_payment_id, gateway_refund_id, amount):
     )
 
 
-def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=True):
+def _swept_attempt(order, note, amount):
+    """The ``reconcile_required`` row a delivery's attempt note names.
+
+    The note is exact identity, so it binds however late the delivery is.
+    """
+    if note is None:
+        return None
+    rows = Refund.objects.filter(
+        order=order,
+        status=Refund.Status.FAILED,
+        failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+        gateway_refund_id__isnull=True,
+        amount=amount,
+    )
+    return next((row for row in rows if gateway_refund_key(row) == note), None)
+
+
+def _upsert_refund(
+    *,
+    order,
+    gateway_refund_id,
+    amount,
+    event_id,
+    adopt_pending=True,
+    attempt_note=None,
+):
     """Record the provider's refund against ``order`` exactly once.
 
     The provider refund id is the idempotency key. A repeat delivery (even
@@ -119,7 +145,8 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
     ``adopt_pending=False`` (the early-refund reconciliation path) skips
     the amount match entirely: a refund recorded before the payment was
     bound predates every reservation that exists at reconciliation time,
-    so adoption could only credit it to a later, unrelated request.
+    so adoption could only credit it to a later, unrelated request. A swept
+    attempt named by ``attempt_note`` is settled in place.
     """
     refund = Refund.objects.filter(gateway_refund_id=gateway_refund_id).first()
     if refund is not None and refund.order_id != order.id:
@@ -154,6 +181,9 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
             refund.gateway_refund_id = gateway_refund_id
 
     if refund is None:
+        refund = _swept_attempt(order, attempt_note, amount)
+
+    if refund is None:
         remaining = order.refundable_remaining
         kind = Refund.Kind.PARTIAL
         if amount >= remaining:
@@ -168,7 +198,7 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
             kind=kind,
             gateway_refund_id=gateway_refund_id,
         )
-        _transition_refund(created, Refund.Status.PROCESSED, expected_from=None)
+        transition_refund(created, Refund.Status.PROCESSED, expected_from=None)
         return created
 
     if (
@@ -176,7 +206,7 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
         or refund.gateway_refund_id != gateway_refund_id
     ):
         refund.order = order
-        _transition_refund(
+        transition_refund(
             refund,
             Refund.Status.PROCESSED,
             expected_from=refund.status,

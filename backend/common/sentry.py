@@ -9,6 +9,8 @@ import math
 import os
 from urllib.parse import urlparse
 
+from common.redact import redact_api_keys
+
 logger = logging.getLogger(__name__)
 
 # Probe paths: one unhealthy minute would otherwise be hundreds of events.
@@ -111,6 +113,23 @@ def _is_denied_path(event):
     return False
 
 
+def _scrub_api_keys(node):
+    """Redact keys in place; returns the (possibly new) node.
+
+    A staff key can sit in a frame local or a header repr.
+    """
+    if isinstance(node, str):
+        return redact_api_keys(node)
+    if isinstance(node, dict):
+        for key, value in node.items():
+            node[key] = _scrub_api_keys(value)
+    elif isinstance(node, list):
+        node[:] = [_scrub_api_keys(value) for value in node]
+    elif isinstance(node, tuple):
+        return tuple(_scrub_api_keys(value) for value in node)
+    return node
+
+
 def build_before_send(*, log=None):
     """Return a ``before_send`` hook that drops known noise and nothing else.
 
@@ -127,7 +146,7 @@ def build_before_send(*, log=None):
                 return None
             if _is_denied_path(event):
                 return None
-            return event
+            return _scrub_api_keys(event)
         except Exception as error:
             log.warning(
                 "Sentry denylist failed (%s: %s); dropping the event.",

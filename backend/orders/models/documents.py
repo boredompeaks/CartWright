@@ -40,3 +40,29 @@ class CreditNote(NumberedDocument):
     # Not a key to Refund: recovery deletes and replaces refund rows, and the
     # provider's id is what stays with the money.
     source_key = models.CharField(max_length=120, unique=True)
+
+
+class DocumentRefusal(models.Model):
+    """Why the sweep could not yet issue a GST document for an order."""
+
+    class Kind(models.TextChoices):
+        INVOICE = "invoice", "Invoice"
+        CREDIT_NOTE = "credit_note", "Credit note"
+
+    order = models.ForeignKey(
+        Order, on_delete=models.CASCADE, related_name="document_refusals"
+    )
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    reason = models.CharField(max_length=200)
+    attempted_at = models.DateTimeField()
+
+    class Meta:
+        verbose_name = "GST document problem"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("order", "kind"), name="documentrefusal_order_kind"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} for order {self.order_id}"

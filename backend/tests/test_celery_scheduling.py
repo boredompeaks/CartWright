@@ -473,11 +473,12 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
         self.assertEqual(
             self._production_callers_of("enqueue_durable"),
             [
+                "ops/alerts.py",
+                "orders/checkout/placement.py",
                 "orders/events.py",
                 "orders/recorded_refunds.py",
-                "orders/refunds.py",
+                "orders/refunds/settlement.py",
                 "orders/returns.py",
-                "orders/views/checkout.py",
                 "orders/views/guest_claim.py",
                 "orders/views/payment.py",
                 "orders/webhooks.py",
@@ -485,7 +486,7 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
             ],
             "durable sites: lifecycle seam, browser verify, gateway hook, "
             "refund settlement, return transitions, guest claim-code mail, "
-            "guest COD placement and back-in-stock (#241)",
+            "guest COD placement, back-in-stock (#241) and the unknown-refund alert",
         )
 
     def _production_callers_of(self, method):

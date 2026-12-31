@@ -356,6 +356,8 @@ class ConcurrentSignInMergeWriteTests(TransactionTestCase):
             stock=10,
             category="Floral",
         )
+        for product in (self.product_a, self.product_b, self.product_c):
+            product.variants.create(name="Default", price="10.00", stock=10)
         self.buyer = User.objects.create_user(
             username="racebuyer",
             email="racebuyer@example.com",

@@ -43,13 +43,15 @@ def fake_request(user):
 
 
 def write_payload(name):
+    # Variant authority: price/stock/size live on the variant, never on the
+    # product. "Default" matches the fixture variant so a PUT reconciles it.
     return {
         "name": name,
         "description": "Created through the gated API.",
-        "price": "10.00",
-        "size": 30,
-        "stock": 3,
         "category": "Floral",
+        "variants": [
+            {"name": "Default", "price": "10.00", "stock": 10},
+        ],
     }
 
 
@@ -256,18 +258,69 @@ class ProductApiMutationTests(ApiTestCase):
         self.assertEqual(event.detail["object_repr"], "Audit Rose")
         changes = {change["field"]: change for change in event.detail["changes"]}
         self.assertEqual(
-            changes["price"], {"field": "price", "before": None, "after": "10.00"}
+            changes["name"], {"field": "name", "before": None, "after": "Audit Rose"}
         )
         self.assertEqual(
-            changes["stock"], {"field": "stock", "before": None, "after": 3}
+            changes["description"],
+            {
+                "field": "description",
+                "before": None,
+                "after": "Created through the gated API.",
+            },
         )
-        self.assertEqual(changes["category"]["after"], "Floral")
+        self.assertEqual(
+            changes["category"],
+            {"field": "category", "before": None, "after": "Floral"},
+        )
+        # The nested variant rows are part of the creation write, recorded
+        # as their own before-None/after rows.
+        self.assertEqual(
+            changes["variant:Default.name"],
+            {"field": "variant:Default.name", "before": None, "after": "Default"},
+        )
+        self.assertEqual(
+            changes["variant:Default.price"],
+            {
+                "field": "variant:Default.price",
+                "before": None,
+                "after": "10.00",
+            },
+        )
+        self.assertEqual(
+            changes["variant:Default.stock"],
+            {"field": "variant:Default.stock", "before": None, "after": 10},
+        )
+        # Price/stock are variant fields now: they can never appear as
+        # product-level rows in the structured trail.
+        self.assertNotIn("price", changes)
+        self.assertNotIn("stock", changes)
 
     def test_patch_records_the_real_before_and_after_prices(self):
         product = self.make_product(name="Edit Rose", price="499.99", stock=10)
-        res = self.client.patch(
+        # A product-level price/stock write is refused outright, and a refused
+        # write leaves no mutation event behind.
+        refused = self.client.patch(
             f"/api/v1/store/products/{product.slug}/",
             {"price": "511.00", "stock": 4},
+            format="json",
+        )
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertIn("price", refused.data["details"])
+        self.assertIn("stock", refused.data["details"])
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.CATALOGUE_UPDATED
+            ).exists()
+        )
+        self.assertEqual(str(product.variants.get().price), "499.99")
+        self.assertEqual(product.variants.get().stock, 10)
+
+        res = self.client.patch(
+            f"/api/v1/store/products/{product.slug}/",
+            {
+                "description": "Repriced through the variant.",
+                "variants": [{"name": "Default", "price": "511.00", "stock": 4}],
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
@@ -276,13 +329,33 @@ class ProductApiMutationTests(ApiTestCase):
         )
         self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(event.detail["object_id"], str(product.pk))
-        # ``stock`` is read-only on an existing row, so the audit records exactly what was written.
+        # Price and stock are variant authority: the product-level audit row
+        # records exactly the product field that moved, with its real before
+        # and after values.
         self.assertEqual(
             event.detail["changes"],
-            [{"field": "price", "before": "499.99", "after": "511.00"}],
+            [
+                {
+                    "field": "description",
+                    "before": "A fragrance with rose and musk notes.",
+                    "after": "Repriced through the variant.",
+                },
+                {
+                    "field": "variant:Default.price",
+                    "before": "499.99",
+                    "after": "511.00",
+                },
+                {
+                    "field": "variant:Default.stock",
+                    "before": 10,
+                    "after": 4,
+                },
+            ],
         )
         product.refresh_from_db()
-        self.assertEqual(str(product.variants.get().price), "511.00")
+        variant = product.variants.get()
+        self.assertEqual(str(variant.price), "511.00")
+        self.assertEqual(variant.stock, 4)
         self.assertEqual(str(product.price), "499.99")
         self.assertEqual(product.stock, 10)
 
@@ -290,17 +363,35 @@ class ProductApiMutationTests(ApiTestCase):
         product = self.make_product(name="Edit Rose")
         res = self.client.put(
             f"/api/v1/store/products/{product.slug}/",
-            {**write_payload("Edit Rose"), "price": "12.00"},
+            {
+                **write_payload("Edit Rose"),
+                "variants": [{"name": "Default", "price": "12.00", "stock": 10}],
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         event = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.CATALOGUE_UPDATED
         )
+        self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(
-            [c for c in event.detail["changes"] if c["field"] == "price"],
-            [{"field": "price", "before": "499.99", "after": "12.00"}],
+            event.detail["changes"],
+            [
+                {
+                    "field": "description",
+                    "before": "A fragrance with rose and musk notes.",
+                    "after": "Created through the gated API.",
+                },
+                {
+                    "field": "variant:Default.price",
+                    "before": "499.99",
+                    "after": "12.00",
+                },
+            ],
         )
+        product.refresh_from_db()
+        self.assertEqual(str(product.variants.get().price), "12.00")
+        self.assertEqual(str(product.price), "499.99")
 
     def test_delete_records_the_surface_and_outlives_the_row(self):
         product = self.make_product(name="Doomed Rose")

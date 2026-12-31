@@ -40,6 +40,29 @@ def default_notification_outbox_expiry():
     )
 
 
+class IdempotencyRecord(models.Model):
+    """One completed keyed write and the answer it got (common.idempotency)."""
+
+    user = models.ForeignKey(
+        "auth.User", on_delete=models.CASCADE, related_name="idempotency_records"
+    )
+    key = models.CharField(max_length=128)
+    fingerprint = models.CharField(max_length=64)
+    status_code = models.PositiveSmallIntegerField(null=True)
+    body = models.JSONField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "key"], name="uniq_idempotency_user_key"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.user_id}:{self.key}"
+
+
 class AuditEvent(models.Model):
     """One immutable business event: what happened, to what, by whom, when.
 
@@ -220,12 +243,17 @@ class AuditEvent(models.Model):
                 f"unknown audit event {event_type!r}: no registered category "
                 "and its prefix is not an AuditEvent.Category"
             )
+        detail = dict(detail or {})
+        key = getattr(actor, "acting_api_key", None)
+        # The key's own events name it already.
+        if key is not None and "key_id" not in detail:
+            detail["via_key"] = {"id": key.pk, "name": key.name}
         return {
             "category": cls.Category(category),
             "event_type": event_type,
             "actor": actor if getattr(actor, "is_authenticated", False) else None,
             "order": order,
-            "detail": clean_audit_payload(detail or {}),
+            "detail": clean_audit_payload(detail),
             "source": source or cls.Source.SYSTEM,
             "request_id": current_request_id(),
         }
@@ -341,7 +369,7 @@ class NotificationIntent(models.Model):
     )
     dedup_key = models.TextField(unique=True)
     # Persisted and forwarded to the outbox enqueue on every attempt, so two
-    # equal-value notifications for one order stay distinct (Devin #194).
+    # equal-value notifications for one order stay distinct.
     occurrence = models.TextField(null=True, blank=True)
     payload = models.JSONField(default=dict, blank=True)
     status = models.CharField(

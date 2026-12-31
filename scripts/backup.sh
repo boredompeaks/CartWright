@@ -11,8 +11,7 @@
 #
 # PREREQUISITE: manage.py backup_db shells out to pg_dump. The backend image
 # ships the PostgreSQL 18 client tools (backend/Dockerfile); a command run
-# outside the image needs the same client on PATH. Version matching and the
-# no-image fallback are in backend/docs/deploy-runbook.md ("Backups").
+# outside the image needs the same client on PATH.
 #
 # The one-shot container joins the release topology through the selector it
 # shares with restore-drill.sh (scripts/lib/release-topology.sh):

@@ -1,6 +1,6 @@
 """Shared test infrastructure for the whole suite.
 
-Security rules enforced here (per docs/conventions.md and docs/test-gaps.md):
+Security rules enforced here (per docs/conventions.md):
 
 - Tests must never hit the network. The Razorpay client is always mocked
   (``razorpay_mock``) and the settings are pointed at throwaway dummy keys so
@@ -32,9 +32,9 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from accounts.models import TOTPDevice
+from accounts.models import MFAEnrollmentToken, TOTPDevice, secret_digest
 from cart.models import Cart
-from common import totp
+from common import probe_cache, totp
 from common.money import to_minor_units
 from common.permissions import requires_mfa
 from common.roles import ROLE_ADMIN
@@ -45,9 +45,26 @@ TEST_RAZORPAY_KEY_ID = "rzp_test_TESTINGONLYDO NOTUSE"
 TEST_RAZORPAY_KEY_SECRET = "TESTINGONLYSECRET-DO-NOT-USE"
 # Fixture TOTP secret (the RFC 6238 vector key, recognizably not a real
 # credential): api_login enrolls it for privileged users so the suite's
-# staff logins keep working under mandatory MFA (SPEC-17-05) without every
+# staff logins keep working under mandatory MFA without every
 # fixture growing device-setup code.
 TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+TEST_ENROLLMENT_TOKEN = "test-enrollment-token"
+
+
+def allow_enrollment(username):
+    """Give ``username`` (if they exist) a live token; returns its value."""
+    user = User.objects.filter(username=username.strip()).first()
+    if user is not None:
+        MFAEnrollmentToken.objects.update_or_create(
+            user=user,
+            defaults={
+                "digest": secret_digest(TEST_ENROLLMENT_TOKEN),
+                "expires_at": timezone.now() + timedelta(hours=1),
+            },
+        )
+    return TEST_ENROLLMENT_TOKEN
+
+
 # Test uploads must never land in the developer's real media/ directory.
 TEST_MEDIA_ROOT = Path(mkdtemp(prefix="cartwright-tests-media-"))
 
@@ -77,6 +94,7 @@ class ApiTestCase(TestCase):
         # alias carries the cooldown window, so it is reset too.
         cache.clear()
         caches["alerts"].clear()
+        probe_cache.reset_all()
 
     # ------------------------------------------------------------------
     # Factories
@@ -97,7 +115,7 @@ class ApiTestCase(TestCase):
         )
 
     def make_staff(self, username="staff", password="S3cure-Passphrase!"):
-        # SPEC-6-03c: API write authority flows from the roles map, so the
+        # API write authority flows from the roles map, so the
         # shared staff fixture holds the admin role — the role-map equivalent
         # of the legacy blanket is_staff authority it replaces.
         user = User.objects.create_user(
@@ -244,7 +262,7 @@ class ApiTestCase(TestCase):
         target = client or self.client
         payload = {"username": username, "password": password}
         user = User.objects.filter(username=username).first()
-        if user is not None and requires_mfa(user):
+        if user is not None and (requires_mfa(user) or TOTPDevice.active_for(user)):
             device = TOTPDevice.objects.filter(
                 user=user, enabled=True, confirmed_at__isnull=False
             ).first()
@@ -387,6 +405,7 @@ class ApiTestCase(TestCase):
         self.addCleanup(patcher.stop)
         client = client_cls.return_value
         client.order.create.return_value = {"id": order_id}
+        client.payment.fetch_multiple_refund.return_value = {"items": []}
         client.utility.verify_payment_signature.return_value = None
 
         default_fetch_return = client.payment.fetch.return_value

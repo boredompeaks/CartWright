@@ -42,7 +42,8 @@ certificate with under 14 days left. Poll at most once a minute. Load shedding
 never refuses `/health/`, so shedding alone leaves it at 200; a 503 means the
 database, the media mount or the notification pipeline is unhealthy, which
 heavy load can also cause. Its `load` field is a hint for people, not something
-to page on. Uptime Kuma in `core` runs on this host, so it does not replace the
+to page on. Each web process reuses its answer for up to 10 s (15 s while a
+check is stuck), so a change can take that long to show. Uptime Kuma in `core` runs on this host, so it does not replace the
 outside checker.
 
 Choose where saturation is watched:
@@ -182,8 +183,8 @@ a loud `DEPLOY_GUARD_ROLLBACK_COMPLETE` / `_UNHEALTHY` / `_FAILED` log line.
 `--dry-run` validates and prints the plan without touching anything.
 
 ```bash
-CARTWRIGHT_IMAGE=ghcr.io/...:v0.2.0@sha256:<digest> \
-PREVIOUS_IMAGE=ghcr.io/...:v0.1.0@sha256:<digest> \
+CARTWRIGHT_IMAGE=ghcr.io/...:v1.0.1@sha256:<digest> \
+PREVIOUS_IMAGE=ghcr.io/...:v1.0.0@sha256:<digest> \
   scripts/deploy_guard.sh            # add --dry-run to rehearse
 ```
 

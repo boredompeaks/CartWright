@@ -37,6 +37,7 @@ from common.money import currency_exponent, is_supported_currency, quantize_mone
 # a model either; the SDK import stays inside init_sentry, so an unconfigured
 # process still never loads it.
 from common.sentry import init_sentry
+from config.api_tags import TAGS
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -229,6 +230,7 @@ INSTALLED_APPS = [
     # The policy-driven tax engine and its owner-maintained rate table.
     "tax",
     "ops",
+    "backoffice",
     "common",
     "corsheaders",
 ]
@@ -253,8 +255,13 @@ MIDDLEWARE = [
     # their CORS headers; before the CSRF/auth stack so shedding is cheap.
     "common.admission.AdmissionControlMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "accounts.api_key_auth.RefuseStrayApiKeyMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "accounts.sessions.factor_session_middleware",
+    # Staff preferences (timezone/language/theme) for /admin/, resolved from
+    # the user's row and always deactivated before the next request.
+    "backoffice.middleware.StaffPreferenceMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     # Rewrites ad-hoc {"error": ...} returns into the uniform envelope (or raises
@@ -282,6 +289,7 @@ TEMPLATES = [
                 # Puts the request's CSP nonce in template context so admin
                 # script/style tags render the same nonce the middleware sends.
                 "django.template.context_processors.csp",
+                "backoffice.context_processors.backoffice_theme",
             ],
         },
     },
@@ -493,6 +501,15 @@ def _env_language_code(name, default):
 
 LANGUAGE_CODE = _env_language_code("LANGUAGE_CODE", "en-us")
 
+# Languages a staff member may pick for the admin. Not Django's LANGUAGES, which
+# also feeds the published ``lang`` enum of the schema endpoint.
+ADMIN_LANGUAGES = [
+    ("en-us", "English"),
+    ("fr", "French"),
+    ("sw", "Swahili"),
+    ("rw", "Kinyarwanda"),
+]
+
 TIME_ZONE = _env_time_zone("TIME_ZONE", "UTC")
 
 USE_I18N = True
@@ -602,6 +619,7 @@ NOTIFICATION_INTENT_MAX_ATTEMPTS = _env_positive_int(
 )
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+STOREFRONT_URL = (os.getenv("STOREFRONT_URL") or "").strip()
 # Public API origin for signed email links that must land on the backend
 # (restock unsubscribe, #241); defaults to FRONTEND_URL for single-origin
 # deployments, set it to the API host when the storefront is served apart.
@@ -672,13 +690,13 @@ NOTIFICATION_DRAIN_INTERVAL_SECONDS = _env_int("NOTIFICATION_DRAIN_INTERVAL_SECO
 if NOTIFICATION_DRAIN_INTERVAL_SECONDS < 1:
     NOTIFICATION_DRAIN_INTERVAL_SECONDS = None
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
-# Layer-D money-path sweeps (#86/#115 residuals, alert-only) are anchored
+# Layer-D reconciliation and purge (#86/#115 residuals, alert-only) are anchored
 # to wall-clock crontabs (below), reusing the daily purge precedent: an
 # interval entry installed at beat_init would restart its timer on every
 # beat recreation, so frequent releases could postpone a daily sweep
 # indefinitely, while a crontab always fires at its next wall-clock slot.
 # Reconciliation is hourly at :11 (its 24h default window covers a missed
-# tick); the sweep/purge are daily at CELERY_BEAT_PURGE_HOUR.
+# tick); the purge is daily at CELERY_BEAT_PURGE_HOUR.
 # Retention passed to purge_payment_events by its beat task (the command
 # itself takes --days with no default, so scheduling must name a window).
 PAYMENT_EVENT_RETENTION_DAYS = _env_positive_int("PAYMENT_EVENT_RETENTION_DAYS", 30)
@@ -876,15 +894,11 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
             month_of_year="*",
         ),
     },
+    # Frequent: a lapsed attempt refuses its own retry until this records it.
     "sweep_refund_reservations": {
         "task": "orders.tasks.sweep_refund_reservations",
-        "schedule": crontab(
-            minute="23",
-            hour=CELERY_BEAT_PURGE_HOUR,
-            day_of_week="*",
-            day_of_month="*",
-            month_of_year="*",
-        ),
+        "schedule": _interval_schedule(300),
+        "options": {"expires": 290},
     },
     "purge_payment_events": {
         "task": "orders.tasks.purge_payment_events",
@@ -1032,6 +1046,7 @@ MFA_TRUST_COOKIE_SAMESITE = os.getenv("MFA_TRUST_COOKIE_SAMESITE", "Strict")
 # Failed-attempt budget for the admin login form; DRF's throttles never see that
 # plain Django view. An empty value disables the bound.
 ADMIN_LOGIN_THROTTLE_RATE = os.getenv("THROTTLE_ADMIN_LOGIN_RATE", "10/min")
+
 
 # Per-account login backoff (#61): delay doubles per failed login past the
 # threshold, capped, and resets on success. Cache-only like every throttle.
@@ -1447,7 +1462,11 @@ REST_FRAMEWORK = {
     ],
     # Endpoints opt in with a ``throttle_scope``; views without one are
     # unthrottled.
-    "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
+    # ApiKeyThrottle does nothing unless an API key authenticated the request.
+    "DEFAULT_THROTTLE_CLASSES": (
+        "rest_framework.throttling.ScopedRateThrottle",
+        "accounts.api_key_throttle.ApiKeyThrottle",
+    ),
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
         "invoice": os.getenv("THROTTLE_INVOICE_RATE", "30/min"),
@@ -1535,10 +1554,17 @@ ADMISSION_MIN_SLOTS = _env_positive_int(
     "ADMISSION_MIN_SLOTS",
     # An explicit initial limit below four lowers the floor with it.
     max(
-        2, ADMISSION_CPU_CORES, min(4, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4))
+        2,
+        int(ADMISSION_CPU_CORES),
+        min(4, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4)),
     ),
 )
-_default_max_slots = max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 16)
+_default_max_slots = max(
+    ADMISSION_MIN_SLOTS,
+    int(ADMISSION_CPU_CORES * 16),
+    # Below one CPU, an explicit initial limit of up to 16 must still boot.
+    min(16, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4)),
+)
 if ADMISSION_ENABLED and GUNICORN_THREADS > 1:
     _default_max_slots = min(_default_max_slots, GUNICORN_THREADS - 1)
 ADMISSION_MAX_SLOTS = _env_positive_int("ADMISSION_MAX_SLOTS", _default_max_slots)
@@ -1546,7 +1572,7 @@ if ADMISSION_MIN_SLOTS > ADMISSION_MAX_SLOTS:
     ADMISSION_MIN_SLOTS = ADMISSION_MAX_SLOTS
 ADMISSION_INITIAL_SLOTS = _env_positive_int(
     "ADMISSION_INITIAL_SLOTS",
-    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 4)),
+    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, int(ADMISSION_CPU_CORES * 4))),
 )
 if not ADMISSION_MIN_SLOTS <= ADMISSION_INITIAL_SLOTS <= ADMISSION_MAX_SLOTS:
     raise ImproperlyConfigured(
@@ -1687,12 +1713,30 @@ def _repo_version():
 SPECTACULAR_SETTINGS = {
     "TITLE": "Cartwright API",
     "DESCRIPTION": (
-        "Cartwright headless commerce core -- storefront, accounts, admin "
-        "operations and the payment/carrier webhooks, under /api/v1/. "
-        "Money travels as decimal JSON values (minor units exist only at "
-        "the payment gateway). Every error response uses one envelope: "
-        "{error, code, details}."
+        "Store and staff API for Cartwright. All paths start with `/api/v1/` "
+        "on your store's host.\n\n"
+        "**Sign in**\n\n"
+        "- Shoppers: `account/storefront/login/`. Staff: `account/login/`. "
+        "Send the token as `Authorization: Bearer <access>`.\n"
+        "- Integrations: `Authorization: Api-Key <key>`, on operations that "
+        "list it. Operations name the scope a key needs; product list and "
+        "detail reads take any key, and product delete refuses keys.\n"
+        "- Guests: carts use cookies, so on writes send `X-CSRFToken` with the "
+        "value of the `csrftoken` cookie; guest orders use "
+        "`X-Guest-Order-Token`. A server-side client over HTTPS must also "
+        "send `Origin` or `Referer` with the API's own origin on those writes."
+        "\n\n"
+        "**Idempotency-Key**: checkout and refunds require it. Staff order, "
+        "product and stock writes accept it, and API keys must send it there; "
+        "other operations ignore it. Use a new value for each action, and "
+        "reuse it only to retry that action.\n\n"
+        "**Errors** are `{error, code, details}`; carrier webhooks answer with "
+        "no body.\n\n"
+        "**Money** is usually a decimal string. Refund responses and "
+        "`amount_in_rupees` are JSON numbers, and the payment `amount` and "
+        "gateway events use minor units."
     ),
+    "TAGS": TAGS,
     "VERSION": _repo_version(),
     "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
     # The schema/UIs are browser pages, so staff reach them with the Django
@@ -1710,6 +1754,8 @@ SPECTACULAR_SETTINGS = {
     "POSTPROCESSING_HOOKS": [
         "drf_spectacular.hooks.postprocess_schema_enums",
         "config.openapi.type_blank_string_alternatives",
+        "config.openapi.deprecate_aliases",
+        "config.openapi.apply_response_notes",
     ],
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",

@@ -110,6 +110,8 @@ def plan(available, cores, memory_mb, env):
             threads or WEB_THREADS,
             celery or DEFAULT_CELERY,
         )
+    # Processes are whole, and rounding a CPU share down cannot overrun the budget.
+    cores = int(cores)
     # Spare for admin, cron, migrate and dumps; the rest is halved so a release
     # can start while the previous one still holds its connections.
     spare = max(5, available // 10)

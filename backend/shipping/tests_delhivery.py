@@ -1152,7 +1152,7 @@ class CheckoutHybridTests(CacheCleanTestCase):
         ]
 
     def _price(self, dlh_transport=None, sr_transport=None, **overrides):
-        from orders.views.checkout import _price_delivery
+        from orders.checkout.pricing import _price_delivery
 
         kwargs = dict(overrides)
         if dlh_transport is not None:
@@ -1180,7 +1180,7 @@ class CheckoutHybridTests(CacheCleanTestCase):
         self.assertEqual(total, Decimal("574.10"))
 
     def test_cod_checkout_prices_cod_on_the_wire(self):
-        from orders.views.checkout import _price_delivery
+        from orders.checkout.pricing import _price_delivery
 
         transport = FakeTransport([SERVICEABLE, QUOTE_OK])
         with override_settings(**DLH_SETTINGS, DELHIVERY_TRANSPORT=transport):

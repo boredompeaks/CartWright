@@ -10,18 +10,23 @@ from products.serializers import BulkPriceItemSerializer
 ADMIN_PASSWORD = "S3cure-Passphrase!"
 PRODUCT_URL = "/api/v1/store/products/"
 NON_NEGATIVE = "Ensure this value is greater than or equal to 0."
+PRODUCT_FIELD = "This field is not accepted on the product; set it on a variant."
 ENVELOPE = {"error": "Validation failed.", "code": "validation_error"}
 
 
-def _product_payload(name, price, **extra):
+def _base_payload(name, **extra):
     payload = {
         "name": name,
         "description": "Rose.",
-        "price": price,
-        "size": 50,
-        "stock": 1,
         "category": "Floral",
+        "variants": [{"name": "Default", "price": "10.00", "stock": 1}],
     }
+    payload.update(extra)
+    return payload
+
+
+def _variant_payload(name, price, **extra):
+    payload = {"name": name, "price": price, "stock": 1}
     payload.update(extra)
     return payload
 
@@ -30,9 +35,12 @@ def _counts():
     return Product.objects.count(), ProductVariant.objects.count()
 
 
-def _assert_price_error(case, res, details):
+def _assert_product_field_error(case, res, fields):
     case.assertEqual(res.status_code, 400)
-    case.assertEqual(res.data, {**ENVELOPE, "details": details})
+    case.assertEqual(
+        res.data,
+        {**ENVELOPE, "details": {field: [PRODUCT_FIELD] for field in fields}},
+    )
 
 
 def _assert_nested_price_error(case, res):
@@ -46,19 +54,39 @@ class ProductPriceValidationTests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
 
+    def test_product_level_price_size_stock_rejected(self):
+        before = _counts()
+        for key, value in (("price", "10.00"), ("size", 50), ("stock", 1)):
+            with self.subTest(field=key):
+                payload = _base_payload(f"Forbidden {key}")
+                payload[key] = value
+                res = self.client.post(PRODUCT_URL, payload, format="json")
+                _assert_product_field_error(self, res, (key,))
+        self.assertEqual(_counts(), before)
+
     def test_create_price_validation(self):
         before = _counts()
         res = self.client.post(
-            PRODUCT_URL, _product_payload("Negative Rose", "-1.00"), format="json"
+            PRODUCT_URL,
+            _base_payload(
+                "Negative Rose",
+                variants=[_variant_payload("Default", "-1.00")],
+            ),
+            format="json",
         )
-        _assert_price_error(self, res, {"price": [NON_NEGATIVE]})
+        _assert_nested_price_error(self, res)
         self.assertEqual(_counts(), before)
         for name, raw, expected in (
             ("Free Rose", "0", Decimal("0.00")),
             ("Paid Rose", "12.34", Decimal("12.34")),
         ):
             res = self.client.post(
-                PRODUCT_URL, _product_payload(name, raw), format="json"
+                PRODUCT_URL,
+                _base_payload(
+                    name,
+                    variants=[_variant_payload("Default", raw)],
+                ),
+                format="json",
             )
             self.assertEqual(res.status_code, 201, res.data)
             self.assertEqual(
@@ -69,13 +97,25 @@ class ProductPriceValidationTests(ApiTestCase):
         product = self.make_product(name="Single Update", price="10.00", stock=5)
         variant = product.variants.get()
         for method, payload in (
-            ("patch", {"name": "Should Not Apply", "price": "-1.00"}),
-            ("put", _product_payload("Should Not Apply Put", "-1.00")),
+            (
+                "patch",
+                {
+                    "name": "Should Not Apply",
+                    "variants": [_variant_payload("Default", "-1.00", stock=5)],
+                },
+            ),
+            (
+                "put",
+                _base_payload(
+                    "Should Not Apply Put",
+                    variants=[_variant_payload("Default", "-1.00", stock=5)],
+                ),
+            ),
         ):
             res = getattr(self.client, method)(
                 f"{PRODUCT_URL}{product.slug}/", payload, format="json"
             )
-            _assert_price_error(self, res, {"price": [NON_NEGATIVE]})
+            _assert_nested_price_error(self, res)
             product.refresh_from_db()
             variant.refresh_from_db()
             self.assertEqual(product.name, "Single Update")
@@ -85,10 +125,9 @@ class ProductPriceValidationTests(ApiTestCase):
         before = _counts()
         res = self.client.post(
             PRODUCT_URL,
-            _product_payload(
+            _base_payload(
                 "Negative Variant Rose",
-                "10.00",
-                variants=[{"name": "Default", "price": "-1.00", "stock": 1}],
+                variants=[_variant_payload("Default", "-1.00")],
             ),
             format="json",
         )
@@ -100,7 +139,7 @@ class ProductPriceValidationTests(ApiTestCase):
             f"{PRODUCT_URL}{existing.slug}/",
             {
                 "name": "Should Not Apply",
-                "variants": [{"name": "Default", "price": "-1.00", "stock": 10}],
+                "variants": [_variant_payload("Default", "-1.00", stock=10)],
             },
             format="json",
         )
@@ -113,12 +152,11 @@ class ProductPriceValidationTests(ApiTestCase):
         )
         res = self.client.post(
             PRODUCT_URL,
-            _product_payload(
+            _base_payload(
                 "Allowed Variants",
-                "10.00",
                 variants=[
-                    {"name": "Free", "price": "0", "stock": 1},
-                    {"name": "Paid", "price": "12.34", "stock": 2},
+                    _variant_payload("Free", "0"),
+                    _variant_payload("Paid", "12.34", stock=2),
                 ],
             ),
             format="json",
@@ -139,7 +177,12 @@ class AdminPriceValidationTests(ApiTestCase):
         )
         self.client.force_login(admin)
         self.product = Product.objects.create(
-            **_product_payload("Admin Price Rose", "10.00", stock=0)
+            name="Admin Price Rose",
+            description="Rose.",
+            category="Floral",
+            price=Decimal("10.00"),
+            size=50,
+            stock=0,
         )
 
     def _admin_payload(self, price, **overrides):
@@ -167,27 +210,6 @@ class AdminPriceValidationTests(ApiTestCase):
         self.assertEqual(res.status_code, 200)
         self.assertIn("price", res.context["adminform"].form.errors)
         self.assertContains(res, NON_NEGATIVE)
-
-    def test_product_admin_prices(self):
-        before = Product.objects.count()
-        for path, name in (
-            (
-                "/admin/products/product/add/",
-                "Negative Admin Rose",
-            ),
-            (
-                f"/admin/products/product/{self.product.pk}/change/",
-                "Should Not Apply",
-            ),
-        ):
-            res = self._admin_post(path, "-1.00", name=name)
-            self._assert_admin_price_error(res)
-        self.assertEqual(Product.objects.count(), before)
-        self.product.refresh_from_db()
-        self.assertEqual(
-            (self.product.name, self.product.price),
-            ("Admin Price Rose", Decimal("10.00")),
-        )
 
     def test_variant_admin_prices(self):
         variant = self.make_variant(

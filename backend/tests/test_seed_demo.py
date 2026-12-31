@@ -28,6 +28,7 @@ from common.roles import ROLE_SUPPORT, STAFF_ROLES
 from orders.management.commands import seed_demo
 from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
 from products.models import Product, StockMovement
+from products.serializers import ProductSerializer
 
 # Hand-written literals pinning the exact demo set: a change to STAFF_ROLES or the
 # seed data fails here rather than silently recomputing from the source.
@@ -42,9 +43,9 @@ STAFF_USERNAMES = {
 }
 CUSTOMER_USERNAME = "demo-customer"
 PRODUCT_SLUGS = {
-    "demo-plenty-cartwright": 50,
-    "demo-last-unit-cartwright": 1,
-    "demo-low-stock-cartwright": 3,
+    "demo-plenty-cartwright": ("499.00", 50),
+    "demo-last-unit-cartwright": ("999.00", 1),
+    "demo-low-stock-cartwright": ("299.00", 3),
 }
 COUPON_CODE = "DEMO-ONCE"
 
@@ -112,7 +113,11 @@ class SeedDemoTests(TestCase):
 
         demo_products = Product.objects.filter(name__startswith="demo-")
         self.assertEqual(demo_products.count(), 3)
-        self.assertEqual({p.slug: p.stock for p in demo_products}, PRODUCT_SLUGS)
+        shown = {p.slug: ProductSerializer(p).data for p in demo_products}
+        self.assertEqual(
+            {slug: (d["price"], d["stock"]) for slug, d in shown.items()},
+            PRODUCT_SLUGS,
+        )
         self.assertTrue(all(p.slug.startswith("demo-") for p in demo_products))
 
         coupon = Coupon.objects.get(code=COUPON_CODE)

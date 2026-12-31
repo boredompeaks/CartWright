@@ -32,6 +32,7 @@ from common import notifications
 from common.models import AuditEvent
 from common.money import is_exact_minor_units, quantize_money, to_minor_units
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from orders import api_docs
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
@@ -692,7 +693,9 @@ _CREATE_PAYMENT_RESPONSE = inline_serializer(
         "amount": serializers.IntegerField(
             help_text="Provider amount in the currency's minor units."
         ),
-        "amount_in_rupees": serializers.DecimalField(max_digits=10, decimal_places=2),
+        "amount_in_rupees": serializers.DecimalField(
+            max_digits=10, decimal_places=2, coerce_to_string=False
+        ),
         "currency": serializers.CharField(),
         "key_id": serializers.CharField(allow_null=True),
     },
@@ -717,6 +720,7 @@ _VERIFY_PAYMENT_RESPONSE = inline_serializer(
 )
 
 
+@api_docs.create_payment
 @extend_schema(
     request=_CREATE_PAYMENT_REQUEST,
     parameters=[_GUEST_TOKEN_PARAM],
@@ -1020,6 +1024,7 @@ def _provider_refusal_response(request, order, razorpay_payment_id, refusal):
     return Response({"error": refusal["message"]}, status=refusal["status_code"])
 
 
+@api_docs.verify_payment
 @extend_schema(
     request=_VERIFY_PAYMENT_REQUEST,
     parameters=[_GUEST_TOKEN_PARAM],

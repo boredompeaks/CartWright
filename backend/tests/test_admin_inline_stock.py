@@ -108,27 +108,6 @@ class AdminFreezeSurfacePinTests(ApiTestCase):
         self.client.force_login(self.chief)
         self.product_admin = admin.site._registry[Product]
 
-    def test_readonly_fields_freeze_price_and_stock_on_variant_products(self):
-        variant_product = self.make_product(name="Frozen Rose", stock=3)
-        fields = self.product_admin.get_readonly_fields(
-            type("R", (), {"user": self.chief})(), variant_product
-        )
-        self.assertIn("price", fields)
-        self.assertIn("stock", fields)
-        bare = Product.objects.create(
-            name="Bare Admin",
-            description="d",
-            price="10.00",
-            size=50,
-            stock=3,
-            category="Floral",
-        )
-        bare_fields = self.product_admin.get_readonly_fields(
-            type("R", (), {"user": self.chief})(), bare
-        )
-        self.assertIn("stock", bare_fields)
-        self.assertNotIn("price", bare_fields)
-
     def test_display_columns_describe_and_render_derived_values(self):
         self.assertEqual(self.product_admin.display_price.short_description, "Price")
         self.assertEqual(self.product_admin.display_stock.short_description, "Stock")

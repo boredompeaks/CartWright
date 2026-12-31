@@ -6,6 +6,7 @@ from django.utils.http import urlsafe_base64_encode
 from rest_framework import status
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from accounts.models import PendingEmailVerification
 from accounts.tokens import email_verification_token_generator
 from common.testing import ApiTestCase
 from products.models import RestockNotification
@@ -17,6 +18,7 @@ RAW_BODIES = ("[]", "[1,2]", "42", '"hello"', "null", "true")
 class NonObjectBodyAccountsTests(ApiTestCase):
     def setUp(self):
         self.inactive = self.make_user("sleeper", is_active=False)
+        PendingEmailVerification.objects.create(user=self.inactive)
         self.active = self.make_user("waker")
 
     def _post(self, path, body):

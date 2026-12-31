@@ -27,13 +27,9 @@ from common.roles import (
 )
 from common.testing import ApiTestCase
 from orders import state as order_state
+from orders.access import GUEST_TOKEN_HEADER
+from orders.access import GUEST_TOKEN_MAX_LENGTH as ORDERS_TOKEN_MAX_LENGTH
 from orders.models import Order, OrderItem, OrderStatusEvent
-from orders.views.checkout import (
-    GUEST_TOKEN_HEADER,
-)
-from orders.views.checkout import (
-    GUEST_TOKEN_MAX_LENGTH as ORDERS_TOKEN_MAX_LENGTH,
-)
 from shipping import admin as shipping_admin
 from shipping.models import Shipment, ShipmentEvent, ShippingMethod, ShippingProvider
 from shipping.serializers import ShipmentTrackingSerializer

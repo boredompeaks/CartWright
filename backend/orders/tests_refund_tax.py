@@ -11,7 +11,6 @@ from django.test import RequestFactory, TransactionTestCase, tag
 from django.utils import timezone
 
 from ops.services import get_sales_series, get_stats
-from orders import refunds as refunds_module
 from orders.models import (
     Order,
     OrderItem,
@@ -23,7 +22,8 @@ from orders.models import (
     ReturnStatus,
 )
 from orders.recorded_refunds import _upsert_refund
-from orders.refunds import _transition_refund, issue_refund
+from orders.refunds import gateway as refund_gateway
+from orders.refunds import issue_refund, transition_refund
 from orders.returns import _refund_key
 from orders.tax import REQUEST_KEY_PREFIX, refund_tax_portion
 from orders.tests_refunds import RefundTestBase
@@ -160,7 +160,7 @@ class RefundTaxPortionTests(TaxedOrderMixin, RefundTestBase):
                 kind=Refund.Kind.PARTIAL,
                 idempotency_key=_refund_key(request),
             )
-            _transition_refund(refund, Refund.Status.PROCESSED, expected_from=None)
+            transition_refund(refund, Refund.Status.PROCESSED, expected_from=None)
             portions.append(str(refund.tax_amount))
 
         self.assertEqual(portions, ["0.01", "0.00", "0.01"])
@@ -220,7 +220,7 @@ class RefundTaxPortionTests(TaxedOrderMixin, RefundTestBase):
         pending.refresh_from_db()
         self.assertEqual(pending.tax_amount, Decimal("90.00"))
 
-        _transition_refund(
+        transition_refund(
             pending,
             Refund.Status.PENDING,
             expected_from=Refund.Status.PROCESSED,
@@ -232,9 +232,9 @@ class RefundTaxPortionTests(TaxedOrderMixin, RefundTestBase):
     def test_a_resettle_of_a_processed_refund_keeps_its_tax(self):
         order = self.taxed_order()
         refund = Refund(order=order, amount=Decimal("590.00"), reason="r")
-        _transition_refund(refund, Refund.Status.PROCESSED, expected_from=None)
+        transition_refund(refund, Refund.Status.PROCESSED, expected_from=None)
 
-        _transition_refund(
+        transition_refund(
             refund,
             Refund.Status.PROCESSED,
             expected_from=Refund.Status.PROCESSED,
@@ -319,7 +319,7 @@ class ConcurrentPartialRefundTaxTests(TransactionTestCase):
                 connections.close_all()
 
         with mock.patch.object(
-            refunds_module, "refund_payment", side_effect=fake_refund_payment
+            refund_gateway, "refund_payment", side_effect=fake_refund_payment
         ):
             threads = [
                 threading.Thread(target=worker, args=args)

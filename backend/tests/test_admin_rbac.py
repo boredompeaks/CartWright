@@ -120,6 +120,12 @@ class RoleAwareAdminPermissionMatrixTests(ApiTestCase):
                         expected = capability is not None and user_has_capability(
                             user, capability
                         )
+                        if model is User and kind == "view":
+                            # The user rows are also the surface staff.manage
+                            # administers, so its holders read the list too.
+                            expected = expected or user_has_capability(
+                                user, "staff.manage"
+                            )
                         self.assertIs(
                             getattr(model_admin, f"has_{kind}_permission")(request),
                             expected,

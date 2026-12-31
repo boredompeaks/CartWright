@@ -32,8 +32,7 @@ from common.connection_budget import Budget
 from common.metrics_http import MetricsMiddleware
 from common.models import NotificationOutbox
 from config import gunicorn_conf
-from ops import pressure_collect
-from ops import views as ops_views
+from ops import health_probe, pressure_collect
 from ops.pressure_collect import collect_aggregate_drift, collect_load
 from orders._deadlock import with_deadlock_retries
 from orders.models import Order, PaymentEvent, Refund
@@ -353,8 +352,11 @@ class LoadStateTests(SimpleTestCase):
         overloaded = {"state": "overloaded"}
         for status, code in (("ok", 200), ("degraded", 503)):
             payload = {"status": status, "checks": {"database": True}}
+            health_probe.public_health.reset()
             with (
-                mock.patch.object(ops_views, "get_health", return_value=payload),
+                mock.patch.object(
+                    health_probe, "get_public_health", return_value=payload
+                ),
                 mock.patch.object(pressure, "current", return_value=overloaded),
             ):
                 response = self.client.get("/health/")

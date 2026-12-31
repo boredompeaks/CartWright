@@ -545,6 +545,9 @@ class SaleCleanupTests(TransactionTestCase):
 
         self.assertEqual(self._lines(cart), [(self.a.id, 1), (self.b.id, 1)])
 
+    # The merge still holds the cart when the capture's cleanup asks for it; the
+    # default wait leaves that cleanup to the drain on a slow runner.
+    @override_settings(CART_LOCK_WAIT_MS=20000)
     def test_guest_capture_after_a_merge_into_an_account_cart(self):
         user, _, cart = self._shopper((self.oud, self.b, 1))
         guest = APIClient()

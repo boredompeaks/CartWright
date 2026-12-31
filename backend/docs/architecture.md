@@ -27,30 +27,31 @@ ops/         health, dashboard, audit views, reconciliation commands
 
 | Surface | Mechanism |
 |---|---|
-| Orders | JWT (`rest_framework_simplejwt`), `IsAuthenticated` |
+| Order list, returns, refund requests | JWT (`rest_framework_simplejwt`), `IsAuthenticated` (the default permission) |
+| Checkout, payment | guests allowed (`AllowAny`); a guest order is then addressed with its guest token |
 | Cart | Django session cookie; anonymous sessions are supported |
 | Catalog reads | public; writes are capability-checked for staff |
 | Account flows | public, deliberately enumeration-safe |
 | Admin UI | Django admin behind TOTP MFA (`config.admin.MFAAdminConfig`) |
 | Staff API | capability checks in `common/permissions.py`, not inline `is_staff` |
 
-The cart lives in the anonymous session while orders attach to the JWT
-identity. Checkout needs the session key to find the cart, so a client sends
-cookies *and* the Bearer token. Guest orders are claimed later through a
+The cart lives in the Django session. Checkout needs the session cookie to find
+it; a signed-in client also sends its Bearer token so the order attaches to the
+account. Guest orders are claimed later through a
 guest-claim code (`GuestClaimCode`), not by merging the cart on login.
 
 ## Purchase path
 
 ```
-1. POST /api/cart/              session cart, availability checked
-2. POST /api/orders/checkout/   server-side pricing + coupon validation;
+1. POST /api/v1/store/cart/     session cart, availability checked
+2. POST /api/v1/store/orders/checkout/   server-side pricing + coupon validation;
                                Order + OrderItems snapshot (status=pending);
                                StockReservation minted under product locks
-3. POST /api/orders/payment/    provider intent created through the configured
+3. POST /api/v1/store/orders/payment/    provider intent created through the configured
                                adapter (default orders.provider.RazorpayAdapter);
                                idempotent per order
 4. Client pays via the provider's checkout
-5. POST /api/orders/payment/verify/
+5. POST /api/v1/store/orders/payment/verify/
       signature verified, then the payment is re-read from the provider and
       bound (exact minor units, captured-only) before any sale commits
       transaction.atomic + select_for_update
@@ -130,10 +131,8 @@ expiry, capture drains and other scheduled sweeps.
 
 ## URL families
 
-- `/api/...` - legacy paths, kept as aliases until the frontend base-URL
-  cutover.
-- `/api/v1/{store,account,admin,webhooks}/...` - the current namespaced
-  surface, reusing the same view objects.
+`/api/v1/{store,account,admin,webhooks}/`. The one legacy path left is
+`/api/products/restock-unsubscribe/`, carried by already-sent emails.
 
 ## Known constraints
 

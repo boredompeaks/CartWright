@@ -2,6 +2,7 @@ from django.db.models import Prefetch, prefetch_related_objects
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from products.models import ProductImage
 from products.serializers import ProductSerializer
 
 from .models import Cart, CartItem
@@ -82,7 +83,13 @@ def serialize_cart(cart):
             # contract. A row relocated by a non-HOT UPDATE keeps its id
             # position; the old heap order moved it to the end.
             queryset=CartItem.objects.select_related("product")
-            .prefetch_related("product__variants")
+            .prefetch_related(
+                "product__variants",
+                Prefetch(
+                    "product__images",
+                    queryset=ProductImage.objects.order_by("position", "id"),
+                ),
+            )
             .order_by("id"),
         ),
     )

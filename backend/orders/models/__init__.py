@@ -4,7 +4,7 @@
 from . import preconditions  # noqa: F401
 from .coupon import Coupon
 from .currency import default_currency
-from .documents import CreditNote, Invoice, NumberedDocument
+from .documents import CreditNote, DocumentRefusal, Invoice, NumberedDocument
 from .excluded_fields import (
     ORDER_EVENT_TIMESTAMP_FIELDS,
     ORDER_FULL_SAVE_EXCLUDED_FIELDS,
@@ -41,6 +41,7 @@ __all__ = [
     "CLAIMED_ORDER_ID",
     "Coupon",
     "CreditNote",
+    "DocumentRefusal",
     "GuestClaimCode",
     "Invoice",
     "NumberedDocument",

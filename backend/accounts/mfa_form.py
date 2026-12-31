@@ -9,16 +9,17 @@ from django import forms
 from django.apps import apps
 from django.conf import settings
 from django.contrib.admin.forms import AdminAuthenticationForm
-from rest_framework.throttling import SimpleRateThrottle
 
-from common.permissions import requires_mfa
+from common.throttling import FailureThrottle
 
 from . import mfa_trust
 from .mfa_messages import (
-    MFA_CODE_INVALID,
-    MFA_CODE_REQUIRED,
     MFA_ENROLLMENT_REQUIRED,
+    MFA_SIGN_IN_CODE_INVALID,
+    MFA_SIGN_IN_CODE_REQUIRED,
+    MFA_WAYS_BACK,
 )
+from .mfa_policy import sign_in_factor
 
 # Generic on purpose: it names no account, ident rule or remaining time, so the
 # refusal is identical regardless of who the caller tried to be.
@@ -27,13 +28,12 @@ ADMIN_LOGIN_THROTTLE_MESSAGE = (
 )
 
 
-class AdminLoginThrottle(SimpleRateThrottle):
+class AdminLoginThrottle(FailureThrottle):
     """Failed-attempt budget for the Django admin login form.
 
     DRF's throttles only see DRF views, so the API 'auth' budget never covered
-    this plain-Django door; this reuses the same cache-window primitive, keyed
-    per client ident and charged only on failed attempts. The rate is the
-    env-driven ``ADMIN_LOGIN_THROTTLE_RATE`` knob (empty disables it).
+    this plain-Django door. The rate is the env-driven
+    ``ADMIN_LOGIN_THROTTLE_RATE`` knob (empty disables it).
     """
 
     scope = "admin-login"
@@ -41,52 +41,13 @@ class AdminLoginThrottle(SimpleRateThrottle):
     def get_rate(self):
         return getattr(settings, "ADMIN_LOGIN_THROTTLE_RATE", None) or None
 
-    def get_cache_key(self, request, view):
-        # request is the plain HttpRequest the form carries; get_ident reads only
-        # headers/META. The view is unused but kept to match the base-class signature.
-        return self.cache_format % {
-            "scope": self.scope,
-            "ident": self.get_ident(request),
-        }
-
-    def _window(self, request):
-        """(key, now, history) for this ident, history pruned to the window."""
-        key = self.get_cache_key(request, None)
-        now = self.timer()
-        history = self.cache.get(key, [])
-        while history and history[-1] <= now - self.duration:
-            history.pop()
-        return key, now, history
-
-    def blocked(self, request):
-        """True when this ident has spent its failed-attempt budget."""
-        if self.rate is None:
-            return False
-        _, _, history = self._window(request)
-        return len(history) >= self.num_requests
-
-    def record_failure(self, request):
-        """Spend one unit of the budget (one failed admin login)."""
-        if self.rate is None:
-            return
-        key, now, history = self._window(request)
-        history.insert(0, now)
-        self.cache.set(key, history, self.duration)
-
 
 class MFAAdminAuthenticationForm(AdminAuthenticationForm):
-    """Admin login + mandatory TOTP for the MFA population (SPEC-17-05).
+    """Admin login + TOTP (SPEC-17-05).
 
-    The second enforcement surface for R-17.9: the accounts
-    :func:`common.permissions.requires_mfa` names (PRISTINE-13b: superusers,
-    ``staff.manage`` holders, and every role holding a money/PII/stock
-    capability) must present a valid TOTP code in the login form, and an
-    unenrolled required account is refused with the enrollment path named —
-    same predicate and same semantics as the staff API login. ``user_cache``
-    is set only after the password validates, so MFA errors appear only for
-    correct credentials (nothing is leaked to a caller who failed the first
-    factor). Accounts outside that population log in exactly as before — the
-    field is optional and unused for them.
+    Asks :func:`accounts.mfa_policy.sign_in_factor`, like the staff API login.
+    ``user_cache`` is set only after the password validates, so MFA errors
+    appear only for correct credentials.
 
     SPEC-20-8b: a device this browser was trusted on skips the fresh code
     here too, through :func:`accounts.mfa_trust.is_trusted_device` — the
@@ -104,10 +65,10 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
 
     totp = forms.CharField(
         label="Authentication code",
+        help_text=MFA_WAYS_BACK,
         required=False,
         widget=forms.TextInput(
             attrs={
-                "inputmode": "numeric",
                 "autocomplete": "one-time-code",
             }
         ),
@@ -134,9 +95,14 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
     def _clean_with_mfa(self):
         cleaned_data = super().clean()
         user = getattr(self, "user_cache", None)
-        if user is None or not requires_mfa(user):
+        if user is None:
             return cleaned_data
-        device = apps.get_model("accounts", "TOTPDevice").active_for(user)
+        # Read before the factor, so a reset racing this sign-in ends its session.
+        generations = apps.get_model("accounts", "FactorGeneration")
+        user.signed_in_generation = generations.of(user)
+        code_required, device = sign_in_factor(user)
+        if not code_required:
+            return cleaned_data
         if device is None:
             raise forms.ValidationError(MFA_ENROLLMENT_REQUIRED)
         # The shared skip decision, read only after the enrollment check:
@@ -145,7 +111,7 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
             return cleaned_data
         code = cleaned_data.get("totp")
         if not code:
-            raise forms.ValidationError(MFA_CODE_REQUIRED)
-        if device.consume_code(code) is None:
-            raise forms.ValidationError(MFA_CODE_INVALID)
+            raise forms.ValidationError(MFA_SIGN_IN_CODE_REQUIRED)
+        if device.consume_code(code, allow_recovery=True) is None:
+            raise forms.ValidationError(MFA_SIGN_IN_CODE_INVALID)
         return cleaned_data

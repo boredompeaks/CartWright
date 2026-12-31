@@ -103,14 +103,14 @@ class CentralGuardSerializerShapeTests(ApiTestCase):
         payload = {
             "name": "Central Guard Cartwright",
             "description": "desc",
-            "price": "10.00",
-            "size": 30,
-            "stock": 1,
             "category": "Floral",
+            "variants": [{"name": "30 ml", "price": "10.00", "stock": 1}],
         }
         res = self.client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["slug"], "central-guard-cartwright")
+        self.assertEqual(res.data["stock"], 1)
+        self.assertEqual(res.data["price"], "10.00")
 
 
 @tag("products")
@@ -151,7 +151,10 @@ class CentralGuardBlindProbesTests(ApiTestCase):
         # FormParser is untouched by the JSON guard: a form post with no
         # fields reaches the same serializer field-error 400 as before.
         cache.clear()
-        res = self.client.post("/api/v1/store/products/", {"name": ""})
+        product = self.make_product()
+        res = self.client.patch(
+            f"/api/v1/store/products/{product.slug}/", {"name": ""}, format="multipart"
+        )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["code"], "validation_error")
         self.assertIn("name", res.data["details"])

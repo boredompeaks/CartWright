@@ -517,13 +517,20 @@ def _reconcile(entries, *, currency, rounding):
     return amounts
 
 
-def quote_tax(*, policy, lines, shipping_amount):
-    """Price one order's tax. Refuses, never zero, when no rule matches."""
-    _quantum(policy.currency)  # refuses a currency with no minor unit
-    shipping_amount = Decimal(shipping_amount)
+@dataclass(frozen=True)
+class _Component:
+    """One unrounded tax component; ``line`` is None for shipping."""
+
+    line: TaxableLine | None
+    rule: TaxRule
+    base: Decimal
+    exact: Decimal
+    reverse_charge: bool
+
+
+def _validate_amounts(lines, shipping_amount):
     if shipping_amount < 0:
         raise InvalidTaxInput("shipping amount cannot be negative")
-    lines = tuple(lines)
     for line in lines:
         if line.quantity < 0:
             raise InvalidTaxInput(f"line {line.key} has a negative quantity")
@@ -534,7 +541,25 @@ def quote_tax(*, policy, lines, shipping_amount):
         if line.discount_share > line.gross:
             raise InvalidTaxInput(f"line {line.key} discount exceeds its gross")
 
-    # (line, rule, base, exact amount, reverse charge, is_shipping)
+
+def _taxable_amount(policy, line):
+    """A fully discounted line is taxed on nothing, whatever the discount basis."""
+    if policy.discount_basis == "before_tax" or line.discount_share == line.gross:
+        return line.gross - line.discount_share
+    return line.gross
+
+
+def _components(policy, amount, rules, *, line):
+    return [
+        _Component(line, rule, base, exact, reverse_charge)
+        for rule, exact, reverse_charge, base in _exact_components(
+            amount, rules, reverse_charge_enabled=policy.reverse_charge_enabled
+        )
+    ]
+
+
+def _price_components(policy, lines, shipping_amount):
+    """Every unrounded component of the order, lines first, then shipping."""
     components = []
     for line in lines:
         rules = _line_rules(policy, line)
@@ -542,99 +567,103 @@ def quote_tax(*, policy, lines, shipping_amount):
             raise NoMatchingTaxRule(
                 f"no tax rule applies to line {line.key} ({line.tax_code})"
             )
-        base = (
-            line.gross - line.discount_share
-            if policy.discount_basis == "before_tax"
-            or line.discount_share == line.gross
-            else line.gross
-        )
-        for rule, exact, reverse, taxable in _exact_components(
-            base, rules, reverse_charge_enabled=policy.reverse_charge_enabled
-        ):
-            components.append((line, rule, taxable, exact, reverse, False))
-
+        amount = _taxable_amount(policy, line)
+        components += _components(policy, amount, rules, line=line)
     shipping_rules = _shipping_rules(policy, shipping_amount, lines)
-    for rule, exact, reverse, taxable in _exact_components(
-        shipping_amount,
-        shipping_rules,
-        reverse_charge_enabled=policy.reverse_charge_enabled,
-    ):
-        components.append((None, rule, taxable, exact, reverse, True))
+    components += _components(policy, shipping_amount, shipping_rules, line=None)
+    return components
 
-    # Reconcile per tax kind, so each kind's emitted lines sum exactly and the
-    # grand total is their sum by construction.
-    by_kind: dict[str, list] = {}
+
+def _round_by_kind(policy, components):
+    """(component, rounded amount) pairs, grouped by tax kind.
+
+    Each kind is reconciled on its own, so its lines sum to its rounded total.
+    """
+    by_kind: dict[str, list[_Component]] = {}
     for component in components:
-        by_kind.setdefault(component[1].tax_kind, []).append(component)
-    amounts = {}
+        by_kind.setdefault(component.rule.tax_kind, []).append(component)
+    rounded = []
     for kind, group in by_kind.items():
+        # The identity breaks rounding ties, so its format decides who gets a unit.
         identities = [
-            f"{(line.key if line is not None else 'shipping')}|{kind}|{index}"
-            for index, (line, _rule, _base, _exact, _reverse, _ship) in enumerate(group)
+            f"{c.line.key if c.line else 'shipping'}|{kind}|{index}"
+            for index, c in enumerate(group)
         ]
-        entries = [
-            (identity, component[2], component[3])
-            for identity, component in zip(identities, group, strict=True)
-        ]
-        rounded = _reconcile(
-            entries, currency=policy.currency, rounding=policy.rounding
+        amounts = _reconcile(
+            [
+                (identity, c.base, c.exact)
+                for identity, c in zip(identities, group, strict=True)
+            ],
+            currency=policy.currency,
+            rounding=policy.rounding,
         )
-        for index, identity in enumerate(identities):
-            amounts[(kind, index)] = rounded[identity]
+        rounded += [
+            (c, amounts[identity])
+            for identity, c in zip(identities, group, strict=True)
+        ]
+    return rounded
 
-    quotes = []
-    for kind, group in by_kind.items():
-        for index, (line, rule, base, _exact, reverse, is_shipping) in enumerate(group):
-            quotes.append(
-                TaxLineQuote(
-                    line_key=line.key if line is not None else "",
-                    tax_kind=kind,
-                    jurisdiction=rule.jurisdiction,
-                    rate=rule.rate,
-                    base=quantize_money(base, policy.currency),
-                    amount=amounts[(kind, index)],
-                    inclusive=rule.inclusive,
-                    reverse_charge=reverse,
-                    exemption_reason=(
-                        rule.exemption_reason
-                        if rule.exempt
-                        else ("reverse charge" if reverse else "")
-                    ),
-                    tax_code=rule.tax_code,
-                    hsn_code=line.hsn_code if line is not None else "",
-                    is_shipping=is_shipping,
-                )
-            )
 
-    merchandise_tax = sum(
-        (quote.amount for quote in quotes if not quote.is_shipping), Decimal("0.00")
+def _line_quote(component, amount, *, currency):
+    line, rule = component.line, component.rule
+    if rule.exempt:
+        reason = rule.exemption_reason
+    else:
+        reason = "reverse charge" if component.reverse_charge else ""
+    return TaxLineQuote(
+        line_key=line.key if line else "",
+        tax_kind=rule.tax_kind,
+        jurisdiction=rule.jurisdiction,
+        rate=rule.rate,
+        base=quantize_money(component.base, currency),
+        amount=amount,
+        inclusive=rule.inclusive,
+        reverse_charge=component.reverse_charge,
+        exemption_reason=reason,
+        tax_code=rule.tax_code,
+        hsn_code=line.hsn_code if line else "",
+        is_shipping=line is None,
     )
-    shipping_tax = sum(
-        (quote.amount for quote in quotes if quote.is_shipping), Decimal("0.00")
+
+
+def _sum_amounts(quotes):
+    return sum((quote.amount for quote in quotes), Decimal("0.00"))
+
+
+def quote_tax(*, policy, lines, shipping_amount):
+    """Price one order's tax. Refuses, never zero, when no rule matches."""
+    _quantum(policy.currency)  # refuses a currency with no minor unit
+    shipping_amount = Decimal(shipping_amount)
+    lines = tuple(lines)
+    _validate_amounts(lines, shipping_amount)
+
+    # Reconciled per tax kind, so each kind's lines sum exactly and the grand
+    # total is their sum by construction.
+    components = _price_components(policy, lines, shipping_amount)
+    quotes = tuple(
+        _line_quote(component, amount, currency=policy.currency)
+        for component, amount in _round_by_kind(policy, components)
     )
+
+    merchandise_tax = _sum_amounts(q for q in quotes if not q.is_shipping)
+    shipping_tax = _sum_amounts(q for q in quotes if q.is_shipping)
     tax_total = merchandise_tax + shipping_tax
-    if tax_total != sum((quote.amount for quote in quotes), Decimal("0.00")):
+    if tax_total != _sum_amounts(quotes):
         raise TaxNotReconciled("tax total disagrees with its lines")
     net = sum((line.gross - line.discount_share for line in lines), Decimal("0.00"))
-    payable = (
-        net
-        + shipping_amount
-        + sum(
-            (quote.amount for quote in quotes if not quote.inclusive),
-            Decimal("0.00"),
-        )
-    )
     return TaxQuote(
         currency=policy.currency,
         policy_code=policy.code,
         policy_version=policy.version,
         place_of_supply=policy.place_of_supply,
         inclusive=policy.inclusive,
-        lines=tuple(quotes),
+        lines=quotes,
         merchandise_tax=merchandise_tax,
         shipping_tax=shipping_tax,
         tax_total=tax_total,
-        payable_total=payable,
+        payable_total=net
+        + shipping_amount
+        + _sum_amounts(q for q in quotes if not q.inclusive),
     )
 
 

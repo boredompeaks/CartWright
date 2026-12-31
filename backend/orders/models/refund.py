@@ -72,6 +72,8 @@ class Refund(models.Model):
         # task: PR299-overreserve -- the reservation was resized to zero by a
         # refund booked afterwards; terminal, so no sweep re-issues it.
         SUPERSEDED = "superseded", "Superseded"
+        # Closed by an operator as no money moved; terminal, never sent again.
+        RELEASED = "released", "Released by an operator"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"
@@ -149,6 +151,16 @@ class Refund(models.Model):
         related_name="order_refunds",
     )
 
+    # The staff API key that issued it, whose daily limit it counts against.
+    api_key = models.ForeignKey(
+        "accounts.ApiKey",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="refunds",
+        db_index=False,
+    )
+
     # Replay identity scoped to the order: a retry after a timeout collapses
     # onto the refund already produced rather than paying twice. NULLs stay
     # distinct, so keyless attempts are unaffected.
@@ -182,6 +194,9 @@ class Refund(models.Model):
             models.Index(
                 fields=["reserved_until"],
                 name="orders_refund_reserved_until",
+            ),
+            models.Index(
+                fields=["api_key", "updated_at"], name="orders_refund_api_key_idx"
             ),
         ]
 
@@ -255,7 +270,7 @@ class Refund(models.Model):
 
     def save(self, *args, **kwargs):
         # Instance-write guard mirroring ReturnRequest.save(): create and
-        # self-transitions pass; legal writers use _transition_refund.
+        # self-transitions pass; legal writers use transition_refund.
         update_fields = kwargs.get("update_fields")
         if (
             self.pk is not None
@@ -281,7 +296,7 @@ class Refund(models.Model):
         return super().save(*args, **kwargs)
 
 
-# The refund FSM table (asserted by orders.refunds._transition_refund and
+# The refund FSM table (asserted by orders.refunds.transition_refund and
 # by Refund.save above); lives beside the model like RETURN_ALLOWED_TRANSITIONS.
 REFUND_ALLOWED_TRANSITIONS = {
     Refund.Status.PENDING: {Refund.Status.PROCESSED, Refund.Status.FAILED},

@@ -84,13 +84,13 @@ def global_search(request):
         for group in (_search_group(request, target, term) for target in SEARCH_TARGETS)
         if group is not None
     ]
-    return render(
-        request,
-        "admin/global_search.html",
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Search",
             "term": term,
             "groups": groups,
             "total": sum(group["total"] for group in groups),
-        },
+        }
     )
+    return render(request, "admin/global_search.html", context)

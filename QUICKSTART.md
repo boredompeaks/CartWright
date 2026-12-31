@@ -19,9 +19,14 @@ store; follow the commands it prints to create the superuser and enrol MFA. See
 
 ## 2. Add a product
 
-Sign in at `http://localhost:8000/admin/`, add a product (leave variants alone),
-then select it in the product list and run "Adjust stock". Note its ID, which is
-in the address bar on its edit page.
+1. Sign in at `http://localhost:8000/admin/` and add a product: fill in its
+   name, category and description.
+2. Under "Variants", fill in one row: a name (for example `50 ml`) and a price.
+   Save. A product cannot be saved without a variant.
+3. In the product list, tick the product, choose "Adjust stock of selected
+   products…" and press "Go". Keep "Add or remove", enter a quantity (for
+   example 10), pick a reason and press "Apply adjustment".
+4. Note the product's ID, which is in the address bar on its edit page.
 
 ## 3. Set the gateway test keys
 
@@ -110,11 +115,11 @@ root holds the guest session; delete it.
 - [ ] `SENTRY_DSN`; `release.sh` refuses a production install without it.
 - [ ] TLS in front, your hosts and origins, `FRONTEND_URL`, and `NUM_PROXIES`
       equal to the number of proxies:
-      [transport hardening](backend/docs/deploy-runbook.md#transport-hardening-in-the-deploy-artifact-spec-22-08-closes-v-06)
-      and [client IP](backend/docs/deploy-runbook.md#client-ip-behind-cloudflare-throttle-keys).
+      [HTTPS](backend/docs/deploy-runbook.md#https-and-the-front-proxy)
+      and [client IP](backend/docs/deploy-runbook.md#client-ip-behind-cloudflare).
 - [ ] Scheduled backups copied off the server, and a restore drill you have run:
       [Back up and check the backup](INSTALL.md#back-up-and-check-the-backup) and
-      [Backups](backend/docs/deploy-runbook.md#backups-spec-22-02-closes-r-229).
+      [Backups](backend/docs/deploy-runbook.md#backups).
 - [ ] Someone checks the [held-payments list](backend/docs/held-payments.md)
       **every day**.
 

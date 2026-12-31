@@ -9,9 +9,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
 
+from django.db import transaction
+
 from .invoices import InvoiceUnavailable, create_numbered, issue_invoice, local_day
 from .models import (
     CreditNote,
+    DocumentRefusal,
     Invoice,
     Refund,
     RefundRequest,
@@ -47,6 +50,10 @@ def issue_credit_notes(order):
         invoice = invoice or issue_invoice(order)
         for reversal in reversals:
             _issue(invoice, reversal)
+    return issued_credit_notes(order)
+
+
+def issued_credit_notes(order):
     notes = list(
         CreditNote.objects.filter(invoice__order=order).order_by(
             "financial_year", "sequence"
@@ -105,77 +112,85 @@ def _cash_reversals(order):
 
 
 def _issue(invoice, reversal):
-    if CreditNote.objects.filter(source_key=reversal.key).exists():
+    noted = CreditNote.objects.filter(source_key=reversal.key)
+    if noted.exists():
         return
-    credited = [note.data for note in invoice.credit_notes.all()]
-    remaining, remaining_tax = (
-        Decimal(invoice.data[field]) - sum(Decimal(data[field]) for data in credited)
-        for field in ("total", "tax_total")
-    )
-    amount, tax = reversal.amount, reversal.tax
-    if amount is None:
-        amount, tax = _value(invoice, reversal, remaining, remaining_tax)
-        if amount <= 0:
+    with transaction.atomic():
+        # What is left to credit holds only until another note is written.
+        invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+        if noted.exists():
             return
-    elif amount > remaining or tax > remaining_tax:
-        raise InvoiceUnavailable("the refunds add up to more than the invoice")
-    create_numbered(
-        CreditNote,
-        "CN",
-        {"source_key": reversal.key},
-        max(local_day(reversal.when), invoice.issued_on),
-        invoice=invoice,
-        data=_snapshot(invoice, reversal.named, amount, tax),
-    )
+        remaining, remaining_tax = (
+            Decimal(invoice.data[field])
+            - sum(Decimal(note.data[field]) for note in invoice.credit_notes.all())
+            for field in ("total", "tax_total")
+        )
+        amount, tax = reversal.amount, reversal.tax
+        if amount is None:
+            if reversal.everything:
+                amount, tax = remaining, remaining_tax
+            else:
+                amount = _value(invoice, reversal)
+            if amount <= 0:
+                return
+        elif amount > remaining:
+            raise InvoiceUnavailable("the refunds add up to more than the invoice")
+        create_numbered(
+            CreditNote,
+            "CN",
+            {"source_key": reversal.key},
+            max(local_day(reversal.when), invoice.issued_on),
+            invoice=invoice,
+            data=_snapshot(invoice, reversal.named, amount, tax, amount == remaining),
+        )
+        DocumentRefusal.objects.filter(
+            order=invoice.order_id, kind=DocumentRefusal.Kind.CREDIT_NOTE
+        ).delete()
 
 
-def _value(invoice, reversal, remaining, remaining_tax):
-    """What a reversal with no refund record takes back."""
-    if reversal.everything:
-        return remaining, remaining_tax
+def _value(invoice, reversal):
+    """What returned items with no refund record are worth."""
     lines = invoice.data["lines"]
-    left, left_tax = _uncredited(invoice)
-    amount = sum(
+    left, _ = _uncredited(invoice)
+    return sum(
         (
             min(left[index], (Decimal(lines[index]["amount"]) * share).quantize(_PAISA))
             for index, (share, _) in reversal.named.items()
         ),
         Decimal("0.00"),
     )
-    amounts = _spread(amount, lines, left, reversal.named)
-    tax = sum(_tax_weights(amounts, left, left_tax), Decimal(0)).quantize(_PAISA)
-    return amount, min(tax, remaining_tax)
 
 
-def _snapshot(invoice, named, refunded, refunded_tax):
+def _snapshot(invoice, named, refunded, refunded_tax, closing):
+    """The note for ``refunded``, each line taxed at its invoiced rate.
+
+    ``refunded_tax`` is the figure the lines aim for and, within rounding, print.
+    The ``closing`` note instead takes all that is left, so the notes add back.
+    """
     original = invoice.data
     lines = original["lines"]
     left, left_tax = _uncredited(invoice)
-    amounts = _spread(refunded, lines, left, named)
-    weights = _tax_weights(amounts, left, left_tax)
-    if refunded_tax and named and not any(weights):
-        # The named items carry no tax, so the tax cannot belong to them alone.
-        named = {}
-        amounts = _spread(refunded, lines, left, named)
-        weights = _tax_weights(amounts, left, left_tax)
-    if refunded_tax and not any(weights):
-        raise InvoiceUnavailable("this refund cannot be split across the invoice")
-    taxes = iter(_allocate(refunded_tax, weights))
+    if closing:
+        amounts, taxes = left, left_tax
+    else:
+        amounts = _spread(refunded, lines, left, named, refunded_tax)
+        taxes = _line_taxes(lines, amounts, left, left_tax, refunded_tax)
     credited = []
-    for index, (line, amount) in enumerate(zip(lines, amounts, strict=True)):
-        split = [{**tax, "amount": str(next(taxes))} for tax in line["taxes"]]
-        taxable = amount - sum(Decimal(tax["amount"]) for tax in split)
-        if taxable < 0:
-            raise InvoiceUnavailable("this refund cannot be split across the invoice")
+    for index, (line, amount, split) in enumerate(
+        zip(lines, amounts, taxes, strict=True)
+    ):
         if amount:
             credited.append(
                 {
                     **line,
                     "line": index,
                     "quantity": named.get(index, (None, ""))[1],
-                    "taxable": str(taxable),
+                    "taxable": str(amount - sum(split)),
                     "amount": str(amount),
-                    "taxes": split,
+                    "taxes": [
+                        {**tax, "amount": str(value)}
+                        for tax, value in zip(line["taxes"], split, strict=True)
+                    ],
                 }
             )
     return {
@@ -185,10 +200,47 @@ def _snapshot(invoice, named, refunded, refunded_tax):
         "against": f"{invoice.number} dated {invoice.issued_on:%d-%m-%Y}",
         "lines": credited,
         "discount": "0.00",
-        "rounding": "0.00",
-        "tax_total": str(refunded_tax),
+        # Paise the invoice itself held outside its lines.
+        "rounding": str(refunded - sum(amounts)),
+        "tax_total": str(sum(map(sum, taxes), Decimal("0.00"))),
         "total": str(refunded),
     }
+
+
+def _line_taxes(lines, amounts, left, left_tax, wanted):
+    """Each line's taxes on the amount credited, never above what is left of them.
+
+    A line credited in full gives up all its tax. On the others each tax is its
+    invoiced share of everything credited so far, less what earlier notes took,
+    so rounding does not build up.
+    """
+    none = Decimal("0.00")
+    fixed, weights, caps = none, [], []
+    for line, amount, room, remaining in zip(
+        lines, amounts, left, left_tax, strict=True
+    ):
+        whole = Decimal(line["amount"])
+        for tax, unused in zip(line["taxes"], remaining, strict=True):
+            share = none
+            if amount and amount == room:
+                fixed += unused
+            elif amount:
+                invoiced = Decimal(tax["amount"])
+                due = invoiced * (whole - room + amount) / whole
+                share = max(min(due - (invoiced - unused), unused), none)
+            weights.append(share)
+            caps.append(unused if amount else none)
+    total = fixed + sum(weights)
+    slack = _PAISA * sum(1 for weight in weights if weight)
+    if wanted is not None and abs(wanted - total) <= slack:
+        total = wanted
+    partial = max(total.quantize(_PAISA) - fixed, none)
+    shares = iter(_allocate(partial, weights, caps))
+    result = []
+    for amount, room, remaining in zip(amounts, left, left_tax, strict=True):
+        split = [next(shares) for _ in remaining]
+        result.append(list(remaining) if amount and amount == room else split)
+    return result
 
 
 def _uncredited(invoice):
@@ -208,7 +260,7 @@ def _uncredited(invoice):
     )
 
 
-def _spread(total, lines, left, named):
+def _spread(total, lines, left, named, wanted_tax):
     """``total`` over the lines: the named items first, then whatever is left.
 
     A return that completes an order also refunds shipping, which is a line of
@@ -236,29 +288,49 @@ def _spread(total, lines, left, named):
             tiers = [first]
     else:
         tiers = [left]
+    rates = [
+        sum(Decimal(tax["amount"]) for tax in line["taxes"]) / Decimal(line["amount"])
+        if Decimal(line["amount"])
+        else Decimal(0)
+        for line in lines
+    ]
     amounts = [none] * len(lines)
     rest = total
     for tier in tiers:
         take = min(rest, sum(tier))
         if take:
-            amounts = [
-                a + b for a, b in zip(amounts, _allocate(take, tier), strict=True)
-            ]
+            aim = None if wanted_tax is None else wanted_tax - _tax_on(amounts, rates)
+            part = _fill(take, tier, rates, aim)
+            amounts = [a + b for a, b in zip(amounts, part, strict=True)]
             rest -= take
-    if rest:
-        # The invoice's own rounding line: paise that belong to no line.
-        base = tiers[0] if any(tiers[0]) else [Decimal(x["amount"]) for x in lines]
-        amounts = [a + b for a, b in zip(amounts, _allocate(rest, base), strict=True)]
     return amounts
 
 
-def _tax_weights(amounts, left, left_tax):
-    """Each tax's part of what is being credited on its line, flattened."""
-    return [
-        tax * amount / room if room else Decimal(0)
-        for amount, room, taxes in zip(amounts, left, left_tax, strict=True)
-        for tax in taxes
-    ]
+def _tax_on(amounts, rates):
+    return sum(a * r for a, r in zip(amounts, rates, strict=True))
+
+
+def _fill(take, room, rates, wanted_tax):
+    """``take`` over ``room`` pro rata, leaning towards the higher or lower rated
+    lines as far as needed for their tax to come to ``wanted_tax``."""
+    even = [take * value / sum(room) for value in room]
+    have = _tax_on(even, rates)
+    if wanted_tax is None or abs(wanted_tax - have) <= _PAISA * len(room):
+        return _allocate(take, room)
+    extreme = [Decimal(0)] * len(room)
+    rest = take
+    for index in sorted(
+        range(len(room)), key=rates.__getitem__, reverse=wanted_tax > have
+    ):
+        extreme[index] = min(rest, room[index])
+        rest -= extreme[index]
+    reach = _tax_on(extreme, rates)
+    if reach == have:
+        return _allocate(take, room)
+    lean = max(min((wanted_tax - have) / (reach - have), Decimal(1)), Decimal(0))
+    return _allocate(
+        take, [a + lean * (b - a) for a, b in zip(even, extreme, strict=True)]
+    )
 
 
 def _named_lines(order, key):
@@ -301,17 +373,26 @@ def _named_lines(order, key):
     return {}
 
 
-def _allocate(total, weights):
-    """``total`` split by ``weights`` into paise that add back to it exactly."""
+def _allocate(total, weights, caps=None):
+    """``total`` split by ``weights`` into paise that add back to it exactly,
+    or to as much of it as ``caps`` allow."""
     whole = sum(weights)
     if not whole:
         return [Decimal("0.00")] * len(weights)
     exact = [total * weight / whole for weight in weights]
     shares = [value.quantize(_PAISA, rounding=ROUND_FLOOR) for value in exact]
+    if caps:
+        shares = [min(share, cap) for share, cap in zip(shares, caps, strict=True)]
     spare = int((total - sum(shares)) / _PAISA)
     by_remainder = sorted(
-        range(len(weights)), key=lambda position: shares[position] - exact[position]
+        (position for position, weight in enumerate(weights) if weight),
+        key=lambda position: shares[position] - exact[position],
     )
-    for position in by_remainder[:spare]:
-        shares[position] += _PAISA
+    while spare > 0:
+        open_ = [p for p in by_remainder if not caps or shares[p] < caps[p]]
+        if not open_:
+            break
+        for position in open_[:spare]:
+            shares[position] += _PAISA
+        spare -= len(open_[:spare])
     return shares
