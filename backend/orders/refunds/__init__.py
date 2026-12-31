@@ -6,7 +6,10 @@ A refund commits in three steps, never one transaction:
 2. The gateway call runs outside any transaction and any lock.
 3. Settlement is one short atomic block.
 
-A definitive provider refusal leaves a FAILED row. An ambiguous outcome leaves
+Only a refund the gateway reports ``processed`` is booked. One it has not
+decided stays PENDING with its gateway id until a webhook or the sweep asks.
+
+A definitive provider refusal or failure leaves a FAILED row. An ambiguous outcome leaves
 the row PENDING, because money may have moved; only the sweep or
 ``reconcile_refund_attempts`` may release it.
 
@@ -19,7 +22,7 @@ HALF_EVEN rounding as capture.
 
 Layers, lowest first: ``errors``, ``values``, ``amounts``, ``fsm``, ``ledger``,
 ``gateway``, ``audit``, ``attribution``, ``admission``, ``settlement``,
-``execution``, ``reopen``, ``service``. Each imports only from layers below it;
+``outcome``, ``execution``, ``reopen``, ``service``. Each imports only from layers below it;
 code outside the package imports from the package itself.
 """
 
@@ -37,6 +40,7 @@ from .attribution import (
 )
 from .errors import (
     RefundGatewayError,
+    RefundGatewayFailed,
     RefundGatewayRefused,
     RefundKeyLimit,
     RefundRecoveryPending,
@@ -51,6 +55,7 @@ from .ledger import (
     run_refund_booked_hooks,
     unrepresented_reserved_total,
 )
+from .outcome import check_gateway_refund, fail_gateway_refund
 from .reopen import (
     recover_and_settle,
     settle_echoed_attempt,
@@ -66,6 +71,7 @@ __all__ = [
     "REFUND_ALLOWED_TRANSITIONS",
     "RESERVATION_TTL",
     "RefundGatewayError",
+    "RefundGatewayFailed",
     "RefundGatewayRefused",
     "RefundReceipt",
     "RefundRecoveryPending",
@@ -74,9 +80,11 @@ __all__ = [
     "Reservation",
     "amount_rules_out",
     "apply_refund_to_payment",
+    "check_gateway_refund",
     "echo_candidate",
     "execute_reservation",
     "execute_reserved_refund",
+    "fail_gateway_refund",
     "gateway_refund_key",
     "issue_refund",
     "matching_amount",

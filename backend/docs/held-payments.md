@@ -62,10 +62,28 @@ stock and used no coupon, so there is nothing else to correct.
 - The order is gone from the step 1 list. "Refunded at" alone is not proof: a
   partial refund fills it too.
 - Admin → Refunds shows the refund as `Processed`, with the same gateway refund
-  id as the dashboard.
+  id as the dashboard. `Pending` with that id is not paid yet: see below.
 
 Then, for a `pending` order, `support` or `admin` ticks it and runs "Cancel
 selected (unpaid only)" to take it out of the queue.
+
+### A refund that is pending
+
+A `pending` row with a gateway refund id is on its way: the gateway holds it and
+has not decided. Do not refund again. Its amount is reserved, nothing sends it
+again, and the `refund.processed` / `refund.failed` webhooks or the five-minute
+sweep settle it. Until then the order does not show as refunded and no credit
+note or refund mail goes out. A return or refund request can be approved
+meanwhile.
+
+If it fails the row reads `failed` / `gateway_failed`, `ALERT_RECIPIENTS` are
+told, and the amount can be refunded again: repeat step 3. An approved return or
+refund request is not paid by the failed refund; one still waiting for approval
+cannot use it, so reject it and refund from the order.
+
+A "the gateway has not confirmed" mail means the store cannot read the status.
+Check the gateway is reachable and that your adapter's `fetch_refund` returns
+`processed`, `failed` or `pending`; the next sweep then settles it.
 
 ### The refund did not go through
 
@@ -80,7 +98,8 @@ Check the dashboard again (step 2), then:
 - `failed` / `provider_refused`: no money moved. Fix the cause shown in the log
   (for example gateway balance, or a partial refund as in step 2) and repeat
   step 3.
-- `pending`, or `failed` / `reconcile_required`: the outcome is not known yet and
+- `pending` with no gateway refund id, or `failed` / `reconcile_required`: the
+  outcome is not known yet and
   the store blocks a second refund. A sweep every five minutes marks a lapsed
   attempt `reconcile_required`, settles it if the gateway has since notified the
   store and lists that refund as this attempt's, and mails `ALERT_RECIPIENTS`

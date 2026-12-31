@@ -1,6 +1,11 @@
 """``manage.py sweep_refund_reservations [--dry-run]``.
 
-Settles PENDING refund reservations whose ``reserved_until`` has lapsed. The
+Asks the gateway about every refund it holds and has not decided, and books or
+releases it on a ``processed`` or ``failed`` answer. Staff are mailed about one
+the gateway cannot answer for in words this store knows.
+
+Then settles PENDING refund reservations with no gateway id whose
+``reserved_until`` has lapsed. The
 refund writer leaves such a row behind when the process dies after committing
 the reservation but before the gateway outcome is applied; the row already
 stops reducing the order's balance once it lapses, but without this command
@@ -44,12 +49,13 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from ops.alerts import queue_refund_outcome_unknown
+from ops.alerts import queue_refund_outcome_unknown, queue_refund_unconfirmed
 from orders.held_refund_worker import KEY_PREFIX
 from orders.models import Refund
 from orders.refunds import (
     RESERVATION_TTL,
     RefundGatewayError,
+    check_gateway_refund,
     settle_echoed_attempt,
     transition_refund,
 )
@@ -84,6 +90,7 @@ class Command(BaseCommand):
         candidates = list(
             Refund.objects.filter(
                 status=Refund.Status.PENDING,
+                gateway_refund_id__isnull=True,
                 reserved_until__isnull=False,
                 reserved_until__lte=now,
             )
@@ -102,6 +109,7 @@ class Command(BaseCommand):
                 if failure_code == Refund.FailureCode.RECONCILE_REQUIRED:
                     unknown += 1
             if not dry_run:
+                self._settle_awaiting(now)
                 self._settle_echoed()
         finally:
             # Runs after a failed pass too: rows already committed stay unresolved.
@@ -117,6 +125,39 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"swept {swept} expired refund reservation(s) "
                 f"({unknown} reconcile_required)"
+            )
+
+    def _settle_awaiting(self, now):
+        unanswered = []
+        rows = Refund.objects.filter(
+            status=Refund.Status.PENDING, gateway_refund_id__isnull=False
+        ).select_related("order")
+        for row in rows.order_by("pk"):
+            try:
+                receipt, answered = check_gateway_refund(row, source="SWEEP")
+            except Exception:
+                # One unreadable refund must not stop the others.
+                logger.warning("Refund %s stays pending", row.pk, exc_info=True)
+                answered, receipt = False, None
+            if not answered:
+                unanswered.append(row.pk)
+            elif receipt.refund.status != Refund.Status.PENDING:
+                self.stdout.write(
+                    f"refund {row.pk} (order {row.order_id}) is "
+                    f"{receipt.refund.status} at the gateway"
+                )
+        with transaction.atomic():
+            queue_refund_unconfirmed(
+                list(
+                    Refund.objects.select_for_update(skip_locked=True)
+                    .filter(
+                        pk__in=unanswered,
+                        status=Refund.Status.PENDING,
+                        created_at__lte=now - 2 * RESERVATION_TTL,
+                    )
+                    .order_by("pk")
+                ),
+                now=now,
             )
 
     def _settle_echoed(self):
@@ -156,7 +197,16 @@ class Command(BaseCommand):
                     .filter(reconciled_absent_at__isnull=True)
                     .filter(
                         (unknown & ~held)
-                        | (stuck_held & (unknown | Q(status=Refund.Status.PENDING)))
+                        | (
+                            stuck_held
+                            & (
+                                unknown
+                                | Q(
+                                    status=Refund.Status.PENDING,
+                                    gateway_refund_id__isnull=True,
+                                )
+                            )
+                        )
                     )
                     .order_by("pk")
                 ),
@@ -183,6 +233,7 @@ class Command(BaseCommand):
             if (
                 row is None
                 or row.status != Refund.Status.PENDING
+                or row.gateway_refund_id is not None
                 or row.reserved_until is None
                 or row.reserved_until > now
             ):

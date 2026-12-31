@@ -9,15 +9,17 @@ row means: a gateway request may have moved money, no gateway id is bound, and
 the refund admission gate is blocking the order until this command answers.
 It never guesses from local state - the provider listing is the oracle:
 
-* exactly one refund for the payment matches the row's amount and currency,
-  is ``processed`` and unbound, or bound only to the row a webhook recorded
-  for it: bind its id and settle the row PROCESSED through the normal settlement path (payment dimension, audit, event);
+* exactly one refund for the payment matches the row's amount and currency
+  and is unbound, or bound only to the row a webhook recorded for it: bind its
+  id. ``processed`` settles the row PROCESSED through the normal settlement path
+  (payment dimension, audit, event), ``pending`` holds it until the gateway
+  decides, ``failed`` releases it and tells staff;
 * no listed refund can be this attempt's: after a grace window longer than
   the provider socket timeout, the attempt provably moved nothing. The row
   stays FAILED reconcile_required for its trail, but ``reconciled_absent_at``
   is set so it stops blocking admission; a later gateway attempt for the same
   row clears the proof again;
-* several matches, a non-processed match, a bound gateway id or an unreadable
+* several matches, a match with any other status, a bound gateway id or an unreadable
   listing: report it and change nothing. Ambiguity keeps the gate closed.
 
 A row whose refunds cannot be listed is reported and left alone, the others are
@@ -420,10 +422,10 @@ class Command(BaseCommand):
     def _adopt(self, row, record, label, *, dry_run):
         """Settle the row under the one gateway refund that is provably its own."""
         order = row.order
-        if record.status != "processed":
+        if record.status not in ("processed", "pending", "failed"):
             self.stdout.write(
                 f"{label}: gateway refund {record.id} is "
-                f"{record.status!r}, not processed; operator review"
+                f"{record.status!r}; operator review"
             )
             return "ambiguous"
         if dry_run:
@@ -439,10 +441,23 @@ class Command(BaseCommand):
                 request=SimpleNamespace(user=None),
                 source=SOURCE,
                 on_settled=None,
+                status=record.status,
             )
         except (ExpiredRowChanged, EchoNotAdoptable):
             self.stdout.write(f"{label}: row changed concurrently; skipped")
             return "ambiguous"
+        if receipt.refund.awaits_gateway:
+            self.stdout.write(
+                f"{label}: gateway refund {record.id} is pending; held until the "
+                "gateway decides"
+            )
+            return "pending"
+        if receipt.refund.failure_code == Refund.FailureCode.GATEWAY_FAILED:
+            self.stdout.write(
+                f"{label}: gateway refund {record.id} failed; the amount can be "
+                "refunded again"
+            )
+            return "failed"
         if receipt.refund.status != Refund.Status.PROCESSED:
             # The settle recheck refused it (settle_overdrawn): the row keeps
             # the operator signal, so never claim adoption.

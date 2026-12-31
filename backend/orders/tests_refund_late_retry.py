@@ -72,7 +72,7 @@ class Provider:
         record = self.pay(payment_id, amount_minor, note=idempotency_key)
         if self.lose_response:
             raise ProviderUnavailable("response lost")
-        return record.id
+        return record
 
     def pay(self, payment_id, amount_minor, *, note, status="processed"):
         record = RefundRecord(
@@ -194,7 +194,6 @@ class ResendTests(_Base):
 
     def test_a_listed_refund_that_cannot_settle_the_attempt_sends_nothing(self):
         for change in (
-            {"status": "pending"},
             {"status": "failed"},
             {"amount_minor": 100},
             {"currency": "USD"},
@@ -554,13 +553,17 @@ class HeldUndecidedTests(_Base):
         self.assertEqual(self.provider.creates, 1)
         self.assertIsNotNone(row.gateway_attempted_at)
 
-    def test_a_failed_refund_in_the_list_can_be_closed(self):
+    def test_a_failed_refund_in_the_list_releases_the_attempt_by_itself(self):
         _, row = self.unanswered()
         self.came_back_failed()
+        self.lapse_and_age(row)
 
-        self.healed_then_recorded(row, "--no-money-moved")
+        self.tick()
+        self.tick()
 
-        self.assertEqual((row.status, row.failure_code), ("failed", "released"))
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.failure_code), ("failed", "gateway_failed"))
+        self.assertEqual(self.provider.creates, 1)
 
     def test_a_paid_refund_beside_a_failed_one_can_be_recorded(self):
         order, row = self.unanswered()
@@ -660,9 +663,8 @@ class HeldUndecidedTests(_Base):
         self.tick()
 
         row.refresh_from_db()
-        self.assertEqual(
-            (row.status, row.failure_code), ("failed", "reconcile_required")
-        )
+        self.assertEqual((row.status, row.failure_code), ("failed", "gateway_failed"))
+        self.assertEqual(self.provider.creates, 1)
 
 
 @tag("orders")
@@ -681,7 +683,8 @@ class FailedAnswerTests(_Base):
                 self.refund(order)
 
         self.assertEqual(self.booked(order), (1, Decimal("0.00")))
-        self.assertEqual(Refund.objects.get(order=order).status, "pending")
+        row = Refund.objects.get(order=order)
+        self.assertEqual((row.status, row.failure_code), ("failed", "gateway_failed"))
 
 
 @tag("orders")
@@ -1526,11 +1529,16 @@ class FailedAtGatewayTests(_Base):
         ):
             with self.assertRaises(OperationalError):
                 self.refund(order)
-        row = self.lapsed_sweep(Refund.objects.get(order=order))
-        self.assertEqual(row.gateway_refund_id, "rfnd_P1")
+        # The state older releases swept such a row into.
+        row = Refund.objects.get(order=order)
         Refund.objects.filter(pk=row.pk).update(
-            gateway_attempted_at=timezone.now() - timedelta(hours=1)
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+            reserved_until=None,
+            gateway_attempted_at=timezone.now() - timedelta(hours=1),
         )
+        row.refresh_from_db()
+        self.assertEqual(row.gateway_refund_id, "rfnd_P1")
         self.provider.list_refunds_for_payment = None
         return order, row
 

@@ -20,7 +20,7 @@ from django.test import RequestFactory, TransactionTestCase, tag
 from django.utils import timezone
 
 from common.models import AuditEvent
-from common.testing import ApiTestCase
+from common.testing import ApiTestCase, refund_answer
 from orders.management.commands import reconcile_refund_attempts as command_module
 from orders.models import Order, Refund
 from orders.provider import (
@@ -144,7 +144,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
         def fake_gateway(**kwargs):
             row = Refund.objects.get(order=order)
             seen["marker"] = row.gateway_attempted_at
-            return "rfnd_M1"
+            return refund_answer("rfnd_M1")
 
         with mock.patch.object(
             refund_gateway, "refund_payment", side_effect=fake_gateway
@@ -554,7 +554,7 @@ class ReconcileCommandTests(RefundInFlightBase):
 
             def create_refund(self, payment_id, amount_minor, idempotency_key):
                 self.create_calls.append((payment_id, amount_minor, idempotency_key))
-                return "rfnd_REISSUED"
+                return refund_answer("rfnd_REISSUED")
 
         adapter = _RetryAdapter()
         with mock.patch.object(
@@ -630,7 +630,7 @@ class ReconcileCommandTests(RefundInFlightBase):
 
             def create_refund(self, payment_id, amount_minor, idempotency_key):
                 self.create_calls.append((payment_id, amount_minor, idempotency_key))
-                return "rfnd_A_NEW"
+                return refund_answer("rfnd_A_NEW")
 
         adapter = _Adapter()
         with mock.patch.object(
@@ -808,13 +808,13 @@ class ReconcileCommandTests(RefundInFlightBase):
     def test_non_processed_match_stays_blocked(self):
         order = self.captured_order()
         row = self.reconcile_row(order)
-        adapter = _ListAdapter([self.noted("rfnd_P", order, row, status="pending")])
+        adapter = _ListAdapter([self.noted("rfnd_P", order, row, status="on_hold")])
 
         output = self.run_command(adapter)
 
         row.refresh_from_db()
         self.assertEqual(row.failure_code, "reconcile_required")
-        self.assertIn("'pending', not processed", output)
+        self.assertIn("'on_hold'; operator review", output)
 
     def test_match_bound_to_another_row_is_ambiguity_not_absence(self):
         order = self.captured_order()
@@ -947,7 +947,7 @@ class SweepVersusInFlightRaceTests(TransactionTestCase):
                 raise AssertionError("sweep did not run")
             row = Refund.objects.get(pk=reservation.refund.pk)
             observed["failure_code"] = row.failure_code
-            return "rfnd_RACE1"
+            return refund_answer("rfnd_RACE1")
 
         def run():
             try:

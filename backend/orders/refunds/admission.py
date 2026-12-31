@@ -35,7 +35,7 @@ def _fingerprint_reason(reason):
 
 
 def _claim_issued_marker(refund):
-    """Claim a PENDING row the provider already paid, or return None.
+    """Claim a PENDING row the gateway already holds, or return None.
 
     task: PR356-r4 -- a PENDING row with a gateway id was issued but not settled.
     Any retry may finish it, one at a time, under the worker's claim; a live claim
@@ -85,6 +85,13 @@ def _refuse_cash_on_delivery(order):
 _RELEASED_REFUSAL = (
     "This refund attempt was closed as no money moved and is never sent again. "
     "If the money is still owed, issue a new refund with a new Idempotency-Key."
+)
+
+
+_GATEWAY_FAILED_REFUSAL = (
+    "The gateway failed this refund and no money was paid. If it is still owed, "
+    "issue a new refund with a new Idempotency-Key; for a return or a refund "
+    "request, reject it and refund from the order."
 )
 
 
@@ -389,6 +396,8 @@ def reserve_refund(
             # only gets here after verify_expired_reopen checked the provider.
             if reservation.failure_code == Refund.FailureCode.RELEASED:
                 raise RefundRefused(_RELEASED_REFUSAL, code="conflict")
+            if reservation.failure_code == Refund.FailureCode.GATEWAY_FAILED:
+                raise RefundRefused(_GATEWAY_FAILED_REFUSAL, code="conflict")
             if amount is not None:
                 explicit_amount = matching_amount(order, reservation, amount)
             if not key_is_identity:

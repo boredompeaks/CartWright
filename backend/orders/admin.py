@@ -165,6 +165,15 @@ def _append_status_event(order, *, from_status, to_status, actor, trigger):
     )
 
 
+def _refund_progress(refund):
+    """What staff may truthfully be told a refund is."""
+    if refund.status == Refund.Status.PROCESSED:
+        return "issued"
+    if refund.awaits_gateway:
+        return "on its way (the gateway has not confirmed it yet)"
+    return f"{refund.get_status_display().lower()}"
+
+
 class IssueRefundForm(forms.Form):
     """The operator's input on the refund interstitial.
 
@@ -991,8 +1000,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                         messages.ERROR,
                     )
                     return HttpResponseRedirect(request.path)
-                if receipt.refund.status != Refund.Status.PROCESSED:
-                    # task: PR193-delta4 -- unprocessed is not issued.
+                if not receipt.refund.accepted_by_gateway:
+                    # task: PR193-delta4 -- an unaccepted refund is not issued.
                     self.message_user(
                         request,
                         "The payment gateway could not complete this refund",
@@ -1002,7 +1011,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 self.message_user(
                     request,
                     f"Refund #{receipt.refund.id} of {receipt.refund.amount} "
-                    f"{receipt.order.currency} issued for order #{order.pk}.",
+                    f"{receipt.order.currency} "
+                    f"{_refund_progress(receipt.refund)} for order #{order.pk}.",
                     messages.SUCCESS,
                 )
                 return HttpResponseRedirect(
@@ -1536,8 +1546,8 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
                 decided,
                 f"Approved refund request #{request_pk}: refund "
                 f"#{receipt.refund.id} of {receipt.refund.amount} "
-                f"{receipt.order.currency} issued for order #{order_pk}. "
-                f"Note: {note}",
+                f"{receipt.order.currency} {_refund_progress(receipt.refund)} "
+                f"for order #{order_pk}. Note: {note}",
             )
 
         # Deterministic per request, so a retry after a crash - or a request
@@ -1553,13 +1563,20 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             source="admin",
             on_settled=on_settled,
         )
-        if receipt.refund.status != Refund.Status.PROCESSED:
-            # task: PR193-delta4 -- never approve on an unprocessed receipt.
+        if not receipt.refund.accepted_by_gateway:
+            # task: PR193-delta4 -- never approve on an unpaid receipt.
             raise refunds_core.RefundGatewayError(
                 "Refund could not be completed; operator review required."
             )
-        if receipt.replayed:
-            # A replay did not settle anything, so the settle hook did not
+        if receipt.refund.awaits_gateway:
+            self.message_user(
+                request,
+                f"Refund request #{request_pk}: the refund is "
+                f"{_refund_progress(receipt.refund)}.",
+                messages.WARNING,
+            )
+        if receipt.replayed or receipt.refund.awaits_gateway:
+            # Neither settled anything, so the settle hook did not
             # run; the refund already exists and only the request's own
             # decision still needs recording. This is its own commit: the
             # flip cannot ride (or be undone by) a settlement that is not
@@ -1570,8 +1587,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
                     on_settled(receipt)
             except Exception:
                 logger.exception(
-                    "Refund request %s replayed but its approval could not be "
-                    "recorded.",
+                    "Refund request %s: its approval could not be recorded.",
                     request_pk,
                 )
 
@@ -1816,6 +1832,7 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
             self.message_user(
                 request,
                 f"Return request #{saved.pk} is now '{saved.status}'; "
-                f"refund #{saved.refund_id} is linked.",
+                f"refund #{saved.refund_id} is linked and "
+                f"{_refund_progress(saved.refund)}.",
                 messages.SUCCESS,
             )

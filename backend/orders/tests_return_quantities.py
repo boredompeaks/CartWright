@@ -45,7 +45,10 @@ class ReturnQuantityTestCase(ApiTestCase):
     def setUp(self):
         super().setUp()
         self.gateway = self.razorpay_mock()
-        self.gateway.refund.create.return_value = {"id": "rfnd_QTY_DEFAULT"}
+        self.gateway.refund.create.return_value = {
+            "id": "rfnd_QTY_DEFAULT",
+            "status": "processed",
+        }
         self.buyer = self.make_user("qty-buyer")
         self.staff = User.objects.create_superuser(
             username="qty-staff",
@@ -774,9 +777,9 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         # return must sweep the remaining 6.66 instead of asking 6.67
         # against a 6.66 balance and dead-ending at the seam.
         self.gateway.refund.create.side_effect = [
-            {"id": "rfnd_SPLIT_A"},
-            {"id": "rfnd_SPLIT_B"},
-            {"id": "rfnd_SPLIT_C"},
+            {"id": "rfnd_SPLIT_A", "status": "processed"},
+            {"id": "rfnd_SPLIT_B", "status": "processed"},
+            {"id": "rfnd_SPLIT_C", "status": "processed"},
         ]
         order = self._custom_order("QTY-2026-000015", "20.00", discount="10.00")
         items = [self._item(order, f"Part {n}", "10.00", 1) for n in "ABC"]
@@ -808,7 +811,7 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         # next line allocates 0.52, but a 0.01 line stays unreturned, so this
         # partial cannot sweep and must ask for exactly the 0.51 remaining.
         self.gateway.refund.create.side_effect = [
-            {"id": f"rfnd_CAP_{n}"} for n in range(6)
+            {"id": f"rfnd_CAP_{n}", "status": "processed"} for n in range(6)
         ]
         order = self._custom_order("QTY-2026-000021", "4.18", discount="0.58")
         prices = ["0.59", "0.45", "0.68", "1.83", "0.61", "0.59", "0.01"]
@@ -853,8 +856,8 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         from orders.returns import ReturnTransitionRefused
 
         self.gateway.refund.create.side_effect = [
-            {"id": "rfnd_PEND_FIRST"},
-            {"id": "rfnd_PEND_FINAL"},
+            {"id": "rfnd_PEND_FIRST", "status": "processed"},
+            {"id": "rfnd_PEND_FINAL", "status": "processed"},
         ]
         order = self._custom_order("QTY-2026-000016", "100.00")
         first_item = self._item(order, "First", "50.00", 1)

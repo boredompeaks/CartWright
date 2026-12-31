@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Sum
 from django.utils import timezone
 
 from common import notifications
@@ -517,7 +517,7 @@ def issue_refund_for_return(return_request, *, request):
             order=order,
             status=Refund.Status.PENDING,
         ).exclude(idempotency_key=_refund_key(return_request)).filter(
-            Q(reserved_until__isnull=True) | Q(reserved_until__gt=now)
+            Refund.still_holding(now)
         ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
         if unrelated_reserved > 0:
             raise RefundRefused(
@@ -559,8 +559,8 @@ def issue_refund_for_return(return_request, *, request):
         key_is_identity=True,
         source="admin",
     )
-    if receipt.refund.status != Refund.Status.PROCESSED:
-        # task: PR193-delta4 -- unprocessed (e.g. blocked settle_overdrawn
+    if not receipt.refund.accepted_by_gateway:
+        # task: PR193-delta4 -- unpaid (e.g. blocked settle_overdrawn
         # replay) must not link/advance the return; it stays re-drivable.
         raise RefundGatewayError(
             "Refund for return could not be completed; operator review required."

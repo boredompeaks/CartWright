@@ -26,7 +26,10 @@ class Refund(models.Model):
     ``status`` is the reservation vocabulary, and it has exactly three
     values:
 
-    * PENDING - a COMMITTED reservation. The row is written and committed
+    * PENDING with a ``gateway_refund_id`` - the gateway holds the refund and
+      has not decided. It stays reserved however old it is, is never sent
+      again, and settles when the gateway answers processed or failed.
+    * PENDING without one - a COMMITTED reservation. The row is written and committed
       before the gateway is called, so its amount reserves refundable
       balance while the provider call is in flight. A process that dies
       before settling leaves this value behind as forensic evidence; once
@@ -36,7 +39,7 @@ class Refund(models.Model):
     * FAILED - no money moved. ``failure_code`` explains how the attempt
       failed; the reservation is released (its row deducts nothing) and the
       row remains as the attempt's trail.
-    * PROCESSED - the provider acknowledged the refund; the money moved.
+    * PROCESSED - the gateway reported the refund processed; the money moved.
 
     ``failure_code`` explains a FAILED row (a definitive provider refusal or
     an expired reservation); it is NULL for rows that failed before the field
@@ -74,6 +77,8 @@ class Refund(models.Model):
         SUPERSEDED = "superseded", "Superseded"
         # Closed by an operator as no money moved; terminal, never sent again.
         RELEASED = "released", "Released by an operator"
+        # The gateway accepted the refund, then failed it; terminal.
+        GATEWAY_FAILED = "gateway_failed", "Failed at the gateway"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"
@@ -204,7 +209,7 @@ class Refund(models.Model):
     def refunded_total(cls, order):
         """Money already refunded against ``order``, quantized to 2 dp.
 
-        Only PROCESSED rows count: the provider acknowledged those refunds,
+        Only PROCESSED rows count: the gateway reported those processed,
         so this is exactly the money that moved. PENDING is a reservation,
         not money moved, and is accounted for separately by
         :meth:`reserved_total`; FAILED deducts nothing because its
@@ -216,13 +221,32 @@ class Refund(models.Model):
         ).aggregate(total=Sum("amount"))["total"]
         return quantize_money(total if total is not None else Decimal("0.00"))
 
+    @property
+    def awaits_gateway(self):
+        """True while the gateway holds this refund and has not decided it."""
+        return self.status == self.Status.PENDING and bool(self.gateway_refund_id)
+
+    @property
+    def accepted_by_gateway(self):
+        """True once the gateway holds or has paid this refund."""
+        return self.status == self.Status.PROCESSED or self.awaits_gateway
+
+    @staticmethod
+    def still_holding(now):
+        """Which PENDING rows still reserve their amount at ``now``."""
+        return (
+            Q(gateway_refund_id__isnull=False)
+            | Q(reserved_until__isnull=True)
+            | Q(reserved_until__gt=now)
+        )
+
     @classmethod
     def reserved_total(cls, order):
         """Money held by active PENDING reservations against ``order``.
 
-        A reservation counts while it has no expiry (NULL = held
-        indefinitely, the conservative legacy default) or while its expiry
-        is still in the future. A lapsed PENDING row stops reducing the
+        A reservation counts while the gateway holds it, while it has no
+        expiry (NULL = held indefinitely, the conservative legacy default) or
+        while its expiry is still in the future. A lapsed PENDING row stops reducing the
         balance and is settled FAILED by
         ``sweep_refund_reservations``; it is never deleted, so it remains
         as forensic evidence while its promise no longer competes for the
@@ -234,7 +258,7 @@ class Refund(models.Model):
                 order=order,
                 status=cls.Status.PENDING,
             )
-            .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+            .filter(cls.still_holding(now))
             .aggregate(total=Sum("amount"))["total"]
         )
         return quantize_money(total if total is not None else Decimal("0.00"))
@@ -244,8 +268,8 @@ class Refund(models.Model):
         """Rows whose gateway outcome may have moved money, still unresolved.
 
         Two shapes block a new reservation: a FAILED ``reconcile_required``
-        row, and a PENDING row that carries attempt evidence but whose
-        reservation has lapsed (the sweep has not recorded it yet). A row
+        row, and a PENDING row that carries attempt evidence but no gateway id
+        and whose reservation has lapsed (the sweep has not recorded it yet). A row
         whose absence was verified at the provider is resolved and blocks
         nothing. The Order row lock is the caller's concurrency authority, as
         it is for the balance gate.
@@ -260,7 +284,11 @@ class Refund(models.Model):
                 failure_code=cls.FailureCode.RECONCILE_REQUIRED,
             )
             | (
-                Q(status=cls.Status.PENDING, gateway_attempted_at__isnull=False)
+                Q(
+                    status=cls.Status.PENDING,
+                    gateway_attempted_at__isnull=False,
+                    gateway_refund_id__isnull=True,
+                )
                 & (Q(reserved_until__isnull=True) | Q(reserved_until__lte=now))
             )
         )

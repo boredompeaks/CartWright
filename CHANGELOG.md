@@ -82,6 +82,15 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Fixed
 
+- A refund shows as paid only once the gateway reports it processed. One the
+  gateway still calls pending stays reserved and settles by itself through the
+  `refund.processed` / `refund.failed` webhooks or the five-minute sweep; if it
+  fails, the amount is free again and `ALERT_RECIPIENTS` are told.
+  `POST admin/orders/{id}/refund/` answers **202** for such a refund, with
+  `refund.status` `pending`. Return and refund-request approvals go through
+  while the refund is on its way. Subscribe your Razorpay webhook to
+  `refund.failed`. Custom gateway adapters: `create_refund` returns a
+  `RefundRecord` (INTEGRATION.md).
 - A refund whose gateway outcome is unknown can be finished within about 15
   minutes by resending the same request. Before, it answered 409 until a daily
   sweep. The sweep now runs every five minutes, and mails `ALERT_RECIPIENTS`

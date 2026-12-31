@@ -39,6 +39,7 @@ from common.money import to_minor_units
 from common.permissions import requires_mfa
 from common.roles import ROLE_ADMIN
 from orders.models import Coupon, Order
+from orders.provider import refund_record_from_raw
 from products.models import Product, ProductVariant
 
 TEST_RAZORPAY_KEY_ID = "rzp_test_TESTINGONLYDO NOTUSE"
@@ -78,6 +79,11 @@ ApiSettings = override_settings(
 
 
 @ApiSettings
+def refund_answer(refund_id, status="processed"):
+    """What an adapter answers to a refund create."""
+    return refund_record_from_raw({"id": refund_id, "status": status})
+
+
 class ApiTestCase(TestCase):
     """Base class for every API test in the project."""
 

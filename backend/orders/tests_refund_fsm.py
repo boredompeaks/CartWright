@@ -105,7 +105,8 @@ class RefundFSMBase(ApiTestCase):
         client = self.razorpay_mock()
         counter = itertools.count(1)
         client.refund.create.side_effect = lambda *_a, **_k: {
-            "id": f"{prefix}{next(counter)}"
+            "id": f"{prefix}{next(counter)}",
+            "status": "processed",
         }
         return client
 
@@ -1173,7 +1174,7 @@ class SettleRecheckAndForceTests(RefundFSMBase):
                 status=Refund.Status.PROCESSED,
                 gateway_refund_id="rfnd_D4OTHER800",
             )
-            return {"id": "rfnd_D4OVER300"}
+            return {"id": "rfnd_D4OVER300", "status": "processed"}
 
         client.refund.create.side_effect = spend_midflight
         with self.assertLogs("orders.refunds", level="CRITICAL"):

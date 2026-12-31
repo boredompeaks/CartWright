@@ -345,8 +345,10 @@ admin_refund = operation(
     ADMIN_ORDERS,
     "Refund an order",
     "Refunds a paid order, for finance and admin roles; only signed-in staff "
-    "may omit `amount` to refund the whole balance. To retry, send the same "
-    "Idempotency-Key, amount and reason. " + key_scope("refunds.create"),
+    "may omit `amount` to refund the whole balance. 202 means the gateway has "
+    "not confirmed the refund: its amount is reserved and it settles by itself. "
+    "To retry, send the same Idempotency-Key, amount and reason. "
+    + key_scope("refunds.create"),
     sends={"amount": "250.00", "reason": "Damaged item"},
     returns={
         "message": "Refund issued",
