@@ -1294,10 +1294,12 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         row = ReturnRequest.objects.get(pk=res.data["id"])
         self.assertTrue(refund_due_for_return(row))
 
-        from orders import admin as orders_admin
+        from orders.admin import return_request as return_request_admin
 
         self.client.force_login(self.staff)
-        with mock.patch.object(orders_admin, "ensure_refund_capability") as capability:
+        with mock.patch.object(
+            return_request_admin, "ensure_refund_capability"
+        ) as capability:
             posted = self.client.post(
                 f"/admin/orders/returnrequest/{row.pk}/change/",
                 {"status": ReturnRequest.Status.REJECTED, "_save": "Save"},
@@ -1316,9 +1318,11 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         line = self._item(order, "Returned", "500.00", 1)
         res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
         row = ReturnRequest.objects.get(pk=res.data["id"])
-        from orders import admin as orders_admin
+        from orders.admin import return_request as return_request_admin
 
-        with mock.patch.object(orders_admin, "ensure_refund_capability") as capability:
+        with mock.patch.object(
+            return_request_admin, "ensure_refund_capability"
+        ) as capability:
             posted = self._admin_approve(row)
 
         self.assertEqual(posted.status_code, 302, posted.status_code)
@@ -1336,10 +1340,12 @@ class DevinRegressionTests(ReturnQuantityTestCase):
             status=ReturnRequest.Status.APPROVED,
         )
         self.assertTrue(refund_due_for_return(row))
-        from orders import admin as orders_admin
+        from orders.admin import return_request as return_request_admin
 
         self.client.force_login(self.staff)
-        with mock.patch.object(orders_admin, "ensure_refund_capability") as capability:
+        with mock.patch.object(
+            return_request_admin, "ensure_refund_capability"
+        ) as capability:
             posted = self.client.post(
                 f"/admin/orders/returnrequest/{row.pk}/change/",
                 {"status": ReturnRequest.Status.APPROVED, "_save": "Save"},

@@ -47,6 +47,12 @@
     "still resolves, so a map entry that rots is red in CI, not just at night."
   ],
   "paths": {
+    "backend/orders/admin.py": {
+      "targets": ["backend/orders/admin/"],
+      "mode": "all",
+      "reason": "orders/admin.py was split into the orders/admin/ package; line numbers from the flat file have no meaning inside it",
+      "cites_in": ["backend/docs/changes.md"]
+    },
     "orders/views.py": {
       "targets": ["backend/orders/views/"],
       "mode": "all",
@@ -124,7 +130,7 @@
         "backend/common/admin.py",
         "backend/config/admin.py",
         "backend/ops/admin.py",
-        "backend/orders/admin.py",
+        "backend/orders/admin/",
         "backend/orders/views/admin.py",
         "backend/products/admin.py",
         "backend/shipping/admin.py"
@@ -183,7 +189,7 @@
     "models.py/admin.py/views.py": {
       "targets": [
         "backend/orders/models/",
-        "backend/orders/admin.py",
+        "backend/orders/admin/",
         "backend/orders/views/"
       ],
       "mode": "all",
@@ -192,7 +198,7 @@
     },
     "admin.py/views.py": {
       "targets": [
-        "backend/orders/admin.py",
+        "backend/orders/admin/",
         "backend/orders/views/"
       ],
       "mode": "all",
