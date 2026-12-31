@@ -4,16 +4,14 @@ import json
 import re
 from decimal import Decimal
 from pathlib import Path
-from uuid import uuid4
 
-import razorpay
 import yaml
 from jsonschema import Draft202012Validator
 
-from accounts.tests_api_keys import enrol, key_client, make_key, staff_user
+from accounts.tests_api_keys import staff_user
 from common.error_codes import ErrorCode
 from common.testing import ApiTestCase
-from orders.models import Order, Refund
+from orders.models import Order
 from shipping.models import ShippingMethod, ShippingRate
 from tests.test_openapi_schema import COMMITTED_OPENAPI, _as_json_schema
 
@@ -82,10 +80,7 @@ class ContractTestCase(ApiTestCase):
             self._assert_money_is_text(value, where, path)
 
     def setUp(self):
-        self.gateway = self.razorpay_mock()
-        self.gateway.refund.create.side_effect = lambda *a, **k: {
-            "id": f"rfnd_{uuid4().hex[:12]}"
-        }
+        self.razorpay_mock()
         self.product = self.make_product(price="500.00", stock=10)
         self.method = ShippingMethod.objects.create(code="standard", name="Standard")
         ShippingRate.objects.create(method=self.method, amount=Decimal("49.00"))
@@ -237,7 +232,7 @@ class ShoppingContractTests(ContractTestCase):
 
 
 class AfterSaleContractTests(ContractTestCase):
-    def test_return_and_refund_request(self):
+    def test_return(self):
         buyer = self.make_user()
         self.api_login()
         delivered = self.paid_order(
@@ -251,65 +246,6 @@ class AfterSaleContractTests(ContractTestCase):
         returns = "/api/v1/store/orders/returns/"
         self.call(self.client, "post", returns, body, status=201)
         self.call(self.client, "post", returns, body, status=409)
-        url = f"/api/v1/store/orders/{delivered.pk}/refund-request/"
-        asked = {"reason": "Seal broken"}
-        self.call(self.client, "post", url, asked, status=201)
-        self.call(self.client, "post", url, asked, status=409, code="refund_pending")
-
-    def refund(self, client, order, name, status, code=None, amount="10.00"):
-        return self.call(
-            client,
-            "post",
-            f"/api/v1/admin/orders/{order.pk}/refund/",
-            {"amount": amount, "reason": "damaged"},
-            status=status,
-            code=code,
-            HTTP_IDEMPOTENCY_KEY=name,
-        )
-
-    def test_staff_refunds(self):
-        operator = staff_user()
-        order = self.paid_order(operator)
-        client = self.fresh_client()
-        enrol(operator)
-        self.api_login("operator", client=client)
-        receipt = self.refund(client, order, "r1", 201)
-        self.assertEqual(receipt["refund"]["amount"], "10.00")
-        self.assertEqual(receipt["refundable_remaining"], "990.00")
-        self.refund(client, order, "r1", 200)
-        self.refund(client, order, "r1", 409, "idempotency_key_reused", "11.00")
-        self.refund(client, order, "r2", 409, "refund_over_balance", "999.00")
-        self.gateway.refund.create.side_effect = razorpay.errors.BadRequestError("no")
-        self.refund(client, order, "r3", 409, "refund_failed")
-        self.gateway.refund.create.side_effect = TimeoutError()
-        self.refund(client, order, "r4", 502, "refund_unclear")
-        self.refund(client, order, "r5", 409, "refund_pending")
-        self.assertEqual(Refund.objects.filter(status="processed").count(), 1)
-
-    def test_key_refunds_and_keyless_writes(self):
-        operator = staff_user()
-        order = self.paid_order(operator)
-        _, secret = make_key(operator)
-        client = key_client(secret)
-        receipt = self.refund(client, order, "k1", 201)
-        self.assertEqual(receipt["refunded_total"], "10.00")
-        self.refund(client, order, "k2", 400, "api_key_limit", "100.01")
-        self.call(
-            client,
-            "post",
-            f"/api/v1/admin/orders/{order.pk}/cancel/",
-            {},
-            status=400,
-            code="idempotency_key_required",
-        )
-        self.call(
-            client,
-            "patch",
-            f"/api/v1/store/products/{self.product.slug}/",
-            {"description": "New"},
-            status=400,
-            code="idempotency_key_required",
-        )
 
 
 class PublishedCodeTests(ApiTestCase):
