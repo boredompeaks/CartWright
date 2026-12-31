@@ -4,7 +4,8 @@ Dedup is a per-alert-type cooldown on the dedicated ``alerts`` cache alias; a se
 """
 
 import logging
-from datetime import timedelta
+from collections import defaultdict
+from datetime import datetime, timedelta
 
 from django.conf import settings
 from django.core.cache import caches
@@ -12,6 +13,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from common import notifications
+from common.backoff import repeat_due
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from orders.models import Order, PaymentEvent
 from orders.state import WEBHOOK_EVENT_CAPTURED
@@ -39,6 +41,10 @@ NOTIFICATION_INTENT_PERSIST_FAILURE = "notification_intent_persist_failure"
 NOTIFICATION_BACKLOG_LINE_LIMIT = 20
 STRANDED_CAPTURE = "stranded_capture"
 REFUND_OUTCOME_UNKNOWN = "refund_outcome_unknown"
+REFUND_OUTCOME_UNKNOWN_EVENT = "payment.refund_outcome_unknown"
+# Which attempts staff were already told about.
+REFUND_UNKNOWN_REPORTED_EVENT = "payment.refund_unknown_reported"
+REFUND_UNKNOWN_REPEAT = timedelta(hours=1)
 BACKUP_STALE = "backup_stale"
 SECOND_CAPTURE = "second_capture"
 
@@ -229,20 +235,80 @@ def notify_payment_reconciliation(
     )
 
 
-def notify_refund_outcome_unknown(rows):
-    """Refunds the sweep could not call failed or paid; True when a mail left.
+def queue_refund_outcome_unknown(refunds, *, now):
+    """Queue one mail per recipient for the attempts staff should hear about.
 
-    ``rows`` are ``(refund_id, order_id, amount)``. The caller passes each row
-    once, so the cooldown is per batch and never hides a new one.
+    A new attempt on a refund already reported waits longer each time. Durable,
+    so a mail outage delays it instead of losing it. Call inside a transaction
+    holding the rows.
     """
-    if not rows or not _recipients():
-        return False
-    return _send(
-        REFUND_OUTCOME_UNKNOWN,
-        {"rows": [{"refund": r, "order": o, "amount": a} for r, o, a in rows]},
-        "Refunds with an unknown gateway outcome",
-        cooldown_key=f"{REFUND_OUTCOME_UNKNOWN}:{rows[0][0]}:{rows[-1][0]}",
+    recipients = _recipients()
+    if not refunds or not recipients:
+        return
+    attempts = {
+        refund.pk: (
+            refund.gateway_attempted_at.isoformat()
+            if refund.gateway_attempted_at
+            else ""
+        )
+        for refund in refunds
+    }
+    reported: defaultdict[int, dict[str, datetime]] = defaultdict(dict)
+    for detail, at in AuditEvent.objects.filter(
+        event_type=REFUND_UNKNOWN_REPORTED_EVENT,
+        created_at__gte=min(refund.created_at for refund in refunds),
+    ).values_list("detail", "created_at"):
+        reported[detail.get("refund_id")][detail.get("attempted_at")] = at
+    fresh = [
+        r
+        for r in refunds
+        if attempts[r.pk] not in reported[r.pk]
+        and repeat_due(
+            list(reported[r.pk].values()), now=now, first_wait=REFUND_UNKNOWN_REPEAT
+        )
+    ]
+    if not fresh:
+        return
+    shown = fresh[:NOTIFICATION_BACKLOG_LINE_LIMIT]
+    context = {
+        "count": len(fresh),
+        "more": len(fresh) - len(shown),
+        "rows": [
+            {"refund": r.pk, "order": r.order_id, "amount": r.amount} for r in shown
+        ],
+    }
+    for recipient in recipients:
+        intent = notifications.enqueue_durable(
+            REFUND_OUTCOME_UNKNOWN_EVENT,
+            {**context, "recipient": recipient},
+            occurrence=now.isoformat(),
+        )
+        if intent is None:
+            raise RuntimeError("the refund alert could not be queued")
+    AuditEvent.record_many(
+        REFUND_UNKNOWN_REPORTED_EVENT,
+        [{"refund_id": r.pk, "attempted_at": attempts[r.pk]} for r in fresh],
     )
+
+
+def _refund_outcome_unknown_requests(context):
+    return [
+        notifications.SendRequest(
+            "email",
+            context["recipient"],
+            f"alert_{REFUND_OUTCOME_UNKNOWN}",
+            "Refunds with an unknown gateway outcome",
+            context,
+        )
+    ]
+
+
+notifications.register_notification_handler(
+    REFUND_OUTCOME_UNKNOWN_EVENT,
+    _refund_outcome_unknown_requests,
+    category="payment",
+    template=f"alert_{REFUND_OUTCOME_UNKNOWN}",
+)
 
 
 def notify_stranded_capture(order_id, gateway_payment_id, resolution, reason):

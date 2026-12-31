@@ -26,7 +26,15 @@ code outside the package imports from the package itself.
 from ..models import REFUND_ALLOWED_TRANSITIONS
 from .admission import matching_amount, reserve_refund
 from .amounts import parse_amount
-from .attribution import ExpiredRowChanged, echo_candidate
+from .attribution import (
+    EchoNotAdoptable,
+    ExpiredRowChanged,
+    amount_rules_out,
+    echo_candidate,
+    record_attempt_note,
+    record_is_owned_by,
+    record_settles_row,
+)
 from .errors import (
     RefundGatewayError,
     RefundGatewayRefused,
@@ -43,12 +51,17 @@ from .ledger import (
     run_refund_booked_hooks,
     unrepresented_reserved_total,
 )
-from .reopen import recover_and_settle, verify_expired_reopen
+from .reopen import (
+    recover_and_settle,
+    settle_echoed_attempt,
+    verify_expired_reopen,
+)
 from .service import execute_reserved_refund, issue_refund
 from .settlement import settle_refund
 from .values import RESERVATION_TTL, RefundReceipt, Reservation
 
 __all__ = [
+    "EchoNotAdoptable",
     "ExpiredRowChanged",
     "REFUND_ALLOWED_TRANSITIONS",
     "RESERVATION_TTL",
@@ -59,6 +72,7 @@ __all__ = [
     "RefundKeyLimit",
     "RefundRefused",
     "Reservation",
+    "amount_rules_out",
     "apply_refund_to_payment",
     "echo_candidate",
     "execute_reservation",
@@ -67,11 +81,15 @@ __all__ = [
     "issue_refund",
     "matching_amount",
     "parse_amount",
+    "record_attempt_note",
+    "record_is_owned_by",
+    "record_settles_row",
     "recover_and_settle",
     "refund_payment",
     "register_refund_booked_hook",
     "reserve_refund",
     "run_refund_booked_hooks",
+    "settle_echoed_attempt",
     "settle_refund",
     "transition_refund",
     "unrepresented_reserved_total",

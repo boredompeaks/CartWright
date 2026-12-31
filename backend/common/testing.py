@@ -405,6 +405,7 @@ class ApiTestCase(TestCase):
         self.addCleanup(patcher.stop)
         client = client_cls.return_value
         client.order.create.return_value = {"id": order_id}
+        client.payment.fetch_multiple_refund.return_value = {"items": []}
         client.utility.verify_payment_signature.return_value = None
 
         default_fetch_return = client.payment.fetch.return_value

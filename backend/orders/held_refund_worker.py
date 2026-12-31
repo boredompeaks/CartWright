@@ -79,9 +79,11 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
         elif refund.status == Refund.Status.PROCESSED:
             return  # replayed task execution: money already moved once
         elif refund.status == Refund.Status.FAILED:
-            if refund.failure_code == Refund.FailureCode.SUPERSEDED:
-                # task: PR299-overreserve -- a later refund took this intent's
-                # money; the provider was never called for it.
+            if refund.failure_code in (
+                # task: PR299-overreserve -- a later refund took this intent's money.
+                Refund.FailureCode.SUPERSEDED,
+                Refund.FailureCode.RELEASED,
+            ):
                 return
             if refund.failure_code in (
                 Refund.FailureCode.RESERVATION_EXPIRED,
@@ -113,6 +115,7 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                     idempotency_key=key,
                     source=SOURCE,
                     key_is_identity=True,
+                    keep_undecided_failed=True,
                 )
             else:
                 logger.critical(

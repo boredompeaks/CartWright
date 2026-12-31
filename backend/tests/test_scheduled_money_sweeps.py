@@ -110,6 +110,10 @@ class ExtraScheduleShapeTests(SimpleTestCase):
             extra["sweep_refund_reservations"]["schedule"].run_every,
             timedelta(minutes=5),
         )
+        # A tick a down worker never ran expires instead of piling up.
+        self.assertEqual(
+            extra["sweep_refund_reservations"]["options"], {"expires": 290}
+        )
         purge = extra["purge_payment_events"]["schedule"]
         self.assertEqual(purge.minute, {37})
         self.assertEqual(purge.hour, {3})

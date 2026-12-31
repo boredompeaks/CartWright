@@ -6,6 +6,7 @@ from ..provider import (
     ProviderRefundRefused,
     ProviderUnavailable,
     get_provider_adapter,
+    list_refunds_for_payment,
 )
 from .amounts import minor_units
 from .errors import RefundGatewayError, RefundGatewayRefused
@@ -50,6 +51,11 @@ def fetch_refund(payment_id, gateway_refund_id):
         # Absence is only ever ProviderRefundNotFound.
         raise ProviderUnavailable("adapter returned no refund record")
     return record
+
+
+def list_refunds(payment_id):
+    """The provider's complete refund list; raises rather than return a part."""
+    return list_refunds_for_payment(get_provider_adapter(), payment_id)
 
 
 def gateway_refund_key(refund):

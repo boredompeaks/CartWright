@@ -1,5 +1,7 @@
 """One committed reservation: the gateway call, then settlement."""
 
+from dataclasses import replace
+
 from django.db import DatabaseError, OperationalError, transaction
 from django.utils import timezone
 
@@ -7,8 +9,9 @@ import orders.refunds.gateway as gateway
 import orders.refunds.settlement as settlement
 
 from .._deadlock import with_deadlock_retries
-from ..models import Refund
+from ..models import Order, Refund
 from ._log import logger
+from .attribution import listed_attempt_refund
 from .audit import record_refused, record_unknown
 from .errors import (
     RefundGatewayError,
@@ -32,22 +35,43 @@ def execute_reservation(reservation, request, *, source, on_settled):
     refund = reservation.refund
     amount = refund.amount
     order_id = order.pk
+    settle = {"request": request, "source": source, "on_settled": on_settled}
+
+    # An earlier attempt may have reached the provider, which documents no lifetime
+    # for the key that dedupes a resend: ask what it already holds first.
+    if refund.gateway_refund_id is None and refund.gateway_attempted_at is not None:
+        try:
+            listed = listed_attempt_refund(order, refund)
+        except RefundGatewayError as exc:
+            _hold_unknown(reservation, request, source, exc)
+            raise
+        if listed is not None:
+            return _settle(
+                replace(reservation, issued_at_gateway=True), listed, **settle
+            )
 
     # Durable attempt evidence BEFORE the request can leave: if the process dies, the
     # sweep sees a possibly-moved attempt, not an untouched reservation. The
     # conditional update also refuses a row another writer settled or swept.
+    # The marker must still be the one read above: otherwise another executor has
+    # sent since, and this one's view of earlier sends is out of date.
+    sent_at = timezone.now()
     try:
         attempted = Refund.objects.filter(
-            pk=refund.pk, status=Refund.Status.PENDING
-        ).update(gateway_attempted_at=timezone.now(), reconciled_absent_at=None)
+            pk=refund.pk,
+            status=Refund.Status.PENDING,
+            gateway_attempted_at=refund.gateway_attempted_at,
+        ).update(gateway_attempted_at=sent_at, reconciled_absent_at=None)
     except DatabaseError:
         # task: PR356-r4 -- nothing reached the provider: release the claim, or retries
         # no-op until the lease lapses.
         _release_claim(refund, reservation.claim_token)
         raise
     if attempted != 1:
+        _release_claim(refund, reservation.claim_token)
         raise RefundRefused(
-            "The refund reservation is no longer PENDING; the gateway was not called",
+            "The refund reservation changed before it was sent; the gateway was not "
+            "called. Check the refund, then retry.",
             code="conflict",
         )
 
@@ -66,28 +90,11 @@ def execute_reservation(reservation, request, *, source, on_settled):
                 currency=order.currency,
             )
     except RefundGatewayRefused as exc:
-        # Release in its own committed transaction, never by rollback. This except must
-        # stay above RefundGatewayError, its base class.
-        with transaction.atomic():
-            updated = transition_refund(
-                refund,
-                Refund.Status.FAILED,
-                expected_from=Refund.Status.PENDING,
-                failure_code=Refund.FailureCode.PROVIDER_REFUSED,
-                reserved_until=None,
-                expected_claim_token=reservation.claim_token,
-                claim_token=None,
-            )
-            if updated != 1:
-                # This writer owns the only path that should move a PENDING row here:
-                # make the divergence loud.
-                logger.critical(
-                    "Refund %s was refused at the gateway but its reservation "
-                    "was not PENDING when settling FAILED (matched %s rows).",
-                    refund.pk,
-                    updated,
-                )
-            record_refused(request, refund, order, amount, source)
+        # This except must stay above RefundGatewayError, its base class.
+        if not _release_refused(reservation, request, source, sent_at):
+            # The refusal answers this send only; another one may have paid.
+            _hold_unknown(reservation, request, source, exc)
+            raise RefundGatewayError(str(exc)) from exc
         logger.warning(
             "Refund gateway refusal for refund %s (order %s, amount %s): %s",
             refund.pk,
@@ -97,27 +104,75 @@ def execute_reservation(reservation, request, *, source, on_settled):
         )
         raise
     except RefundGatewayError as exc:
-        # AMBIGUOUS: money may have moved. Do NOT touch the row: it stays PENDING with
-        # its committed reserved_until, blocking a second refund until the sweep.
-        held_until = refund.reserved_until
-        logger.warning(
-            "Refund gateway outcome UNKNOWN for refund %s (order %s, "
-            "amount %s): %s. Reservation is held until %s and the row stays "
-            "PENDING for reconciliation.",
-            refund.pk,
-            order_id,
-            amount,
-            exc,
-            held_until,
-        )
-        record_unknown(request, refund, order, amount, held_until, source)
-        # task: PR193-delta2 -- release only our claim; reserved_until is NOT renewed.
-        if reservation.claim_token is not None:
-            Refund.objects.filter(
-                pk=refund.pk, claim_token=reservation.claim_token
-            ).update(claim_token=None, updated_at=timezone.now())
+        _hold_unknown(reservation, request, source, exc)
         raise
 
+    return _settle(reservation, gateway_refund_id, **settle)
+
+
+def _release_refused(reservation, request, source, sent_at):
+    """Fail a refused row if the refused send was its only one; else False."""
+    refund = reservation.refund
+    order = reservation.order
+    if refund.gateway_attempted_at is not None:
+        return False
+    # Released in its own committed transaction, never by rollback.
+    with transaction.atomic():
+        # Order, then Refund. Locked, so no later send can move the marker before
+        # the row is failed.
+        Order.objects.select_for_update().get(pk=order.pk)
+        if not Refund.objects.select_for_update().filter(
+            pk=refund.pk, gateway_attempted_at=sent_at
+        ):
+            return False
+        updated = transition_refund(
+            refund,
+            Refund.Status.FAILED,
+            expected_from=Refund.Status.PENDING,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            reserved_until=None,
+            expected_claim_token=reservation.claim_token,
+            claim_token=None,
+        )
+        if updated != 1:
+            # This writer owns the only path that should move a PENDING row here:
+            # make the divergence loud.
+            logger.critical(
+                "Refund %s was refused at the gateway but its reservation "
+                "was not PENDING when settling FAILED (matched %s rows).",
+                refund.pk,
+                updated,
+            )
+        record_refused(request, refund, order, refund.amount, source)
+    return True
+
+
+def _hold_unknown(reservation, request, source, exc):
+    """AMBIGUOUS: money may have moved, so the row stays PENDING."""
+    refund = reservation.refund
+    order = reservation.order
+    # Its committed reserved_until blocks a second refund until the sweep.
+    held_until = refund.reserved_until
+    logger.warning(
+        "Refund gateway outcome UNKNOWN for refund %s (order %s, "
+        "amount %s): %s. Reservation is held until %s and the row stays "
+        "PENDING for reconciliation.",
+        refund.pk,
+        order.pk,
+        refund.amount,
+        exc,
+        held_until,
+    )
+    record_unknown(request, refund, order, refund.amount, held_until, source)
+    # task: PR193-delta2 -- release only our claim; reserved_until is NOT renewed.
+    if reservation.claim_token is not None:
+        Refund.objects.filter(pk=refund.pk, claim_token=reservation.claim_token).update(
+            claim_token=None, updated_at=timezone.now()
+        )
+
+
+def _settle(reservation, gateway_refund_id, *, request, source, on_settled):
+    refund = reservation.refund
     try:
         # (#115) Only the settlement retries, never the gateway call.
         return with_deadlock_retries(

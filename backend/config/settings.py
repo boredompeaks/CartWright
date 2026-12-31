@@ -898,6 +898,7 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     "sweep_refund_reservations": {
         "task": "orders.tasks.sweep_refund_reservations",
         "schedule": _interval_schedule(300),
+        "options": {"expires": 290},
     },
     "purge_payment_events": {
         "task": "orders.tasks.purge_payment_events",

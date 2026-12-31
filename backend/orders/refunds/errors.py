@@ -47,3 +47,7 @@ class RefundRefused(Exception):
 
 class RefundKeyLimit(RefundRefused):
     """The API key making the refund is not allowed this much."""
+
+
+class ListingInconclusive(RefundGatewayError):
+    """The provider listed its refunds, and they do not decide this attempt."""

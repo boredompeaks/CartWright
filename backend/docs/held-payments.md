@@ -80,11 +80,17 @@ Check the dashboard again (step 2), then:
 - `failed` / `provider_refused`: no money moved. Fix the cause shown in the log
   (for example gateway balance, or a partial refund as in step 2) and repeat
   step 3.
-- `pending`, or `failed` / `reconcile_required`: the outcome is unknown and the
-  store blocks a second refund. A sweep runs every five minutes, turns a
-  `pending` row older than 10 minutes into `failed` / `reconcile_required` and
-  mails `ALERT_RECIPIENTS`. If a row stays `pending` past 15 minutes, the worker
-  or beat is down: start it, or run the sweep yourself:
+- `pending`, or `failed` / `reconcile_required`: the outcome is not known yet and
+  the store blocks a second refund. A sweep every five minutes marks a lapsed
+  attempt `reconcile_required`, settles it if the gateway has since notified the
+  store and lists that refund as this attempt's, and mails `ALERT_RECIPIENTS`
+  what is left. An automatic (held-capture) refund also retries by itself, once
+  the gateway's refund list can show what the attempt did; until then it stays
+  `failed` / `reconcile_required`, where you can record it by hand. It resends
+  one whose last send went unanswered about 20 minutes after that send; in the
+  10 minutes before that the row is `failed` and can be recorded by hand. If a
+  row stays `pending` past 15 minutes, the worker or beat is down: start it, or
+  run the sweep yourself:
 
   ```sh
   docker compose exec backend python manage.py sweep_refund_reservations
@@ -102,27 +108,45 @@ Check the dashboard again (step 2), then:
   | It says | Do |
   |---|---|
   | `adopted gateway refund` | the money moved and is now recorded: step 4 |
-  | `verified absent at the gateway` | no money moved: repeat step 3 |
+  | `verified absent at the gateway` | no money moved: repeat step 3, unless Admin → Refunds already shows the money as `Processed` |
   | `younger than the absence grace window` | wait two minutes, run it again |
-  | `already bound to another row` | see "Later refunds stay blocked" |
-  | any other `operator review` | stop and escalate |
+  | `gateway refund listing failed` | run it again later; if your gateway adapter cannot list refunds, record it by hand |
+  | `operator review` | record it by hand |
 
   If the order is gone from the step 1 list, nothing more is needed.
 
-### Later refunds stay blocked
+### Recording a refund by hand
 
-A refund timed out, the gateway's webhook recorded it as a separate
-`Processed` row, and the command says `already bound to another row`. That
-money is refunded and counted: **do not refund it again**. The store will keep
-refusing admin refunds for this order.
+Open the payment on the gateway dashboard. `ID` is the refund row's number (the
+first column above). The refund the store asked for carries the note
+`refund_attempt = refund-ID-order-ORDER_ID`, if your gateway shows notes.
 
-1. If money is still owed, check what the dashboard shows as refunded, then
-   refund the rest there.
-2. The store catches up from the `refund.processed` webhook: Admin → Refunds
-   shows a new `Processed` row with the dashboard's refund id, and the order
-   leaves the step 1 list once the whole total is back. Continue with step 4. If
-   no row appears, escalate.
-3. The old `failed` row stays. Note its id in your ticket.
+- The dashboard shows this attempt's refund as processed:
+
+  ```sh
+  docker compose exec backend python manage.py reconcile_refund_attempts --refund ID --done GATEWAY_REFUND_ID
+  ```
+
+  Then step 4.
+- The dashboard shows no refund for this attempt, or shows it `failed` and no
+  money left your account:
+
+  ```sh
+  docker compose exec backend python manage.py reconcile_refund_attempts --refund ID --no-money-moved
+  ```
+
+  This closes the attempt for good: nothing sends it again, and its
+  `Idempotency-Key` is refused. If the money is still owed, repeat step 3, which
+  makes a new refund. The command refuses while the
+  gateway shows the refund as not failed, or cannot be asked. Razorpay does not
+  document `failed` as final: if in doubt, ask Razorpay first.
+
+  A return or refund request whose attempt was closed cannot pay it. Reject a
+  return, and have the customer file a new one: approving it makes a new refund,
+  and the goods have an open return to be received against. If the return window
+  has closed, or for a refund request, reject it and refund from the order.
+- It is still in progress: wait.
+- You cannot tell which: do not refund again; escalate.
 
 ## 5. The gateway has money but the store does not show the order as paid
 

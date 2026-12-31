@@ -97,6 +97,27 @@ All notable changes to Cartwright are recorded here. The format follows
   says so and lists nothing (400) instead of showing every entry.
 - Django admin says when it drops an unusable filter or a saved view that is
   gone, and runs no bulk action under such a saved view.
+- A refund retry asks the gateway what it already refunded before sending again,
+  and sends nothing while the gateway cannot say.
+- A refund whose notification arrived before the sweep now settles by itself,
+  instead of blocking the order. The unknown-outcome mail covers only refunds
+  still unresolved, including held-capture refunds, and survives a mail outage.
+  Repeats of that mail, and of the gateway listing behind it, are spaced out.
+- A retry no longer sends, or adopts a notified refund, while a refund of the
+  same amount carries no attempt note. Custom gateway adapters need
+  `list_refunds_for_payment` and the `refund_attempt` note to resend
+  (INTEGRATION.md).
+- `reconcile_refund_attempts` goes on past an attempt it cannot list, and records
+  one by hand: `--refund ID` with `--done GATEWAY_REFUND_ID` or
+  `--no-money-moved`. The latter closes the attempt for good; a new refund needs
+  a new `Idempotency-Key`.
+- A refund the gateway answers as failed is never recorded as paid.
+- A refusal of a resent refund no longer releases an attempt whose earlier send
+  went unanswered.
+- An automatic held-capture refund stays `failed`, open to the by-hand commands,
+  while the gateway's list cannot show what its attempt did. One sent with no
+  answer is resent 20 minutes after that send instead of 10.
+- A refund already sent is never shrunk to a smaller balance and sent again.
 - A `bulk-stock` note with a null or surrogate character is a 400, in a dry run
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the

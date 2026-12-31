@@ -51,7 +51,9 @@ class Gateway:
     def start(self, case):
         numbers = itertools.count(1)
         patcher = mock.patch.object(razorpay, "Client")
-        self.create = patcher.start().return_value.refund.create
+        client = patcher.start().return_value
+        client.payment.fetch_multiple_refund.return_value = {"items": []}
+        self.create = client.refund.create
         self.create.side_effect = lambda *a, **k: {"id": f"rfnd_K{next(numbers)}"}
         case.addCleanup(patcher.stop)
         return self

@@ -186,8 +186,21 @@ curl -s -c jar -b jar -X POST $API/store/orders/payment/ -H "X-CSRFToken: $CSRF"
 
 1. **Payment provider.** Implement the `ProviderAdapter` protocol in
    `backend/orders/provider.py` (signature verify, fetch record, create intent,
-   create refund, verify webhook) and point `PAYMENT_PROVIDER_ADAPTER` at your
-   class. The boot check refuses a non-conforming adapter.
+   create refund, fetch refund, verify webhook) and point
+   `PAYMENT_PROVIDER_ADAPTER` at your class. The boot check refuses a
+   non-conforming adapter.
+   To resend a refund whose response was lost, also provide
+   `list_refunds_for_payment` (the complete list, or raise) and have
+   `create_refund` store its idempotency key on the refund as the note
+   `refund_attempt`, returned in `raw["notes"]`. Without the listing every such
+   retry answers 502, and so does one while a listed refund of the same amount
+   has no note. An operator then
+   [records it by hand](backend/docs/held-payments.md#recording-a-refund-by-hand).
+   A refund the gateway refused outright (`ProviderRefundRefused`) moved no
+   money, so a retry sends it again without a listing, unless an earlier send of
+   that refund went unanswered. If the gateway answers a
+   create with a failed refund, raise `ProviderUnavailable`; do not return its
+   id.
 2. **Lifecycle hooks.** From your own `AppConfig.ready()`, call
    `orders.lifecycle.register_lifecycle_hook(event, hook)`. Hooks run after
    commit, never veto, and must be idempotent and outbox-backed.

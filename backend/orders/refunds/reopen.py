@@ -1,10 +1,14 @@
 """Verify an unresolved attempt at the provider before reopening its row."""
 
+from types import SimpleNamespace
+
 from django.db import transaction
 from django.utils import timezone
 
 import orders.refunds.gateway as gateway
 import orders.refunds.settlement as settlement
+from common.backoff import repeat_due
+from common.models import AuditEvent
 from common.money import quantize_money
 
 from .._deadlock import with_deadlock_retries
@@ -17,16 +21,18 @@ from .attribution import (
     ExpiredRowChanged,
     attach_gateway_id,
     echo_candidate,
-    echo_may_belong_to_another,
     expired_attempt,
+    listed_attempt_refund,
     record_attempt_note,
     record_is_owned_by,
     record_settles_row,
 )
 from .audit import record_reopen_blocked
-from .errors import RefundGatewayError
+from .errors import ListingInconclusive, RefundGatewayError
 from .fsm import transition_refund
 from .values import RESERVATION_TTL, RefundReceipt, Reservation
+
+ECHO_UNPROVEN_EVENT = "payment.refund_echo_unproven"
 
 
 def raise_if_settle_overdrawn(receipt):
@@ -53,14 +59,13 @@ def recover_and_settle(
     request,
     source,
     on_settled,
-    echo_owned_by_note=False,
 ):
     """Drop a verified echo and settle the attempt in one transaction.
 
-    Ownership of the echo is re-decided here, under the order lock.
+    The caller has proven the echo is this attempt's money.
 
     One transaction, so a crash cannot delete the echo and lose the only ledger
-    row for moved money. Order lock first. A vanished or unowned echo raises
+    row for moved money. Order lock first. A vanished echo raises
     ``EchoNotAdoptable`` before any write.
     """
 
@@ -69,13 +74,9 @@ def recover_and_settle(
             locked_order = Order.objects.select_for_update().get(pk=order.pk)
             expired.refresh_from_db()
             if echo_pk is not None:
-                echo = Refund.objects.select_for_update().filter(pk=echo_pk).first()
-                if echo is None:
+                echoes = Refund.objects.select_for_update().filter(pk=echo_pk)
+                if echoes.first() is None:
                     raise EchoNotAdoptable("the echo row vanished")
-                if not echo_owned_by_note and echo_may_belong_to_another(
-                    locked_order, echo, exclude_pk=expired.pk
-                ):
-                    raise EchoNotAdoptable("another attempt could have issued it")
                 logger.info(
                     "Refund %s recovery coalescing webhook echo %s "
                     "(gateway %s) onto the expired attempt.",
@@ -92,8 +93,6 @@ def recover_and_settle(
                 gateway_refund_id=gateway_refund_id,
                 reserved_until=timezone.now() + RESERVATION_TTL,
                 failure_code=None,
-                # No new provider call happens before this settle.
-                gateway_attempted_at=None,
                 reconciled_absent_at=None,
             )
             if updated != 1:
@@ -104,6 +103,9 @@ def recover_and_settle(
                     order=locked_order,
                     remaining=locked_order.refundable_remaining,
                     replayed=False,
+                    # The echo already booked this money: refusing the row as
+                    # overdrawn would leave it recorded nowhere.
+                    issued_at_gateway=echo_pk is not None,
                 ),
                 gateway_refund_id=gateway_refund_id,
                 request=request,
@@ -112,6 +114,67 @@ def recover_and_settle(
             )
 
     return with_deadlock_retries(_once, attempts=3)
+
+
+def settle_echoed_attempt(row, *, source):
+    """Settle a swept attempt whose refund the webhook recorded as its own row.
+
+    The provider listing proves which echo carries the attempt note; the stored
+    delivery does not keep it. Returns the receipt, or None when nothing is
+    proven or the last listing that proved nothing is too recent to repeat.
+    Raises ``RefundGatewayError`` when the listing cannot answer.
+    """
+    order = row.order
+    echoes = Refund.objects.filter(
+        order=order,
+        status=Refund.Status.PROCESSED,
+        idempotency_key__isnull=True,
+        gateway_refund_id__isnull=False,
+        amount=row.amount,
+    )
+    if not echoes.exists() or not _listing_due(row, echoes):
+        return None
+    try:
+        gateway_refund_id = listed_attempt_refund(order, row)
+    except ListingInconclusive:
+        _note_unproven(row)
+        raise
+    echo = echoes.filter(gateway_refund_id=gateway_refund_id).first()
+    if echo is None:
+        _note_unproven(row)
+        return None
+    try:
+        return recover_and_settle(
+            expired=row,
+            order=order,
+            echo_pk=echo.pk,
+            gateway_refund_id=gateway_refund_id,
+            request=SimpleNamespace(user=None),
+            source=source,
+            on_settled=None,
+        )
+    except (ExpiredRowChanged, EchoNotAdoptable):
+        return None
+
+
+def _listing_due(row, echoes):
+    """False while a listing that proved nothing is still recent enough to trust."""
+    asked = list(
+        AuditEvent.objects.filter(
+            order=row.order,
+            event_type=ECHO_UNPROVEN_EVENT,
+            detail__refund_id=row.pk,
+        ).values_list("created_at", flat=True)
+    )
+    if not asked or echoes.filter(created_at__gt=max(asked)).exists():
+        return True
+    return repeat_due(asked, now=timezone.now(), first_wait=RESERVATION_TTL)
+
+
+def _note_unproven(row):
+    AuditEvent.record(
+        ECHO_UNPROVEN_EVENT, order=row.order, detail={"refund_id": row.pk}
+    )
 
 
 def _fetch_expired_refund(request, order, expired, gateway_refund_id, source):
@@ -140,50 +203,34 @@ def _fetch_expired_refund(request, order, expired, gateway_refund_id, source):
 
 
 def _settle_verified(
-    *,
-    request,
-    order,
-    expired,
-    record,
-    echo_pk,
-    echo_gateway_id,
-    gateway_refund_id,
-    source,
-    on_settled,
+    *, request, order, expired, echo_pk, gateway_refund_id, source, on_settled
 ):
     """Settle an attempt the provider confirms."""
     try:
-        receipt = recover_and_settle(
+        return recover_and_settle(
             expired=expired,
             order=order,
             echo_pk=echo_pk,
-            echo_owned_by_note=(
-                echo_gateway_id is not None and record_is_owned_by(record, expired)
-            ),
             gateway_refund_id=gateway_refund_id,
             request=request,
             source=source,
             on_settled=on_settled,
         )
-    except ExpiredRowChanged:
-        detail = "the expired row changed concurrently during verification"
+    except (ExpiredRowChanged, EchoNotAdoptable) as exc:
+        detail = f"the rows changed concurrently during verification ({exc!r})"
         record_reopen_blocked(request, expired, order, detail, source)
         raise RefundGatewayError(detail) from None
-    # task: PR299-r5-ownership -- adopting another attempt's echo would settle this
-    # row with its money and leave our own remainder unpaid. Reopen under the
-    # row-derived key, which the provider dedupes if this attempt already paid.
-    except EchoNotAdoptable as exc:
-        logger.info(
-            "Refund %s (order %s): echo %s cannot be attributed to this "
-            "attempt (%s; note %r); reopening under the row-derived key.",
-            expired.pk,
-            order.pk,
-            echo_gateway_id,
-            exc,
-            record_attempt_note(record),
-        )
-        return None, True
-    return receipt, True
+
+
+def _require_decisive_listing(request, order, expired, source):
+    """Refuse the reopen while the list cannot say what the attempt did."""
+    if expired.gateway_attempted_at is None:
+        return
+    try:
+        listed_attempt_refund(order, expired)
+    except RefundGatewayError as exc:
+        record_reopen_blocked(request, expired, order, str(exc), source)
+        raise
 
 
 def verify_expired_reopen(
@@ -196,6 +243,7 @@ def verify_expired_reopen(
     amount=None,
     reason="",
     key_is_identity=False,
+    keep_undecided_failed=False,
 ):
     """Check an unresolved row at the provider before any reopen.
 
@@ -206,9 +254,13 @@ def verify_expired_reopen(
     A receipt is refused for another amount or reason unless ``key_is_identity``,
     but only after the settlement: money the provider moved is always recorded.
 
-    The network call must never park the order row. An echo whose attempt note
-    does not name this row is ignored: adopting it would settle this row with
-    another attempt's money.
+    The network call must never park the order row. An echo is adopted only when
+    its attempt note names this row. One naming another attempt is ignored; one
+    with no note may be either, so nothing is sent.
+
+    ``keep_undecided_failed`` also asks the listing before allowing a reopen. An
+    unattended retry needs it: each reopen leaves the row PENDING, where no
+    operator command acts, and the next tick reopens it again.
     """
     order = Order.objects.filter(pk=order_id).first()
     if order is None:
@@ -243,26 +295,39 @@ def verify_expired_reopen(
         source,
     )
     if record is None:
+        if keep_undecided_failed:
+            _require_decisive_listing(request, order, expired, source)
         return None, True
+    if echo_gateway_id and not record_is_owned_by(record, expired):
+        # task: PR299-r5-ownership -- adopting another attempt's echo would settle
+        # this row with its money and leave our own remainder unpaid.
+        if record_attempt_note(record) is not None:
+            if keep_undecided_failed:
+                _require_decisive_listing(request, order, expired, source)
+            return None, True
+        detail = (
+            f"gateway refund {echo_gateway_id} carries no attempt note and may be "
+            "this attempt's"
+        )
+        record_reopen_blocked(request, expired, order, detail, source)
+        raise RefundGatewayError(detail)
 
     gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
     if record_settles_row(record, order, expired, gateway_refund_id):
-        receipt, verified = _settle_verified(
+        receipt = _settle_verified(
             request=request,
             order=order,
             expired=expired,
-            record=record,
             echo_pk=echo_pk,
-            echo_gateway_id=echo_gateway_id,
             gateway_refund_id=gateway_refund_id,
             source=source,
             on_settled=on_settled,
         )
-        if receipt is not None and not key_is_identity:
+        if not key_is_identity:
             # A failed settlement outranks a mismatch: it needs an operator.
             raise_if_settle_overdrawn(receipt)
             refuse_other_request(order, expired, amount=amount, reason=reason)
-        return receipt, verified
+        return receipt, True
 
     # At the provider but not settleable (still pending, or amount/currency/payment
     # does not bind): keep FAILED and surface ambiguous instead of reopening.
