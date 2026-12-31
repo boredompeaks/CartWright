@@ -56,6 +56,7 @@ def check_lifecycle_write(order, update_fields):
     if row is None:
         return
     stored = StoredLifecycle(*row)
+    _check_edges(order, stored, written)
     before = Lifecycle(*(getattr(stored, name) for name in Lifecycle._fields))
     # The EFFECTIVE proposed tuple: a written column reads from memory, an
     # unwritten one from the stored row.
@@ -65,7 +66,6 @@ def check_lifecycle_write(order, update_fields):
             for name in Lifecycle._fields
         )
     )
-    _check_edges(order, stored, written)
     if proposed.status != before.status:
         _check_preconditions(order, stored, proposed, update_fields)
     # Joint guard on the effective tuple, and only when this save CHANGES it:
@@ -87,24 +87,23 @@ def _written_columns(update_fields):
 
 
 def _check_edges(order, stored, written):
+    cod_cancel = _is_unpaid_cod_cancel(order, stored)
     for column, allowed in EDGE_CHECKS:
-        if column not in written:
+        if column not in written or (column == "status" and cod_cancel):
             continue
         old, new = getattr(stored, column), getattr(order, column)
-        if column == "status" and _is_unpaid_cod_cancel(stored, new):
-            continue
         if not allowed(old, new):
             _refuse_edge(order, column, old, new)
 
 
-def _is_unpaid_cod_cancel(stored, new_status):
+def _is_unpaid_cod_cancel(order, stored):
     """F3: a confirmed but still-unpaid COD order (cod_pending) cancels
     pre-dispatch; the status table alone cannot say so, and the refund seam
     refuses COD outright.
     """
     return (
         stored.status == "confirmed"
-        and new_status == "cancelled"
+        and order.status == "cancelled"
         and stored.payment_status == "cod_pending"
         and stored.payment_method == PAYMENT_METHOD_COD
     )
