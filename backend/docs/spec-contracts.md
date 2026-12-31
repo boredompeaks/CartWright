@@ -132,7 +132,7 @@ one order, and cumulative credit cannot exceed it; captured amount equals order
 total for every currency.
 
 **Implementation anchors:** `backend/common/money.py`,
-`backend/orders/models.py`, `backend/orders/views/checkout.py`,
+`backend/orders/models/`, `backend/orders/views/checkout.py`,
 `backend/orders/tests_returns.py`, `backend/orders/tests_refunds.py`.
 
 ## SC-3 — Idempotency-key semantics
@@ -361,5 +361,5 @@ reconcilable and removes account PII as before.
 
 **Implementation anchors:** `backend/docs/retention.md`,
 `backend/common/fields.py`, `backend/orders/webhooks.py`,
-`backend/orders/models.py`, `backend/accounts/services.py`,
+`backend/orders/models/`, `backend/accounts/services.py`,
 `backend/docs/deploy-runbook.md`.

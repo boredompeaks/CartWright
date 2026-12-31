@@ -26,7 +26,7 @@ available per policy (`rounding_mode=half_even`).
 | Adapter | `orders/returns.py` | Adds the snapshot's exclusive tax share to a partial return's refund basis | Refunds read frozen money; they never re-quote |
 | Env/config | `config/settings/store.py` | `TAX_POLICY_ENABLED` (off), `TAX_REGIME` (IN-GST), `TAX_SELLER_JURISDICTION`, `TAX_DEFAULT_COUNTRY` | Deployment knobs only; rates are rows, not settings |
 | Admin | `tax/admin.py` | `TaxPolicy`/`TaxRate` editable (settings.manage); `orders/admin.py` renders `OrderTaxLine` view-only | Owners maintain rates; nobody edits history |
-| Data | `orders/models.py` | `OrderTaxLine` snapshot, `Order.tax_amount`/`tax_inclusive`, `OrderItem.tax_amount` | The financial record lives beside the order it belongs to |
+| Data | `orders/models/` | `OrderTaxLine` snapshot, `Order.tax_amount`/`tax_inclusive`, `OrderItem.tax_amount` | The financial record lives beside the order it belongs to |
 
 ## Integration map
 

@@ -72,6 +72,12 @@
       "reason": "bare views.py cites span the orders monolith prose, products (changes row 44), accounts (section-20 MFA) and the shipping skeleton; append-only history cannot say which app each line meant, so the claim is resolved existentially over this explicit list and fails when the last listed views module is gone",
       "cites_in": ["backend/docs/changes.md"]
     },
+    "backend/orders/models.py": {
+      "targets": ["backend/orders/models/"],
+      "mode": "all",
+      "reason": "flat orders/models.py was split into the orders/models/ package, one module per aggregate; the historical rows cite the flat module",
+      "cites_in": ["backend/docs/changes.md"]
+    },
     "urls.py": {
       "targets": [
         "backend/accounts/urls.py",
@@ -133,7 +139,7 @@
         "backend/cart/models.py",
         "backend/common/models.py",
         "backend/ops/models.py",
-        "backend/orders/models.py",
+        "backend/orders/models/",
         "backend/products/models.py",
         "backend/shipping/models.py"
       ],
@@ -176,7 +182,7 @@
     },
     "models.py/admin.py/views.py": {
       "targets": [
-        "backend/orders/models.py",
+        "backend/orders/models/",
         "backend/orders/admin.py",
         "backend/orders/views/"
       ],
