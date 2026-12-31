@@ -6,10 +6,12 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
+from common.error_codes import ErrorCode
 from products.serializers import ProductSerializer
 
 from . import mfa_trust
 from .mfa_messages import (
+    MFA_ENROLLMENT_REQUIRED,
     MFA_RESET_REQUIRED,
     MFA_SIGN_IN_CODE_INVALID,
     MFA_SIGN_IN_CODE_REQUIRED,
@@ -118,18 +120,25 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
         if code_required:
             if device is None:
                 message = no_device_message(self.user)
-                raise serializers.ValidationError({"totp": [message]})
+                raise serializers.ValidationError(
+                    {"totp": [message]},
+                    code=ErrorCode.MFA_REQUIRED
+                    if message == MFA_ENROLLMENT_REQUIRED
+                    else "invalid",
+                )
             if not mfa_trust.is_trusted_device(
                 self.context["request"], self.user, device
             ):
                 code = attrs.get("totp")
                 if not code:
                     raise serializers.ValidationError(
-                        {"totp": [MFA_SIGN_IN_CODE_REQUIRED]}
+                        {"totp": [MFA_SIGN_IN_CODE_REQUIRED]},
+                        code=ErrorCode.MFA_REQUIRED,
                     )
                 if device.consume_code(code, allow_recovery=True) is None:
                     raise serializers.ValidationError(
-                        {"totp": [MFA_SIGN_IN_CODE_INVALID]}
+                        {"totp": [MFA_SIGN_IN_CODE_INVALID]},
+                        code=ErrorCode.MFA_CODE_INVALID,
                     )
         return data
 
@@ -196,5 +205,7 @@ class StorefrontTokenObtainPairSerializer(TokenObtainPairSerializer):
             # The staff page cannot help someone only a reset can.
             if device is None and no_device_message(self.user) == MFA_RESET_REQUIRED:
                 raise PermissionDenied(MFA_RESET_REQUIRED)
-            raise PermissionDenied(MFA_STAFF_LOGIN_REQUIRED)
+            raise PermissionDenied(
+                MFA_STAFF_LOGIN_REQUIRED, code=ErrorCode.MFA_REQUIRED
+            )
         return data

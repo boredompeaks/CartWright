@@ -116,7 +116,12 @@ storefront_login = operation(
     "and must use `account/login/`.",
     sends={"username": "asha_example", "password": "correct-horse-battery-example"},
     returns=_ACCESS,
-    responses={200: _SIGNED_IN, 409: ERROR_ENVELOPE_REF},
+    responses={
+        200: _SIGNED_IN,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+    },
     errors={409: _SIGN_IN_BUSY},
 )
 login = operation(
@@ -133,7 +138,11 @@ login = operation(
         "totp": "123456",
     },
     returns=_ACCESS,
-    responses={200: _SIGNED_IN, 409: ERROR_ENVELOPE_REF},
+    responses={
+        200: _SIGNED_IN,
+        401: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+    },
     errors={409: _SIGN_IN_BUSY},
 )
 refresh = operation(
@@ -142,6 +151,22 @@ refresh = operation(
     "Uses the refresh cookie to return a new access token, for shoppers and "
     "staff. The refresh token rotates each time, so keep the new cookie.",
     sends={},
+    # A cookie carries the token for browsers, so neither body has to.
+    request=inline_serializer(
+        name="TokenRefreshRequest",
+        fields={"refresh": serializers.CharField(required=False)},
+    ),
+    responses={
+        200: inline_serializer(
+            name="TokenRefreshResponse",
+            fields={
+                "access": serializers.CharField(),
+                "refresh": serializers.CharField(required=False),
+            },
+        ),
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+    },
 )
 logout = operation(
     STORE_ACCOUNT,

@@ -1,0 +1,40 @@
+"""Every value the error envelope's ``code`` can take. Published: never rename one."""
+
+from enum import StrEnum
+
+
+class ErrorCode(StrEnum):
+    # The status family, when nothing more specific helps the client.
+    VALIDATION_ERROR = "validation_error"
+    NOT_AUTHENTICATED = "not_authenticated"
+    PERMISSION_DENIED = "permission_denied"
+    NOT_FOUND = "not_found"
+    METHOD_NOT_ALLOWED = "method_not_allowed"
+    CONFLICT = "conflict"
+    THROTTLED = "throttled"
+    UNAVAILABLE = "unavailable"
+    SERVER_ERROR = "server_error"
+    ERROR = "error"
+    OVERLOADED = "overloaded"
+
+    IDEMPOTENCY_KEY_REQUIRED = "idempotency_key_required"
+    IDEMPOTENCY_KEY_REUSED = "idempotency_key_reused"
+    REQUEST_IN_PROGRESS = "request_in_progress"
+    BUSY = "busy"
+    REFUND_PENDING = "refund_pending"
+    REFUND_FAILED = "refund_failed"
+    REFUND_UNCLEAR = "refund_unclear"
+    REFUND_OVER_BALANCE = "refund_over_balance"
+    REFUND_ATTEMPT_CLOSED = "refund_attempt_closed"
+    OUT_OF_STOCK = "out_of_stock"
+    ITEM_UNAVAILABLE = "item_unavailable"
+    TOTAL_CHANGED = "total_changed"
+    CART_CHANGED = "cart_changed"
+    COUPON_REFUSED = "coupon_refused"
+    SHIPPING_UNAVAILABLE = "shipping_unavailable"
+    COD_UNAVAILABLE = "cod_unavailable"
+    PAYMENT_HELD = "payment_held"
+    MFA_REQUIRED = "mfa_required"
+    MFA_CODE_INVALID = "mfa_code_invalid"
+    API_KEY_REFUSED = "api_key_refused"
+    API_KEY_LIMIT = "api_key_limit"

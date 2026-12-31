@@ -13,9 +13,9 @@ info:
 
     **Idempotency-Key**: checkout and refunds require it. Staff order, product and stock writes accept it, and API keys must send it there; other operations ignore it. Use a new value for each action, and reuse it only to retry that action.
 
-    **Errors** are `{error, code, details}`; carrier webhooks answer with no body.
+    **Errors** are `{error, code, details}`; carrier webhooks answer with no body. Branch on `code`, never on the `error` text, and treat an unknown `code` by its HTTP status.
 
-    **Money** is usually a decimal string. Refund responses and `amount_in_rupees` are JSON numbers, and the payment `amount` and gateway events use minor units.
+    **Money** is a decimal string. The payment `amount` and gateway events use minor units.
 paths:
   /api/v1/account/account/erase/:
     post:
@@ -61,12 +61,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a valid access token.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '409':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The account is already erased.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/account/export/:
     get:
       operationId: account_account_export_retrieve
@@ -209,6 +221,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a valid access token.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/addresses/:
     get:
       operationId: account_addresses_list
@@ -226,6 +244,18 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Address'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
     post:
       operationId: account_addresses_create
@@ -266,6 +296,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/Address'
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/addresses/{id}/:
     get:
       operationId: account_addresses_retrieve
@@ -288,6 +348,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Address'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
     put:
       operationId: account_addresses_update
@@ -334,6 +406,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/Address'
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     patch:
       operationId: account_addresses_partial_update
       description: Changes only the fields you send on one of the signed-in shopper's
@@ -371,6 +473,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/Address'
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     delete:
       operationId: account_addresses_destroy
       description: Removes one of the signed-in shopper's addresses.
@@ -388,6 +520,30 @@ paths:
       responses:
         '204':
           description: No response body
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/forgot-username/:
     post:
       operationId: account_forgot_username_create
@@ -420,6 +576,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '503':
           content:
@@ -470,12 +656,30 @@ paths:
                     access: eyJhbGciOiJIUzI1NiJ9.example.access-token
                     cart_id: 41
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '409':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The account is busy. Retry after `Retry-After`.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/logout/:
     post:
       operationId: account_logout_create
@@ -526,6 +730,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a valid access token.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/mfa/confirm/:
     post:
       operationId: account_mfa_confirm_create
@@ -591,6 +813,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: See `error`; it says what to do next.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/mfa/disable/:
     post:
       operationId: account_mfa_disable_create
@@ -633,12 +867,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The code is wrong, or two-factor is already off.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a token for staff, or for an account with two-factor on.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/mfa/recovery-codes/:
     post:
       operationId: account_mfa_recovery_codes_create
@@ -685,12 +937,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The code is wrong, or two-factor is off.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a token for staff, or for an account with two-factor on.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/mfa/setup/:
     post:
       operationId: account_mfa_setup_create
@@ -749,6 +1019,18 @@ paths:
           description: 'See `error`. For a refused enrollment token, a client with
             a refresh cookie calls `token/refresh/` first and retries. Still refused:
             ask for a new token.'
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/mfa/status/:
     get:
       operationId: account_mfa_status_retrieve
@@ -766,12 +1048,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/MfaStatusResponse'
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a token for staff, or for an account with two-factor on.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/mfa/trust/:
     post:
       operationId: account_mfa_trust_create
@@ -812,12 +1106,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The code is wrong, or two-factor is off.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a token for staff, or for an account with two-factor on.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/password-reset/:
     post:
       operationId: account_password_reset_create
@@ -850,6 +1162,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '503':
           content:
@@ -900,6 +1242,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The link expired, or the password is too weak (see `details`).
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/register/:
     post:
       operationId: account_register_create
@@ -942,12 +1308,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Fix the fields listed in `details`.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a fresh `challenge` signed by your store's front end.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '503':
           content:
             application/json:
@@ -986,6 +1370,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '503':
           content:
@@ -1033,12 +1447,36 @@ paths:
                     access: eyJhbGciOiJIUzI1NiJ9.example.access-token
                     cart_id: 41
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '409':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The account is busy. Retry after `Retry-After`.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/token/refresh/:
     post:
       operationId: account_token_refresh_create
@@ -1051,17 +1489,16 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/TokenRefresh'
+              $ref: '#/components/schemas/TokenRefreshRequest'
             examples:
               Request:
                 value: {}
           application/x-www-form-urlencoded:
             schema:
-              $ref: '#/components/schemas/TokenRefresh'
+              $ref: '#/components/schemas/TokenRefreshRequest'
           multipart/form-data:
             schema:
-              $ref: '#/components/schemas/TokenRefresh'
-        required: true
+              $ref: '#/components/schemas/TokenRefreshRequest'
       security:
       - {}
       responses:
@@ -1069,7 +1506,37 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TokenRefresh'
+                $ref: '#/components/schemas/TokenRefreshResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
   /api/v1/account/username-available/:
     get:
@@ -1101,12 +1568,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/UsernameAvailableResponse'
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Get a new challenge token; each one works once.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/verify-email/:
     post:
       operationId: account_verify_email_create
@@ -1148,6 +1627,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The link is invalid or expired. Ask for a new one.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/wishlist/:
     get:
       operationId: account_wishlist_list
@@ -1166,6 +1669,18 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/WishlistItem'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
     post:
       operationId: account_wishlist_create
@@ -1199,6 +1714,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/WishlistAdd'
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/account/wishlist/{id}/:
     delete:
       operationId: account_wishlist_destroy
@@ -1218,6 +1763,30 @@ paths:
       responses:
         '204':
           description: No response body
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/health/:
     get:
       operationId: admin_health_retrieve
@@ -1315,6 +1884,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Your role or key scope does not allow this; see `error`.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/inventory/adjustments/:
     post:
       operationId: admin_inventory_adjustments_create
@@ -1391,18 +1966,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Your role or key scope does not allow this; see `error`.
-        '409':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-          description: That Idempotency-Key was used for a different request.
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No such product or variant.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: That Idempotency-Key was used for a different request.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/keys/:
     get:
       operationId: admin_keys_list
@@ -1452,6 +2033,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Only staff can manage API keys.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     post:
       operationId: admin_keys_create
       description: Creates a key for yourself with scopes your roles allow, using
@@ -1531,6 +2118,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Only staff can manage API keys.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/keys/{id}/revoke/:
     post:
       operationId: admin_keys_revoke_create
@@ -1590,6 +2189,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No such key you can see.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/orders/:
     get:
       operationId: admin_orders_retrieve
@@ -1762,6 +2373,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Your role or key scope does not allow this; see `error`.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/orders/{order_id}/:
     get:
       operationId: admin_orders_retrieve_2
@@ -1849,6 +2466,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No such order.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/orders/{order_id}/cancel/:
     post:
       operationId: admin_orders_cancel_create
@@ -1922,6 +2545,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Money is held, the order has moved on, or the Idempotency-Key
             was used for another request; see `error`.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/orders/{order_id}/fulfill/:
     post:
       operationId: admin_orders_fulfill_create
@@ -2011,6 +2640,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Not the next step, not ready to advance, or the Idempotency-Key
             was used for another request; see `error`.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/orders/{order_id}/refund/:
     post:
       operationId: admin_orders_refund_create
@@ -2122,6 +2757,12 @@ paths:
           description: Refused, over an API key's 24-hour limit, in progress or unresolved;
             see `error`. Do not switch to a new Idempotency-Key while a refund may
             be pending; other refunds on the order can be refused until it is resolved.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '502':
           content:
             application/json:
@@ -2224,6 +2865,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: That Idempotency-Key was used for a different request.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/admin/products/bulk-stock/:
     post:
       operationId: admin_products_bulk_stock_create
@@ -2334,6 +2981,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: That Idempotency-Key was used for a different request.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/schema/:
     get:
       operationId: schema_retrieve
@@ -2477,6 +3130,18 @@ paths:
                 type: object
                 additionalProperties: {}
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/cart/:
     get:
       operationId: store_cart_retrieve
@@ -2531,6 +3196,18 @@ paths:
                     coupon_code: null
                     created_at: '2026-01-15T10:30:00Z'
                     updated_at: '2026-01-15T10:30:00Z'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
     post:
       operationId: store_cart_create
@@ -2611,12 +3288,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Check quantity, stock and variant; `error` says which.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: That product is not on sale.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/cart/{item_id}/:
     patch:
       operationId: store_cart_partial_update
@@ -2699,12 +3400,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Check quantity, stock and variant; `error` says which.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The cart or line is gone. Reload the cart.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     delete:
       operationId: store_cart_destroy
       description: Deletes one line and returns the updated cart, not an empty 204.
@@ -2764,12 +3489,36 @@ paths:
                     created_at: '2026-01-15T10:30:00Z'
                     updated_at: '2026-01-15T10:30:00Z'
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The cart or line is gone. Reload the cart.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/cart/coupon/:
     post:
       operationId: store_cart_coupon_create
@@ -2847,12 +3596,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The coupon cannot be used; show `error`.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No cart yet.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     delete:
       operationId: store_cart_coupon_destroy
       description: Detaches any coupon from the cart and returns the cart.
@@ -2906,12 +3679,36 @@ paths:
                     created_at: '2026-01-15T10:30:00Z'
                     updated_at: '2026-01-15T10:30:00Z'
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No cart yet.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/:
     get:
       operationId: store_orders_retrieve
@@ -3101,6 +3898,12 @@ paths:
                 type: string
                 format: binary
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
@@ -3113,6 +3916,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No credit note yet; `error` says why.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/{order_id}/invoice/:
     get:
       operationId: store_orders_invoice_retrieve
@@ -3138,6 +3947,12 @@ paths:
                 type: string
                 format: binary
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
@@ -3150,6 +3965,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No invoice yet; `error` says why.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/{order_id}/refund-request/:
     post:
       operationId: store_orders_refund_request_create
@@ -3203,6 +4024,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a valid access token.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
@@ -3262,12 +4089,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The coupon cannot be used; show `error`.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No cart yet.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/checkout/:
     post:
       operationId: store_orders_checkout_create
@@ -3382,6 +4233,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Fix the input or cart; `error` says what is wrong.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
@@ -3393,8 +4256,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-          description: Reload the cart and confirm again. For `idempotency_key_conflict`,
+          description: Reload the cart and confirm again. For `idempotency_key_reused`,
             send a new key.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '503':
           content:
             application/json:
@@ -3468,6 +4337,12 @@ paths:
                     delivered_at: null
                     cancelled_at: null
                     refunded_at: null
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '404':
           content:
@@ -3559,6 +4434,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The code is wrong, used or expired. Request a new one.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
       deprecated: true
   /api/v1/store/orders/guest-claim-account/:
     post:
@@ -3636,12 +4535,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a valid access token.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No order matches. Use guest recovery to get a new token.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
       deprecated: true
   /api/v1/store/orders/guest-recovery/:
     post:
@@ -3674,6 +4585,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GuestClaimRecoveryResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
       deprecated: true
   /api/v1/store/orders/guest/{order_number}/:
@@ -3748,6 +4689,12 @@ paths:
                     delivered_at: null
                     cancelled_at: null
                     refunded_at: null
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '404':
           content:
@@ -3839,6 +4786,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The code is wrong, used or expired. Request a new one.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/guest/claim-account/:
     post:
       operationId: store_orders_guest_claim_account_create_2
@@ -3915,12 +4886,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a valid access token.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No order matches. Use guest recovery to get a new token.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/orders/guest/recovery/:
     post:
       operationId: store_orders_guest_recovery_create_2
@@ -3952,6 +4935,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GuestClaimRecoveryResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
   /api/v1/store/orders/payment/:
     post:
@@ -4001,7 +5014,7 @@ paths:
                     order_id: 501
                     razorpay_order_id: order_EXAMPLE123
                     amount: 269820
-                    amount_in_rupees: 2698.2
+                    amount_in_rupees: '2698.20'
                     currency: INR
                     key_id: rzp_test_example
           description: ''
@@ -4011,6 +5024,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: This order cannot be paid online; see `error`.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
@@ -4023,6 +5048,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Retry if the payment is still being created; else see `error`.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '503':
           content:
             application/json:
@@ -4086,6 +5117,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Verification failed or already processed. Reload the order.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
@@ -4098,6 +5141,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Stock or coupon ran out after payment. Do not pay again.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '503':
           content:
             application/json:
@@ -4185,6 +5234,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send a valid access token.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
@@ -4332,6 +5387,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: A filter value is invalid; see `error`.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     post:
       operationId: store_products_create
       description: 'Adds a product with at least one variant. Send JSON, then add
@@ -4427,6 +5500,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: That Idempotency-Key was used for a different request.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/products/{slug}/:
     get:
       operationId: store_products_retrieve_2
@@ -4478,12 +5557,30 @@ paths:
                       weight_grams: 220
                     gallery: []
           description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No such product on sale.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     put:
       operationId: store_products_update
       description: 'Overwrites a product, and `variants` replaces the whole set. Changing
@@ -4596,6 +5693,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: That Idempotency-Key was used for a different request.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     patch:
       operationId: store_products_partial_update
       description: 'Changes only the fields you send, but `variants` replaces the
@@ -4702,6 +5805,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: That Idempotency-Key was used for a different request.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     delete:
       operationId: store_products_destroy
       description: Permanently removes a product; sign in with product write access,
@@ -4732,6 +5841,12 @@ paths:
       responses:
         '204':
           description: No response body
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '401':
           content:
             application/json:
@@ -4756,6 +5871,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The product has stock history, or the Idempotency-Key was reused.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/products/{slug}/restock-notifications/:
     post:
       operationId: store_products_restock_notifications_create
@@ -4818,12 +5939,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Sign in, or send an `email`.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No such product.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
     delete:
       operationId: store_products_restock_notifications_destroy
       description: Turns off the signed-in shopper's alert for this product.
@@ -4851,12 +5990,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Sign in first.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No such product.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/products/inventory/adjustments/:
     post:
       operationId: store_products_inventory_adjustments_create
@@ -4933,18 +6090,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Your role or key scope does not allow this; see `error`.
-        '409':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-          description: That Idempotency-Key was used for a different request.
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: No such product or variant.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: That Idempotency-Key was used for a different request.
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
       deprecated: true
   /api/v1/store/products/restock-unsubscribe/:
     get:
@@ -4959,6 +6122,12 @@ paths:
             text/html:
               schema:
                 type: string
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
     post:
       operationId: store_products_restock_unsubscribe_create
@@ -4991,12 +6160,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/RestockOptOutResponse'
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The link is not valid.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/shipping/estimate/:
     get:
       operationId: store_shipping_estimate_retrieve
@@ -5039,6 +6226,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Send `state` and `pincode`, or we do not deliver there.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/shipping/track/{order_number}/:
     get:
       operationId: store_shipping_track_retrieve
@@ -5068,6 +6261,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ShipmentTrackingResponse'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
         '404':
           content:
@@ -5128,6 +6327,18 @@ paths:
           description: No response body
         '404':
           description: No response body
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/store/shipping/webhooks/shiprocket/:
     post:
       operationId: store_shipping_webhooks_shiprocket_create
@@ -5173,6 +6384,18 @@ paths:
           description: No response body
         '404':
           description: No response body
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/webhooks/razorpay/:
     post:
       operationId: webhooks_razorpay_create
@@ -5231,6 +6454,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Bad signature or malformed event; nothing was applied.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '429':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
         '503':
           content:
             application/json:
@@ -5893,12 +7128,9 @@ components:
           type: integer
           description: Provider amount in the currency's minor units.
         amount_in_rupees:
-          type: number
-          format: double
-          maximum: 100000000
-          minimum: -100000000
-          exclusiveMaximum: true
-          exclusiveMinimum: true
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
         currency:
           type: string
         key_id:
@@ -6193,7 +7425,6 @@ components:
           readOnly: true
         guest_token:
           type: string
-          readOnly: true
         full_name:
           type: string
           maxLength: 150
@@ -6230,6 +7461,7 @@ components:
         coupon:
           type: string
           readOnly: true
+          nullable: true
         discount_amount:
           type: string
           format: decimal
@@ -6243,6 +7475,7 @@ components:
         shipping_method:
           type: string
           readOnly: true
+          nullable: true
         shipping_amount:
           type: string
           format: decimal
@@ -6322,7 +7555,6 @@ components:
       - fulfilment_status
       - full_name
       - guest_email
-      - guest_token
       - id
       - items
       - order_number
@@ -7251,17 +8483,20 @@ components:
       - amount
       - rate
       - tax_kind
-    TokenRefresh:
+    TokenRefreshRequest:
+      type: object
+      properties:
+        refresh:
+          type: string
+    TokenRefreshResponse:
       type: object
       properties:
         access:
           type: string
-          readOnly: true
         refresh:
           type: string
       required:
       - access
-      - refresh
     UidTokenRequest:
       type: object
       properties:

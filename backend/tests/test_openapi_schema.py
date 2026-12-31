@@ -992,7 +992,7 @@ class S12AnnotationContractTests(SimpleTestCase):
     def test_create_payment_amount_is_minor_units_int(self):
         response = self.schemas["CreatePaymentResponse"]
         self.assertEqual(response["properties"]["amount"]["type"], "integer")
-        self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "number")
+        self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "string")
 
     def test_refund_receipt_money_is_published_as_numbers(self):
         receipt = self.schemas["AdminRefundReceipt"]["properties"]

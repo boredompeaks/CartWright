@@ -15,6 +15,7 @@ from common.idempotency import (
     IDEMPOTENCY_KEY_RULE,
     IDEMPOTENCY_KEY_SCHEMA,
     is_valid_idempotency_key,
+    key_required,
 )
 from config.openapi import ERROR_ENVELOPE_REF
 from orders import api_docs
@@ -147,10 +148,7 @@ def create_order(request):
     raw_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
 
     if not raw_key.strip():
-        return Response(
-            {"error": "Idempotency-Key header is required"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        return key_required()
 
     if not is_valid_idempotency_key(raw_key):
         return Response(

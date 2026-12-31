@@ -11,6 +11,8 @@ from rest_framework import status
 from rest_framework.response import Response
 
 from cart.services import locked_cart
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from common.models import AuditEvent
 from products.models import ProductVariant
 
@@ -38,6 +40,14 @@ GUEST_ORDER_EMAILS_SESSION_KEY = "guest_order_emails"
 
 
 GUEST_ORDER_SESSION_LIMIT = 20
+
+
+def key_conflict():
+    return error_response(
+        ErrorCode.IDEMPOTENCY_KEY_REUSED,
+        "idempotency_key_conflict",
+        status.HTTP_409_CONFLICT,
+    )
 
 
 def checkout_response(order, status_code, include_guest_token=False):
@@ -171,10 +181,7 @@ def replay_placed_cod(request, user, owner, idempotency_key, cart, body):
             if not _same_delivery(order, body) or (
                 comparable and str(code or "").lower() != used.lower()
             ):
-                return Response(
-                    {"error": "idempotency_key_conflict"},
-                    status=status.HTTP_409_CONFLICT,
-                )
+                return key_conflict()
         return checkout_response(order, status.HTTP_200_OK)
 
 
@@ -335,10 +342,7 @@ def replay_by_key(
             return order_not_found()
 
         if user is None and not same_purchase(replay, cart_items, coupon, body):
-            return Response(
-                {"error": "idempotency_key_conflict"},
-                status=status.HTTP_409_CONFLICT,
-            )
+            return key_conflict()
 
         logger.info(
             "Checkout idempotency: order %s replayed (Idempotency-Key)",

@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from django.db import connection
 from django.http import JsonResponse
 
+from common.error_codes import ErrorCode
+
 # Global session defaults; a DATABASE_URL -c pair overrides each.
 GLOBAL_SESSION_TIMEOUTS = {
     "statement_timeout": 5000,
@@ -227,21 +229,21 @@ def database_timeout_response(exc, retryable=False):
     if state == SQLSTATE_QUERY_CANCELED:
         status, code, message, retry_after = (
             503,
-            "unavailable",
+            ErrorCode.UNAVAILABLE,
             "The request timed out. Retry shortly.",
             2,
         )
     elif state == SQLSTATE_LOCK_NOT_AVAILABLE and retryable:
         status, code, message, retry_after = (
             503,
-            "unavailable",
+            ErrorCode.BUSY,
             "The payment is still being processed. Retry shortly.",
             2,
         )
     elif state == SQLSTATE_LOCK_NOT_AVAILABLE:
         status, code, message, retry_after = (
             409,
-            "conflict",
+            ErrorCode.BUSY,
             "The resource is busy. Retry shortly.",
             1,
         )

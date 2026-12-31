@@ -9,6 +9,28 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Breaking
 
+**Breaking for API clients: codes and money.** `error` texts, `details` and HTTP
+statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
+
+- Missing `Idempotency-Key`: `validation_error` is now `idempotency_key_required`.
+- Key reused for another request: `conflict` is now `idempotency_key_reused`.
+- Payment still being created: `conflict` is now `request_in_progress`.
+- Lock timeout or deadlock: `conflict`, `unavailable` or `server_error` is now `busy`.
+- Not enough stock: `validation_error` or `conflict` is now `out_of_stock`.
+- Item no longer on sale, at checkout: `validation_error` is now `item_unavailable`.
+- Cart changed during checkout: `conflict` is now `cart_changed`.
+- Coupon refused: `validation_error` or `conflict` is now `coupon_refused`.
+- Address or shipping method not served: `validation_error` is now `shipping_unavailable`.
+- Total above the cash on delivery limit: `validation_error` is now `cod_unavailable`.
+- Payment taken but the order not filled: `conflict` is now `payment_held`.
+- Second factor needed: `validation_error` or `permission_denied` is now `mfa_required`.
+- Wrong or expired MFA code: `validation_error` is now `mfa_code_invalid`.
+- API key refused: `permission_denied` or `not_authenticated` is now `api_key_refused`.
+- `amount_in_rupees`: a number such as `1049.0` is now a string, `"1049.00"`.
+- Schema: `TokenRefresh` is now `TokenRefreshRequest` and `TokenRefreshResponse`.
+
+**Other breaking changes**
+
 - **API keys made in 1.0.0 can no longer issue refunds or delete products.** Their
   other uses keep working until they expire. For refunds, create a key with the
   `refunds.create` scope and its limits, and send `amount`.
@@ -84,6 +106,9 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Fixed
 
+- The API schema now matches the answers: `Order.guest_token` and both `refresh`
+  fields are optional, `Order.coupon` and `shipping_method` are nullable, and the
+  400, 401, 403, 409 and 429 refusals are listed.
 - Marking a cash-on-delivery order delivered by hand now records the cash as
   collected and takes the stock, and an order whose cash is recorded can no
   longer be cancelled.

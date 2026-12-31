@@ -21,6 +21,8 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from config.openapi import ERROR_ENVELOPE_REF
 from orders.checkout.pricing import quote_cod_total
 from orders.serializers import money_string
@@ -131,7 +133,7 @@ class ShippingEstimateView(APIView):
         except ShippingUnavailable as exc:
             # Same refusal checkout gives: a 400 "we cannot deliver", never a
             # zero the storefront would render as free delivery.
-            return Response({"error": str(exc)}, status=400)
+            return error_response(ErrorCode.SHIPPING_UNAVAILABLE, str(exc), 400)
 
         body = {
             "state": region,

@@ -29,6 +29,8 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from common import notifications
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from common.models import AuditEvent
 from common.money import is_exact_minor_units, quantize_money, to_minor_units
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
@@ -46,6 +48,7 @@ from ..access import (
     owns_order,
     resolve_owned_order,
 )
+from ..checkout.coupons import coupon_refusal
 from ..inventory import (
     CouponUsageExceeded,
     StockUnavailable,
@@ -72,6 +75,7 @@ from ..provider import (
 )
 
 # Failed-verify audit trigger and payment-dimension transition gate.
+from ..serializers import money_string
 from ..state import (
     PAYMENT_METHOD_COD,
     TRIGGER_PAYMENT_FAILED,
@@ -397,9 +401,8 @@ def _payable_refusal(order, *, lock_coupon=False):
         else:
             coupon = order.coupon
         if coupon is not None and not coupon_capture_eligible(coupon, order):
-            return Response(
-                {"error": "The coupon is no longer valid"},
-                status=status.HTTP_409_CONFLICT,
+            return coupon_refusal(
+                "The coupon is no longer valid", status.HTTP_409_CONFLICT
             )
     if not is_exact_minor_units(order.total_amount, order.currency):
         return Response(
@@ -461,9 +464,10 @@ def _finalize_mint(
                         and locked.status == "pending"
                     ):
                         return locked.razorpay_order_id
-                    return Response(
-                        {"error": "Payment intent creation was superseded; retry"},
-                        status=status.HTTP_409_CONFLICT,
+                    return error_response(
+                        ErrorCode.REQUEST_IN_PROGRESS,
+                        "Payment intent creation was superseded; retry",
+                        status.HTTP_409_CONFLICT,
                     )
                 voided = locked.status != "pending"
                 locked.razorpay_order_id = gateway_id
@@ -693,9 +697,7 @@ _CREATE_PAYMENT_RESPONSE = inline_serializer(
         "amount": serializers.IntegerField(
             help_text="Provider amount in the currency's minor units."
         ),
-        "amount_in_rupees": serializers.DecimalField(
-            max_digits=10, decimal_places=2, coerce_to_string=False
-        ),
+        "amount_in_rupees": serializers.DecimalField(max_digits=10, decimal_places=2),
         "currency": serializers.CharField(),
         "key_id": serializers.CharField(allow_null=True),
     },
@@ -815,9 +817,10 @@ def create_payment(request):
             continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return Response(
-                {"error": "Payment intent is being created; retry shortly"},
-                status=status.HTTP_409_CONFLICT,
+            return error_response(
+                ErrorCode.REQUEST_IN_PROGRESS,
+                "Payment intent is being created; retry shortly",
+                status.HTTP_409_CONFLICT,
                 headers={"Retry-After": "1"},
             )
         time.sleep(min(delay, remaining))
@@ -828,7 +831,7 @@ def create_payment(request):
             "order_id": order.id,
             "razorpay_order_id": razorpay_order_id,
             "amount": amount,
-            "amount_in_rupees": order.total_amount,
+            "amount_in_rupees": money_string(order.total_amount, order.currency),
             "currency": order.currency,
             "key_id": settings.RAZORPAY_KEY_ID,
         }
@@ -1281,9 +1284,10 @@ def verify_payment(request):
                 source="verify_stock",
             )
 
-            return Response(
-                {"error": "An item is no longer available in the requested quantity"},
-                status=status.HTTP_409_CONFLICT,
+            return error_response(
+                ErrorCode.PAYMENT_HELD,
+                "An item is no longer available in the requested quantity",
+                status.HTTP_409_CONFLICT,
             )
         except CouponUsageExceeded as exceeded:
             # The pre-check above holds this same coupon row lock across the
@@ -1317,9 +1321,10 @@ def verify_payment(request):
                 source="verify_coupon",
             )
 
-            return Response(
-                {"error": "The coupon is no longer valid"},
-                status=status.HTTP_409_CONFLICT,
+            return error_response(
+                ErrorCode.PAYMENT_HELD,
+                "The coupon is no longer valid",
+                status.HTTP_409_CONFLICT,
             )
 
         # Coupon usage is not incremented here: ``commit_order_sale`` already

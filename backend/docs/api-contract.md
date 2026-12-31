@@ -50,13 +50,52 @@ not merely an in-process payload: the DRF exception handler (wired as
 `REST_FRAMEWORK["EXCEPTION_HANDLER"]`) envelops every DRF exception before
 rendering, and the error-envelope middleware rewrites the ad-hoc
 `Response({"error": ...})` bodies that raise no exception — one shape, two
-producers, and an already-enveloped body passes through untouched. `code` is
-the status-family label (`validation_error`, `not_authenticated`,
-`permission_denied`, `not_found`, `method_not_allowed`, `conflict`,
-`throttled`; 5xx responses carry `server_error`). The provider webhook's
-  refusal bodies are the one exception in kind: it is a server-to-server
-  endpoint, but its `{"error": ...}` bodies go through the same middleware,
-  so the envelope is uniform there too.
+producers, and an already-enveloped body passes through untouched. The provider
+webhook's refusal bodies go through the same middleware, so the envelope is
+uniform there too.
+
+### Error codes
+
+Branch on `code`, never on the `error` text. Codes are never renamed; new ones
+may appear, so treat an unknown one by its HTTP status. The list in the source is
+`common/error_codes.py`.
+
+"Same key" means send the request again with the same `Idempotency-Key` and body.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `idempotency_key_required` | The request needs an `Idempotency-Key` | Fix the input |
+| `idempotency_key_reused` | The key was already used for a different request | Fix the input: new key |
+| `request_in_progress` | This action is still being processed | Same key, shortly |
+| `busy` | Lock timeout or deadlock; try again | Same key, after `Retry-After` |
+| `refund_pending` | An earlier refund or refund request is still open | Ask a person |
+| `refund_failed` | The gateway refused the refund; no money moved | Same key, or a new one |
+| `refund_unclear` | The gateway outcome is unknown | Same key; then ask a person |
+| `refund_over_balance` | More than is left to refund | Fix the input |
+| `refund_attempt_closed` | That attempt is closed; no money moved | Fix the input: new key |
+| `out_of_stock` | Not enough stock | Fix the input: lower the quantity |
+| `item_unavailable` | An item is no longer on sale | Fix the input: remove it |
+| `total_changed` | The price changed; `details.total` is the new total | Fix the input: confirm it |
+| `cart_changed` | The cart changed during checkout | Reload the cart, then retry |
+| `coupon_refused` | The coupon cannot be used | Fix the input: change the coupon |
+| `shipping_unavailable` | The address or shipping method is not served | Fix the input |
+| `cod_unavailable` | Cash on delivery is not offered for this order | Fix the input: pay online |
+| `payment_held` | Payment was taken but the order was not filled | Ask a person; do not pay again |
+| `mfa_required` | A second factor is needed | Fix the input: follow `error` |
+| `mfa_code_invalid` | The code is wrong or expired | Fix the input: new code |
+| `api_key_refused` | This key may not do this | Ask a person |
+| `api_key_limit` | Over the key's refund limits | Ask a person |
+| `throttled` | Rate limited | Retry after `Retry-After` |
+| `overloaded` | The server shed the request | Same key, after `Retry-After` |
+| `validation_error` | Invalid input | Fix the input |
+| `not_authenticated` | No valid credential | Sign in |
+| `permission_denied` | Not allowed | Ask a person |
+| `not_found` | No such thing for this caller | Fix the input |
+| `method_not_allowed` | Wrong HTTP method | Fix the input |
+| `conflict` | The current state does not allow it | Read `error`, then reload |
+| `unavailable` | Temporarily unavailable | Same key, later |
+| `server_error` | The server failed | Same key; then ask a person |
+| `error` | Any other refusal | Read `error` |
 
 Admin and catalogue routes that accept a staff API key, with the
 scopes and `Idempotency-Key` rules, are in [`api-keys.md`](api-keys.md), and so

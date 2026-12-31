@@ -955,7 +955,7 @@ class GuestCheckoutRaceTests(TransactionTestCase):
             loser_body,
             {
                 "error": "idempotency_key_conflict",
-                "code": "conflict",
+                "code": "idempotency_key_reused",
                 "details": {},
             },
         )

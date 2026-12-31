@@ -312,7 +312,7 @@ class ApplyCouponTests(OrderTestBase):
                     res.data,
                     {
                         "error": "Invalid coupon code",
-                        "code": "validation_error",
+                        "code": "coupon_refused",
                         "details": {},
                     },
                 )
@@ -961,7 +961,7 @@ class CreatePaymentTests(OrderTestBase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_TEST001")
         self.assertEqual(res.data["amount"], 100000)
-        self.assertEqual(res.data["amount_in_rupees"], Decimal("1000.00"))
+        self.assertEqual(res.data["amount_in_rupees"], "1000.00")
         self.assertEqual(res.data["currency"], "INR")
         self.assertEqual(
             res.data["key_id"], TEST_RAZORPAY_KEY_ID
@@ -4887,7 +4887,7 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(
             res.content,
             b'{"error":"An item is no longer available in the requested quantity",'
-            b'"code":"conflict","details":{}}',
+            b'"code":"payment_held","details":{}}',
         )
         event = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.PAYMENT_STOCK_CONFLICT

@@ -22,6 +22,8 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
 from .dry_run import is_dry_run
+from .error_codes import ErrorCode
+from .errors import error_response
 from .locking import lock_user
 from .models import IdempotencyRecord
 from .parsers import is_non_object_body
@@ -90,8 +92,16 @@ def _fingerprint(request):
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _error(message, code):
-    return Response({"error": message}, status=code)
+def key_required():
+    return error_response(
+        ErrorCode.IDEMPOTENCY_KEY_REQUIRED,
+        f"{IDEMPOTENCY_KEY_HEADER} header is required",
+        status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _bad_request(message):
+    return Response({"error": message}, status=status.HTTP_400_BAD_REQUEST)
 
 
 def idempotent_write(view):
@@ -109,18 +119,13 @@ def idempotent_write(view):
         if key is None:
             if not getattr(request.auth, "requires_idempotency_key", False):
                 return view(request, *args, **kwargs)
-            return _error(
-                f"{IDEMPOTENCY_KEY_HEADER} header is required",
-                status.HTTP_400_BAD_REQUEST,
-            )
+            return key_required()
         if not is_valid_idempotency_key(key):
-            return _error(IDEMPOTENCY_KEY_INVALID, status.HTTP_400_BAD_REQUEST)
+            return _bad_request(IDEMPOTENCY_KEY_INVALID)
         # Every non-object body parses to the same placeholder, so two
         # different ones could not be told apart under one key.
         if is_non_object_body(request.data):
-            return _error(
-                "The request body must be a JSON object", status.HTTP_400_BAD_REQUEST
-            )
+            return _bad_request("The request body must be a JSON object")
         fingerprint = _fingerprint(request)
         with transaction.atomic():
             # The record's user FK locks this row at COMMIT, and User is outermost.
@@ -133,7 +138,8 @@ def idempotent_write(view):
             except IntegrityError:
                 record = IdempotencyRecord.objects.get(user=request.user, key=key)
                 if record.fingerprint != fingerprint:
-                    return _error(
+                    return error_response(
+                        ErrorCode.IDEMPOTENCY_KEY_REUSED,
                         f"{IDEMPOTENCY_KEY_HEADER} was already used for a "
                         "different request",
                         status.HTTP_409_CONFLICT,

@@ -13,8 +13,9 @@ from functools import wraps
 
 from django.db import OperationalError
 from rest_framework import status
-from rest_framework.response import Response
 
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from common.metrics import record_deadlock_retry, record_retry_exhausted
 
 # Historical channel, kept on purpose: this block moved out of
@@ -113,13 +114,10 @@ def map_deadlock_exhaustion(view):
             )
             # The standard envelope, not an ad-hoc body: ERROR_ENVELOPE_STRICT
             # must accept this 503 rather than turn it into a 500.
-            return Response(
-                {
-                    "error": "The store is busy; retry shortly",
-                    "code": "server_error",
-                    "details": {},
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            return error_response(
+                ErrorCode.BUSY,
+                "The store is busy; retry shortly",
+                status.HTTP_503_SERVICE_UNAVAILABLE,
                 headers={"Retry-After": "1"},
             )
 

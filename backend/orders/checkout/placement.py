@@ -13,6 +13,8 @@ from rest_framework.response import Response
 from cart.models import CartItem
 from cart.services import claim_cart_lines, locked_cart
 from common import notifications
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from common.money import quantize_money
 from shipping.pricing import (
     ShippingUnavailable,
@@ -40,7 +42,7 @@ from .cart_lines import (
     resolve_checkout_cart,
     scan_cart_lines,
 )
-from .coupons import reserve_coupon, resolve_checkout_coupon
+from .coupons import coupon_refusal, reserve_coupon, resolve_checkout_coupon
 from .errors import (
     COUPON_LIMIT_MESSAGE,
     CodDisabled,
@@ -66,6 +68,7 @@ from .replay import (
     collapse_onto_duplicate,
     find_duplicate_pending_order,
     guest_replay_refused,
+    key_conflict,
     remember_guest_order,
     replay_by_key,
     replay_placed_cod,
@@ -192,9 +195,10 @@ def place_order(request, idempotency_key, _stale_retried=False):
     if replay is not None:
         return replay
     if _stale_retried:
-        return Response(
-            {"error": "Cart changed while placing the order; retry"},
-            status=status.HTTP_409_CONFLICT,
+        return error_response(
+            ErrorCode.CART_CHANGED,
+            "Cart changed while placing the order; retry",
+            status.HTTP_409_CONFLICT,
         )
     # Reprice the cart as it is now. One retry, then the 409.
     return place_order(request, idempotency_key, _stale_retried=True)
@@ -271,7 +275,7 @@ def _create_order_atomically(attempt, cart, _race_retried=False):
             return winner_response
         if not _race_retried:
             return _create_order_atomically(attempt, cart, _race_retried=True)
-        return _key_conflict()
+        return key_conflict()
     except _PLACEMENT_REFUSALS as exc:
         return _refusal_response(exc)
 
@@ -472,13 +476,6 @@ def _write_order(attempt, cart, shipping, tax_quote):
     return order
 
 
-def _key_conflict():
-    return Response(
-        {"error": "idempotency_key_conflict"},
-        status=status.HTTP_409_CONFLICT,
-    )
-
-
 def _answer_lost_key_race(attempt, cart):
     """Collapse onto the committed winner of a key-bind race (#82), never a 500.
 
@@ -497,7 +494,7 @@ def _answer_lost_key_race(attempt, cart):
         attempt.user is None
         and not same_purchase(winner, attempt.cart_items, attempt.coupon, attempt.body)
     ):
-        return _key_conflict()
+        return key_conflict()
     logger.info(
         "Checkout idempotency: order %s replayed (Idempotency-Key race)",
         winner.id,
@@ -507,42 +504,34 @@ def _answer_lost_key_race(attempt, cart):
 
 def _refusal_response(exc):
     if isinstance(exc, CodDisabled):
-        return Response(
-            {
-                "error": "Cash on delivery is not available",
-                "code": "cod_unavailable",
-                "details": {},
-            },
-            status=status.HTTP_400_BAD_REQUEST,
+        return error_response(
+            ErrorCode.COD_UNAVAILABLE,
+            "Cash on delivery is not available",
+            status.HTTP_400_BAD_REQUEST,
         )
     if isinstance(exc, CodTotalOverCap):
         cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
-        return Response(
-            {
-                "error": (
-                    "Cash on delivery is not available for orders above "
-                    f"{money_string(cap)}"
-                )
-            },
-            status=status.HTTP_400_BAD_REQUEST,
+        return error_response(
+            ErrorCode.COD_UNAVAILABLE,
+            f"Cash on delivery is not available for orders above {money_string(cap)}",
+            status.HTTP_400_BAD_REQUEST,
         )
-    # Full envelope: the handler would label it "conflict".
     if isinstance(exc, TotalChanged):
-        return Response(
-            {
-                "error": "The order total has changed. Review it and confirm again.",
-                "code": "total_changed",
-                "details": {
-                    "total": money_string(exc.total),
-                    "currency": settings.DEFAULT_CURRENCY,
-                },
+        return error_response(
+            ErrorCode.TOTAL_CHANGED,
+            "The order total has changed. Review it and confirm again.",
+            status.HTTP_409_CONFLICT,
+            details={
+                "total": money_string(exc.total),
+                "currency": settings.DEFAULT_CURRENCY,
             },
-            status=status.HTTP_409_CONFLICT,
         )
     # A 400 with the reason: never a 500, never silent free shipping.
     if isinstance(exc, ShippingUnavailable):
-        return Response(
-            {"error": exc.public_message}, status=status.HTTP_400_BAD_REQUEST
+        return error_response(
+            ErrorCode.SHIPPING_UNAVAILABLE,
+            exc.public_message,
+            status.HTTP_400_BAD_REQUEST,
         )
     if isinstance(exc, UnknownRegion):
         message = "Enter a recognised state or union territory."
@@ -557,14 +546,13 @@ def _refusal_response(exc):
             exc.requested,
             exc.available,
         )
-        return Response(
-            {"error": "An item is no longer available in the requested quantity"},
-            status=status.HTTP_409_CONFLICT,
+        return error_response(
+            ErrorCode.OUT_OF_STOCK,
+            "An item is no longer available in the requested quantity",
+            status.HTTP_409_CONFLICT,
         )
     if isinstance(exc, CouponUsageUnavailable):
-        return Response(
-            {"error": COUPON_LIMIT_MESSAGE}, status=status.HTTP_400_BAD_REQUEST
-        )
+        return coupon_refusal(COUPON_LIMIT_MESSAGE)
     # Tax: refuse, never charge zero.
     logger.warning("Checkout refused: tax could not be priced: %s", exc)
     return Response(

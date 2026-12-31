@@ -24,7 +24,7 @@ REST_FRAMEWORK = {
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
     # The schema class drf-spectacular registers; without it the generator
     # behind /api/v1/schema/ falls back to DRF's empty default schema.
-    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_SCHEMA_CLASS": "config.openapi.EnvelopeAutoSchema",
     # ObjectJSONParser is DRF's JSONParser plus the #72 central guard: a
     # non-object JSON body on a write reads as {} for every endpoint,
     # guarded or not. Form/multipart keep DRF's parsers untouched.
@@ -152,10 +152,10 @@ SPECTACULAR_SETTINGS = {
         "other operations ignore it. Use a new value for each action, and "
         "reuse it only to retry that action.\n\n"
         "**Errors** are `{error, code, details}`; carrier webhooks answer with "
-        "no body.\n\n"
-        "**Money** is usually a decimal string. Refund responses and "
-        "`amount_in_rupees` are JSON numbers, and the payment `amount` and "
-        "gateway events use minor units."
+        "no body. Branch on `code`, never on the `error` text, and treat an "
+        "unknown `code` by its HTTP status.\n\n"
+        "**Money** is a decimal string. The payment `amount` and gateway events "
+        "use minor units."
     ),
     "TAGS": TAGS,
     "VERSION": _repo_version(),
