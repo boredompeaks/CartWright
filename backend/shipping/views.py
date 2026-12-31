@@ -133,7 +133,9 @@ class ShippingEstimateView(APIView):
         except ShippingUnavailable as exc:
             # Same refusal checkout gives: a 400 "we cannot deliver", never a
             # zero the storefront would render as free delivery.
-            return error_response(ErrorCode.SHIPPING_UNAVAILABLE, str(exc), 400)
+            return error_response(
+                ErrorCode.SHIPPING_UNAVAILABLE, exc.public_message, 400
+            )
 
         body = {
             "state": region,
