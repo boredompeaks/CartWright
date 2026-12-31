@@ -9,3 +9,7 @@ def default_currency():
     migrations stay deterministic.
     """
     return settings.DEFAULT_CURRENCY
+
+
+# Migrations record this by its public path, not by the module it sits in.
+default_currency.__module__ = "orders.models"
