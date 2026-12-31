@@ -180,7 +180,7 @@ class KeyAuthorityTests(ApiTestCase):
                 with self.subTest(path):
                     response = client.get(path)
                     self.assertEqual(response.status_code, 401)
-                    self.assertEqual(response.json()["code"], "not_authenticated")
+                    self.assertEqual(response.json()["code"], "api_key_refused")
         self.assertNotEqual(self.client.get(public).status_code, 401)
 
     def test_a_key_does_not_make_keys(self):

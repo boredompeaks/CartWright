@@ -6,6 +6,8 @@ from rest_framework import status
 from rest_framework.response import Response
 
 from cart.services import resolve_cart
+from common.error_codes import ErrorCode
+from common.errors import error_response
 
 
 def resolve_checkout_cart(request):
@@ -208,14 +210,15 @@ def cart_line_rejection(delisted, unavailable, shape_rejection=None):
             action = "Remove the item from the cart to continue."
         else:
             action = "Remove these items from the cart to continue."
-        return Response(
-            {
-                "error": f"No longer available for purchase: {names}. {action}",
+        return error_response(
+            ErrorCode.ITEM_UNAVAILABLE,
+            f"No longer available for purchase: {names}. {action}",
+            status.HTTP_400_BAD_REQUEST,
+            details={
                 "products": [
                     {"id": product.id, "name": product.name} for product in delisted
-                ],
+                ]
             },
-            status=status.HTTP_400_BAD_REQUEST,
         )
 
     if unavailable:
@@ -230,12 +233,11 @@ def cart_line_rejection(delisted, unavailable, shape_rejection=None):
         else:
             action = "Reduce the quantity or remove these items to continue."
 
-        return Response(
-            {
-                "error": f"Not enough stock for {details}. {action}",
-                "products": unavailable,
-            },
-            status=status.HTTP_400_BAD_REQUEST,
+        return error_response(
+            ErrorCode.OUT_OF_STOCK,
+            f"Not enough stock for {details}. {action}",
+            status.HTTP_400_BAD_REQUEST,
+            details={"products": unavailable},
         )
 
     return None

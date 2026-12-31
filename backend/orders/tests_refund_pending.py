@@ -10,6 +10,7 @@ from django.test import override_settings, tag
 from django.utils import timezone
 from razorpay.errors import BadRequestError, ServerError
 
+from common.error_codes import ErrorCode
 from common.models import AuditEvent
 from common.notifications import drain_notifications
 from orders.held_auto_refund import reconcile_held_capture_refunds
@@ -175,8 +176,9 @@ class CreateAnswerTests(PendingRefundBase):
             self.refund()
 
         self.assert_failed_and_freed(Refund.objects.get(order=self.order))
-        with self.assertRaisesMessage(RefundRefused, "new Idempotency-Key"):
+        with self.assertRaisesMessage(RefundRefused, "new Idempotency-Key") as caught:
             self.refund()
+        self.assertEqual(caught.exception.cause, ErrorCode.REFUND_ATTEMPT_CLOSED)
         self.assertEqual(self.gateway.refund.create.call_count, 1)
 
     def test_a_pending_refund_cannot_be_paid_twice_or_sent_again(self):
@@ -566,6 +568,7 @@ class StaffAndCustomerSurfaceTests(PendingRefundBase):
         for response in (first, retried):
             self.assertEqual(response.status_code, 409, response.data)
             self.assertIn("no money moved", response.data["error"])
+            self.assertEqual(response.data["code"], "refund_attempt_closed")
 
     def test_a_return_is_approved_and_linked_while_the_money_is_on_its_way(self):
         returned = ReturnRequest.objects.create(order=self.order, reason_code="damaged")

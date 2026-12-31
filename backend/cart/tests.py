@@ -390,7 +390,7 @@ class CartCouponStateTests(ApiTestCase):
                     res.data,
                     {
                         "error": "Invalid coupon code",
-                        "code": "validation_error",
+                        "code": "coupon_refused",
                         "details": {},
                     },
                 )

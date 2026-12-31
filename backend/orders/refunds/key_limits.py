@@ -7,6 +7,7 @@ from django.db.models import Q, Sum
 from django.utils import timezone
 
 from accounts.models import ApiKey
+from common.error_codes import ErrorCode
 
 from ..models import Refund
 from .errors import RefundKeyLimit, RefundRefused
@@ -31,7 +32,9 @@ def lock_acting_key(request, amount):
     key = ApiKey.objects.select_for_update(no_key=True).filter(pk=acting.pk).first()
     if key is None or key.revoked_at is not None:
         raise RefundRefused(
-            "This API key was revoked: create a new one", code="conflict"
+            "This API key was revoked: create a new one",
+            code="conflict",
+            cause=ErrorCode.API_KEY_REFUSED,
         )
     return key
 

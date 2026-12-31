@@ -226,7 +226,7 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
             res.data,
             {
                 "error": "The store is busy; retry shortly",
-                "code": "server_error",
+                "code": "busy",
                 "details": {},
             },
         )

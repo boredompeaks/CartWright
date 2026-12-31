@@ -4,8 +4,9 @@ from decimal import Decimal
 
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.response import Response
 
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from common.money import quantize_money
 
 from ..inventory import coupon_committed_uses, valid_coupon_hold_count
@@ -27,6 +28,10 @@ def checkout_coupon_code(body, cart):
     return coupon_code
 
 
+def coupon_refusal(message, status_code=status.HTTP_400_BAD_REQUEST, **details):
+    return error_response(ErrorCode.COUPON_REFUSED, message, status_code, details)
+
+
 def _load_checkout_coupon(coupon_code, subtotal_amount):
     try:
         coupon = Coupon.objects.get(code__iexact=coupon_code)
@@ -35,19 +40,14 @@ def _load_checkout_coupon(coupon_code, subtotal_amount):
         return (
             None,
             Decimal("0.00"),
-            Response(
-                {"error": "Invalid coupon code"}, status=status.HTTP_400_BAD_REQUEST
-            ),
+            coupon_refusal("Invalid coupon code"),
         )
 
     if not coupon.active:
         return (
             None,
             Decimal("0.00"),
-            Response(
-                {"error": "This coupon is inactive"},
-                status=status.HTTP_400_BAD_REQUEST,
-            ),
+            coupon_refusal("This coupon is inactive"),
         )
 
     now = timezone.now()
@@ -56,43 +56,31 @@ def _load_checkout_coupon(coupon_code, subtotal_amount):
         return (
             None,
             Decimal("0.00"),
-            Response(
-                {"error": "This coupon is not active yet"},
-                status=status.HTTP_400_BAD_REQUEST,
-            ),
+            coupon_refusal("This coupon is not active yet"),
         )
 
     if now > coupon.valid_until:
         return (
             None,
             Decimal("0.00"),
-            Response(
-                {"error": "This coupon has expired"},
-                status=status.HTTP_400_BAD_REQUEST,
-            ),
+            coupon_refusal("This coupon has expired"),
         )
 
     if coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit:
         return (
             None,
             Decimal("0.00"),
-            Response(
-                {"error": COUPON_LIMIT_MESSAGE},
-                status=status.HTTP_400_BAD_REQUEST,
-            ),
+            coupon_refusal(COUPON_LIMIT_MESSAGE),
         )
 
     if subtotal_amount < coupon.minimum_order_amount:
         return (
             None,
             Decimal("0.00"),
-            Response(
-                {
-                    "error": "Minimum order amount is required",
-                    # A string: DRF's encoder would turn a bare Decimal into the float 5000.0.
-                    "minimum_order_amount": money_string(coupon.minimum_order_amount),
-                },
-                status=status.HTTP_400_BAD_REQUEST,
+            coupon_refusal(
+                "Minimum order amount is required",
+                # A string: DRF's encoder would turn a bare Decimal into the float 5000.0.
+                minimum_order_amount=money_string(coupon.minimum_order_amount),
             ),
         )
 
@@ -141,9 +129,7 @@ def reserve_coupon(coupon, order):
 
 
 def _uniform_coupon_rejection():
-    return Response(
-        {"error": "Invalid coupon code"}, status=status.HTTP_400_BAD_REQUEST
-    )
+    return coupon_refusal("Invalid coupon code")
 
 
 def validate_redeemable_coupon(code, cart):

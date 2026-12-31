@@ -15,9 +15,12 @@ import logging
 from django.conf import settings
 from django.db import DataError
 from django.urls import Resolver404, resolve
-from rest_framework.exceptions import ParseError
+from rest_framework.exceptions import APIException, ErrorDetail, ParseError
+from rest_framework.response import Response
 from rest_framework.utils.encoders import JSONEncoder
 from rest_framework.views import exception_handler as drf_exception_handler
+
+from .error_codes import ErrorCode
 
 logger = logging.getLogger(__name__)
 
@@ -27,17 +30,42 @@ class NonEnvelopeErrorResponse(RuntimeError):
     have to rewrite. Raised instead of rewriting so the site gets fixed."""
 
 
-# Status-family labels, not causes: clients can branch without parsing text.
-_STATUS_CODE_LABELS = {
-    400: "validation_error",
-    401: "not_authenticated",
-    403: "permission_denied",
-    404: "not_found",
-    405: "method_not_allowed",
-    409: "conflict",
-    429: "throttled",
-    503: "unavailable",
+# The fallback when a refusal names no cause of its own.
+_STATUS_CODES = {
+    400: ErrorCode.VALIDATION_ERROR,
+    401: ErrorCode.NOT_AUTHENTICATED,
+    403: ErrorCode.PERMISSION_DENIED,
+    404: ErrorCode.NOT_FOUND,
+    405: ErrorCode.METHOD_NOT_ALLOWED,
+    409: ErrorCode.CONFLICT,
+    429: ErrorCode.THROTTLED,
+    503: ErrorCode.UNAVAILABLE,
 }
+
+
+def error_response(code, message, status_code, details=None, headers=None):
+    """An error response that names its cause in ``code``."""
+    return Response(
+        # A plain string: the YAML renderer cannot represent an enum member.
+        {"error": message, "code": str(code), "details": details or {}},
+        status=status_code,
+        headers=headers,
+    )
+
+
+# DRF's own default codes share these names, so they say nothing extra.
+_SPECIFIC_CODES = frozenset(ErrorCode) - frozenset(_STATUS_CODES.values())
+
+
+def _raised_code(detail):
+    """The cause a raised error carries: ``PermissionDenied(text, code=...)``."""
+    if isinstance(detail, ErrorDetail):
+        return detail.code if detail.code in _SPECIFIC_CODES else None
+    if isinstance(detail, dict):
+        detail = list(detail.values())
+    if isinstance(detail, list):
+        return next(filter(None, map(_raised_code, detail)), None)
+    return None
 
 
 def _is_error_payload(body):
@@ -70,11 +98,12 @@ def error_envelope_exception_handler(exc, context):
         return None
     body = response.data
     if isinstance(body, dict) and _is_error_payload(body) and not _is_envelope(body):
-        response.data = _envelope(body, response.status_code)
+        code = _raised_code(exc.detail) if isinstance(exc, APIException) else None
+        response.data = _envelope(body, response.status_code, code)
     return response
 
 
-def _envelope(body, status_code):
+def _envelope(body, status_code, code=None):
     """Wrap one recognised error payload; non-message context moves into
     ``details``."""
     if isinstance(body.get("error"), str):
@@ -88,8 +117,12 @@ def _envelope(body, status_code):
     }
     return {
         "error": message,
-        "code": _STATUS_CODE_LABELS.get(
-            status_code, "server_error" if status_code >= 500 else "error"
+        "code": str(
+            code
+            or _STATUS_CODES.get(
+                status_code,
+                ErrorCode.SERVER_ERROR if status_code >= 500 else ErrorCode.ERROR,
+            )
         ),
         "details": details,
     }

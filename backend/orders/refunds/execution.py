@@ -7,6 +7,7 @@ from django.utils import timezone
 
 import orders.refunds.gateway as gateway
 import orders.refunds.outcome as outcome
+from common.error_codes import ErrorCode
 
 from .._deadlock import with_deadlock_retries
 from ..models import Order, Refund
@@ -90,6 +91,7 @@ def execute_reservation(reservation, request, *, source, on_settled):
             "The refund reservation changed before it was sent; the gateway was not "
             "called. Check the refund, then retry.",
             code="conflict",
+            cause=ErrorCode.REQUEST_IN_PROGRESS,
         )
 
     try:

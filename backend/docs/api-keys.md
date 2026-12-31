@@ -145,7 +145,7 @@ A refusal carries `error` saying which of these it is:
 | 409 | gateway outcome is unknown | Retry in 15 minutes. Otherwise resend the earlier refund's request with its own value. If that cannot settle it, someone with server access runs `manage.py reconcile_refund_attempts` ([held payments](held-payments.md)) |
 | 409 | above what is left for 24 hours | Retry later, or a signed-in person issues it |
 | 409 | no refund limits, or the key was revoked | Create a new key |
-| 409 | different amount or reason | Resend the original, or use a new value for a new refund |
+| 409 | different amount or reason | Resend the original with the same value. A new value is only for a different refund, after reading the order to check the first did not happen |
 | 409 | this refund attempt was closed | If the money is still owed, use a new value |
 | 409 | anything else about the order or an earlier attempt | Read the order first; do not resend blindly |
 
@@ -189,7 +189,8 @@ the attempt failed or its outcome is unknown.
 
 - Resend the same amount and reason to retry or re-read it. A settled refund
   answers `200` "Refund already issued" with current totals.
-- Another amount or reason is a `409`. For a new refund, use a new value.
+- Another amount or reason is a `409`. Use a new value only for a different
+  refund, after reading the order to check the first did not happen.
 - Leaving `amount` out means the amount the value already has, not the remaining
   balance.
 - If a retry finds that the provider had already paid, the refund is recorded

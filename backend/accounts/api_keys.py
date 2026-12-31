@@ -16,6 +16,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from rest_framework.request import Request
 
+from common.error_codes import ErrorCode
 from common.gateway_mode import install_mode
 from common.models import AuditEvent
 from common.money import quantize_money
@@ -47,13 +48,19 @@ LAST_USED_GRANULARITY = timedelta(minutes=10)
 class KeyRefused(Exception):
     """``message`` is written for the person asking and safe to show them."""
 
+    code: ErrorCode | None = None
+
     def __init__(self, message):
         super().__init__(message)
         self.message = message
 
 
 class CodeRefused(KeyRefused):
-    pass
+    code = ErrorCode.MFA_CODE_INVALID
+
+
+class MfaNotSetUp(KeyRefused):
+    code = ErrorCode.MFA_REQUIRED
 
 
 def may_hold_keys(user):
@@ -199,7 +206,7 @@ def create_key_with_code(user, code, name, days=DEFAULT_LIFETIME_DAYS, **grant):
     generation = FactorGeneration.of(user)
     device = TOTPDevice.active_for(user)
     if device is None:
-        raise KeyRefused("Set up multi-factor authentication first.")
+        raise MfaNotSetUp("Set up multi-factor authentication first.")
     if device.consume_code(code) is None:
         raise CodeRefused("That code is not valid. Wait for the next one.")
     return create_key(user, name, days, generation=generation, **grant)

@@ -18,6 +18,8 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
 from cart import api_docs
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from config.openapi import ERROR_ENVELOPE_REF
 from orders._deadlock import map_deadlock_exhaustion, with_deadlock_retries
 from orders.checkout.coupons import validate_redeemable_coupon
@@ -52,6 +54,12 @@ class CartMutationRateThrottle(ScopedRateThrottle):
 def _product_not_found():
     """The one uniform 404: unknown, delisted, foreign or retired all read alike."""
     return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
+
+
+def _not_enough_stock():
+    return error_response(
+        ErrorCode.OUT_OF_STOCK, "Not enough stock", status.HTTP_400_BAD_REQUEST
+    )
 
 
 def _resolve_cart_variant(product, variant_id):
@@ -180,10 +188,7 @@ def _adopt_locked_line(lines, cart_item, product, variant, quantity):
         if locked is not None and locked.quantity + quantity > _cart_available(
             product, variant
         ):
-            return Response(
-                {"error": "Not enough stock"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _not_enough_stock()
         adopted = locked is not None and bool(
             lines.filter(pk=locked.pk, variant__isnull=True).update(
                 variant=variant, quantity=F("quantity") + quantity
@@ -240,10 +245,7 @@ def _merge_locked_line(cart_item, product, variant, explicit_variant, quantity):
         if refusal is not None:
             return refusal
         if locked.quantity + quantity > _cart_available(product, locked_variant):
-            return Response(
-                {"error": "Not enough stock"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _not_enough_stock()
         CartItem.objects.filter(pk=locked.pk).update(quantity=F("quantity") + quantity)
         return _MERGE_APPLIED
 
@@ -277,9 +279,7 @@ def _save_cart_line(cart_item, named_variant, quantity):
 
         # Advisory like the add path: payment's summed re-check is the authority.
         if quantity > _cart_available(product, variant):
-            return Response(
-                {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
-            )
+            return _not_enough_stock()
 
         if line.variant_id not in (None, getattr(variant, "pk", None)):
             release_claims(line.pk)
@@ -410,9 +410,7 @@ def cart_detail(request):
 
         # Advisory only: the summed re-check at payment time is the authority.
         if quantity > _cart_available(product, variant):
-            return Response(
-                {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
-            )
+            return _not_enough_stock()
 
         # The related manager caches ``cart`` on each line for the writers' lock.
         lines = cart.items.filter(product=product)
@@ -420,10 +418,7 @@ def cart_detail(request):
         quantity_applied = False  # Adoption already added the quantity.
         if explicit_variant and cart_item is not None and cart_item.variant_id is None:
             if cart_item.quantity + quantity > _cart_available(product, variant):
-                return Response(
-                    {"error": "Not enough stock"},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+                return _not_enough_stock()
             try:
                 adopted = with_deadlock_retries(
                     _adopt_locked_line,
@@ -460,9 +455,7 @@ def cart_detail(request):
             )
 
             if new_quantity > _cart_available(product, gate_variant):
-                return Response(
-                    {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
-                )
+                return _not_enough_stock()
 
             cart_item.quantity = new_quantity
             if explicit_variant:

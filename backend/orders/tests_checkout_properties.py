@@ -157,4 +157,7 @@ class LineProperties(SimpleTestCase):
         second = cart_line_rejection(list(shuffled), [])
 
         self.assertEqual(first.data, second.data)
-        self.assertEqual([p["id"] for p in first.data["products"]], sorted(ids))
+        self.assertEqual(first.data["code"], "item_unavailable")
+        self.assertEqual(
+            [p["id"] for p in first.data["details"]["products"]], sorted(ids)
+        )

@@ -26,6 +26,7 @@ from accounts.api_keys import (
     visible_keys,
 )
 from accounts.models import ApiKey
+from common.errors import error_response
 from common.roles import KEY_SCOPE_NOTES, KEY_SCOPES
 from config.openapi import ERROR_ENVELOPE_REF
 
@@ -136,9 +137,13 @@ class ApiKeyListView(_StaffKeyView):
         fields = body.validated_data
         try:
             key, secret = create_key_with_code(request.user, **fields)
-        except KeyRefused as refusal:
+        except KeyRefused as refused:
+            if refused.code:
+                return error_response(
+                    refused.code, refused.message, status.HTTP_400_BAD_REQUEST
+                )
             return Response(
-                {"error": refusal.message}, status=status.HTTP_400_BAD_REQUEST
+                {"error": refused.message}, status=status.HTTP_400_BAD_REQUEST
             )
         return Response(
             {"key": secret, "api_key": ApiKeySerializer(key).data},

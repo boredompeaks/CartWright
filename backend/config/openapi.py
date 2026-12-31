@@ -15,9 +15,13 @@ resolution, kept so published operationIds do not change.
 """
 
 from django.core.exceptions import ImproperlyConfigured
+from drf_spectacular.openapi import AutoSchema
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
+from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
+from rest_framework.throttling import ScopedRateThrottle
 
+from common.db_timeouts import is_money_request
 from config.api_docs import RESPONSE_NOTES
 
 # The one wire shape every error takes (common/errors.py), declared as a
@@ -26,6 +30,68 @@ from config.api_docs import RESPONSE_NOTES
 # this ``$ref`` is how annotated operations point at that component instead
 # of restating (and eventually drifting from) the envelope shape.
 ERROR_ENVELOPE_REF = {"$ref": "#/components/schemas/ErrorEnvelope"}
+
+
+class EnvelopeAutoSchema(AutoSchema):
+    """Declare the refusals the framework raises for a view, so no operation has
+    to list them by hand. An operation's own declaration wins."""
+
+    def get_operation(self, path, path_regex, path_prefix, method, registry):
+        operation = super().get_operation(
+            path, path_regex, path_prefix, method, registry
+        )
+        if operation is None:
+            return None
+        responses = operation["responses"]
+        for status_code in self._framework_refusals(path, operation):
+            responses.setdefault(
+                status_code,
+                {
+                    "content": {"application/json": {"schema": ERROR_ENVELOPE_REF}},
+                    "description": "",
+                },
+            )
+        operation["responses"] = dict(sorted(responses.items()))
+        return operation
+
+    def _framework_refusals(self, path, operation):
+        view = self.view
+        authenticators = {type(a).__name__ for a in view.get_authenticators()}
+        takes_keys = "ApiKeyAuthentication" in authenticators
+        writes = self.method not in SAFE_METHODS
+        keyed = any(
+            p["name"] == "Idempotency-Key" for p in operation.get("parameters", [])
+        )
+        if keyed or (writes and "requestBody" in operation):
+            yield "400"
+        if authenticators:
+            yield "401"
+        # Permissions that can refuse a signed-in caller, or the cookie CSRF gate.
+        if any(
+            permission not in (AllowAny, IsAuthenticated)
+            for permission in view.permission_classes
+        ) or (writes and "SessionCartCSRFAuthentication" in authenticators):
+            yield "403"
+        # A lock held by another request, or an idempotency clash.
+        if writes:
+            yield "409"
+        scoped = getattr(view, "throttle_scope", None)
+        if takes_keys or any(
+            scoped or not issubclass(throttle, ScopedRateThrottle)
+            for throttle in view.throttle_classes
+            if throttle.__name__ != "ApiKeyThrottle"
+        ):
+            yield "429"
+        # A lock timeout on a money path is retryable, not a client conflict.
+        if writes and is_money_request(path, self.method):
+            yield "503"
+
+
+def optional_response_fields(result, generator, request, public):
+    """OpenAPI lists every read-only field as required; these are often absent."""
+    for component, field in (("Order", "guest_token"),):
+        result["components"]["schemas"][component]["required"].remove(field)
+    return result
 
 
 def enum_ref_schema(component_name):

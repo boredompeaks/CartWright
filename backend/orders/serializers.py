@@ -146,12 +146,13 @@ class OrderSerializer(serializers.ModelSerializer):
     # task: T-20261120-006
     guest_token = serializers.CharField(read_only=True)
     items = OrderItemSerializer(many=True, read_only=True)
-    coupon = serializers.StringRelatedField(read_only=True)
+    coupon = serializers.StringRelatedField(read_only=True, allow_null=True)
     # The option by its client-facing code, so the storefront never learns a row
     # id; read-only like the money it rides with.
     shipping_method = serializers.SlugRelatedField(
         slug_field="code",
         read_only=True,
+        allow_null=True,
     )
     discount_amount = RowMoneyField()
     total_amount = RowMoneyField()

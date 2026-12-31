@@ -20,6 +20,7 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission
 from rest_framework.settings import api_settings
 
 from common.dry_run import is_dry_run
+from common.error_codes import ErrorCode
 from common.permissions import user_has_capability
 from common.roles import KEY_SCOPES
 from common.throttling import FailureThrottle
@@ -129,7 +130,7 @@ class KeyScopePermission(BasePermission):
         else:
             return True
         record_refusal(key, reason, request)
-        raise PermissionDenied(message)
+        raise PermissionDenied(message, code=ErrorCode.API_KEY_REFUSED)
 
 
 def _takes_keys(view):
@@ -157,7 +158,7 @@ class RefuseStrayApiKeyMiddleware:
         return JsonResponse(
             {
                 "error": "API keys are not accepted here.",
-                "code": "not_authenticated",
+                "code": ErrorCode.API_KEY_REFUSED,
                 "details": {},
             },
             status=401,

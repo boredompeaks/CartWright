@@ -695,7 +695,7 @@ class RefundProviderRefusalTests(ReturnTestCase):
         "error": "The payment gateway refused this refund and no money moved. "
         "Retry with the same Idempotency-Key, amount and reason, or use a new "
         "key for a new refund.",
-        "code": "conflict",
+        "code": "refund_failed",
         "details": {},
     }
 

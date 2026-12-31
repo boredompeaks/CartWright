@@ -651,7 +651,7 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
 
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["payment_status"], "refunded")
-        self.assertEqual(res.data["refundable_remaining"], Decimal("0.00"))
+        self.assertEqual(res.data["refundable_remaining"], "0.00")
         self.assertEqual(
             res.data["refund"]["actor_id"],
             User.objects.get(username="finmgr").id,

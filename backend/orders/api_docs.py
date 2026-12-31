@@ -123,8 +123,9 @@ checkout = operation(
     errors={
         400: "Fix the input or cart; `error` says what is wrong.",
         404: "No cart to check out.",
-        409: "Reload the cart and confirm again. For "
-        "`idempotency_key_conflict`, send a new key.",
+        409: "Reload the cart and confirm again. For `idempotency_key_reused`, "
+        "resend the original body with the same key to get the first answer. Use a "
+        "new key only for a different order, after checking the first was not placed.",
         503: _MAINTENANCE,
     },
 )
@@ -140,7 +141,7 @@ create_payment = operation(
         "order_id": 501,
         "razorpay_order_id": "order_EXAMPLE123",
         "amount": 269820,
-        "amount_in_rupees": 2698.2,
+        "amount_in_rupees": "2698.20",
         "currency": "INR",
         "key_id": "rzp_test_example",
     },
@@ -356,11 +357,11 @@ admin_refund = operation(
         "order_id": 501,
         "status": "confirmed",
         "payment_status": "partially_refunded",
-        "refunded_total": 250.0,
-        "refundable_remaining": 2448.2,
+        "refunded_total": "250.00",
+        "refundable_remaining": "2448.20",
         "refund": {
             "id": 77,
-            "amount": 250.0,
+            "amount": "250.00",
             "kind": "partial",
             "status": "processed",
             "reason": "Damaged item",

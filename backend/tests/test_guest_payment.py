@@ -96,9 +96,9 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         self.assertEqual(intent.status_code, 200, intent.data)
         self.assertEqual(intent.data["order_id"], order.id)
         self.assertEqual(intent.data["amount"], 104900)
-        self.assertEqual(intent.data["amount_in_rupees"], Decimal("1049.00"))
+        self.assertEqual(intent.data["amount_in_rupees"], "1049.00")
         # The wire type the schema publishes.
-        self.assertIsInstance(intent.json()["amount_in_rupees"], float)
+        self.assertEqual(intent.json()["amount_in_rupees"], "1049.00")
         self.assertEqual(intent.data["currency"], "INR")
         self.assertNotIn(token, intent.content.decode())
         self.assertNotIn("guest_token", intent.data)

@@ -50,6 +50,8 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from accounts import api_docs
 from cart.services import merge_session_cart_into_user_cart
 from common import notifications, qr, totp
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from common.models import AuditEvent
 from common.permissions import may_enroll_mfa
 from config.openapi import ERROR_ENVELOPE_REF
@@ -1370,6 +1372,15 @@ def _authorize_enrollment(request):
     return user, None
 
 
+def _wrong_code(message):
+    return error_response(
+        ErrorCode.MFA_CODE_INVALID,
+        "Validation failed.",
+        status.HTTP_400_BAD_REQUEST,
+        details={"code": [message]},
+    )
+
+
 def _refusal(message):
     return Response({"error": message}, status=status.HTTP_403_FORBIDDEN)
 
@@ -1377,9 +1388,7 @@ def _refusal(message):
 def _enrollment_refusal(refused):
     # Fixed text per type: nothing read off an exception reaches the client.
     if isinstance(refused, mfa_enrollment.CodeRefused):
-        return Response(
-            {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-        )
+        return _wrong_code(MFA_CODE_INVALID)
     if isinstance(refused, mfa_enrollment.TokenRefused):
         return _refusal(mfa_enrollment.TOKEN_REFUSED)
     return _refusal(mfa_enrollment.ALREADY_ENROLLED)
@@ -1395,7 +1404,7 @@ def _app_code_refusal(code):
     """A recovery code is not a guess at the app code, so it must not count."""
     if code is None or not RecoveryCode.looks_like(code):
         return None
-    return Response({"code": [MFA_APP_CODE_NEEDED]}, status=status.HTTP_400_BAD_REQUEST)
+    return _wrong_code(MFA_APP_CODE_NEEDED)
 
 
 def _keep_signed_in(request, user):
@@ -1518,9 +1527,7 @@ class MFASetupView(APIView):
             and current.consume_code(_body_value(request, "code"), allow_recovery=True)
             is None
         ):
-            return Response(
-                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-            )
+            return _wrong_code(MFA_CODE_INVALID)
         replacing = current is not None and current.enabled
         try:
             with transaction.atomic():
@@ -1615,9 +1622,7 @@ class MFAConfirmView(APIView):
         if refusal := _app_code_refusal(code):
             return refusal
         if device.consume_code(code) is None:
-            return Response(
-                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-            )
+            return _wrong_code(MFA_CODE_INVALID)
         try:
             # One transaction: a reset cannot slip between the change and the
             # reissued sign-in, and be outlived by it.
@@ -1665,9 +1670,7 @@ class MFADisableView(APIView):
         if refusal := _app_code_refusal(code):
             return refusal
         if device.consume_code(code) is None:
-            return Response(
-                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-            )
+            return _wrong_code(MFA_CODE_INVALID)
         try:
             with transaction.atomic():
                 carry = _keep_signed_in(request, request.user)
@@ -1713,9 +1716,7 @@ class MFARecoveryCodesView(APIView):
         if refusal := _app_code_refusal(code):
             return refusal
         if device.consume_code(code) is None:
-            return Response(
-                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-            )
+            return _wrong_code(MFA_CODE_INVALID)
         try:
             codes = mfa_enrollment.regenerate_recovery_codes(request.user, device)
         except mfa_enrollment.Refused as refused:
@@ -1758,9 +1759,7 @@ class MFATrustDeviceView(APIView):
         if refusal := _app_code_refusal(code):
             return refusal
         if device.consume_code(code) is None:
-            return Response(
-                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-            )
+            return _wrong_code(MFA_CODE_INVALID)
         try:
             with transaction.atomic():
                 _, live = mfa_enrollment.lock_live_device(request.user, device)

@@ -8,6 +8,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from common.error_codes import ErrorCode
 from common.money import is_exact_minor_units, quantize_money
 
 from ..models import Order, Refund
@@ -108,6 +109,7 @@ def matching_amount(order, reservation, amount):
         raise RefundRefused(
             f"Idempotency-Key was used with a different amount. {_NEW_KEY_HINT}",
             code="conflict",
+            cause=ErrorCode.IDEMPOTENCY_KEY_REUSED,
         )
     return explicit_amount
 
@@ -117,6 +119,7 @@ def _refuse_other_reason(reservation, reason):
         raise RefundRefused(
             f"Idempotency-Key was used with a different reason. {_NEW_KEY_HINT}",
             code="conflict",
+            cause=ErrorCode.IDEMPOTENCY_KEY_REUSED,
         )
 
 
@@ -177,6 +180,7 @@ def _resume_pending(
             "later with the same key and body; use a new key only for a new "
             "refund.",
             code="conflict",
+            cause=ErrorCode.REQUEST_IN_PROGRESS,
         )
     return Reservation(
         refund=reservation,
@@ -197,6 +201,7 @@ def _refuse_unresolved_attempts(order, *, exclude_pk):
             "This order has a refund attempt whose gateway outcome is "
             "unknown; reconcile it before refunding again",
             code="conflict",
+            cause=ErrorCode.REFUND_PENDING,
         )
 
 
@@ -204,7 +209,9 @@ def _refundable_balance_or_refuse(order):
     """The balance a new attempt may draw on, or a refusal."""
     remaining = order.refundable_remaining
     if remaining <= Decimal("0.00"):
-        raise RefundRefused("Order has no refundable balance left")
+        raise RefundRefused(
+            "Order has no refundable balance left", cause=ErrorCode.REFUND_OVER_BALANCE
+        )
 
     # [R-10.1] Eligibility is asked of the state machine, not restated here: the
     # current payment status must declare an edge to a refunded status
@@ -254,7 +261,8 @@ def _attempt_amount(order, reservation, amount, explicit_amount, remaining):
     # Retries too: another refund may have consumed money since the failed attempt.
     if amount > remaining:
         raise RefundRefused(
-            f"Refund of {amount} exceeds the refundable balance of {remaining}"
+            f"Refund of {amount} exceeds the refundable balance of {remaining}",
+            cause=ErrorCode.REFUND_OVER_BALANCE,
         )
     return amount
 
@@ -395,9 +403,17 @@ def reserve_refund(
             # FAILED: retry in place, the unique index owns this key. An expired row
             # only gets here after verify_expired_reopen checked the provider.
             if reservation.failure_code == Refund.FailureCode.RELEASED:
-                raise RefundRefused(_RELEASED_REFUSAL, code="conflict")
+                raise RefundRefused(
+                    _RELEASED_REFUSAL,
+                    code="conflict",
+                    cause=ErrorCode.REFUND_ATTEMPT_CLOSED,
+                )
             if reservation.failure_code == Refund.FailureCode.GATEWAY_FAILED:
-                raise RefundRefused(_GATEWAY_FAILED_REFUSAL, code="conflict")
+                raise RefundRefused(
+                    _GATEWAY_FAILED_REFUSAL,
+                    code="conflict",
+                    cause=ErrorCode.REFUND_ATTEMPT_CLOSED,
+                )
             if amount is not None:
                 explicit_amount = matching_amount(order, reservation, amount)
             if not key_is_identity:

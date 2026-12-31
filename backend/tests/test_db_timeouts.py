@@ -300,7 +300,7 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response["Retry-After"], "1")
         body = json.loads(response.content)
-        self.assertEqual(body["code"], "conflict")
+        self.assertEqual(body["code"], "busy")
         self.assertEqual(body["details"], {"sqlstate": "55P03"})
 
     def test_lock_not_available_on_a_money_path_is_a_retryable_503(self):
@@ -313,7 +313,7 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response["Retry-After"], "2")
         body = json.loads(response.content)
-        self.assertEqual(body["code"], "unavailable")
+        self.assertEqual(body["code"], "busy")
         self.assertEqual(body["details"], {"sqlstate": "55P03"})
 
     def test_middleware_wires_money_lock_timeouts_to_a_retryable_503(self):

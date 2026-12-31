@@ -21,6 +21,7 @@ from django.conf import settings
 from django.http import JsonResponse
 
 from common import metrics
+from common.error_codes import ErrorCode
 from common.middleware import log_safe
 
 logger = logging.getLogger(__name__)
@@ -693,7 +694,7 @@ def _shed_response(cls):
     response = JsonResponse(
         {
             "error": "The server is busy. Retry shortly.",
-            "code": "overloaded",
+            "code": ErrorCode.OVERLOADED,
             "details": {"class": cls},
         },
         status=503,

@@ -312,7 +312,7 @@ class ApplyCouponTests(OrderTestBase):
                     res.data,
                     {
                         "error": "Invalid coupon code",
-                        "code": "validation_error",
+                        "code": "coupon_refused",
                         "details": {},
                     },
                 )
@@ -961,7 +961,7 @@ class CreatePaymentTests(OrderTestBase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_TEST001")
         self.assertEqual(res.data["amount"], 100000)
-        self.assertEqual(res.data["amount_in_rupees"], Decimal("1000.00"))
+        self.assertEqual(res.data["amount_in_rupees"], "1000.00")
         self.assertEqual(res.data["currency"], "INR")
         self.assertEqual(
             res.data["key_id"], TEST_RAZORPAY_KEY_ID
@@ -1652,6 +1652,7 @@ class VerifyPaymentTests(OrderTestBase):
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        self.assertEqual(res.data["code"], "payment_held")
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
         self.product.refresh_from_db()
@@ -1686,6 +1687,7 @@ class VerifyPaymentTests(OrderTestBase):
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        self.assertEqual(res.data["code"], "payment_held")
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
         # A refused capture after provider confirmation binds held.
@@ -4887,7 +4889,7 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(
             res.content,
             b'{"error":"An item is no longer available in the requested quantity",'
-            b'"code":"conflict","details":{}}',
+            b'"code":"payment_held","details":{}}',
         )
         event = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.PAYMENT_STOCK_CONFLICT
