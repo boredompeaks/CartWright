@@ -1618,7 +1618,7 @@ class DatabaseConnectionContractTests(SimpleTestCase):
 
     def test_every_app_service_pins_connection_age_and_health_checks(self):
         # backend, worker and beat use the colon-less `-` form: it defaults only
-        # when UNSET, so a blank .env value still reaches settings.py's reading.
+        # when UNSET, so a blank .env value still reaches config.settings's reading.
         self.assertEqual(self.text.count('DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"'), 3)
         self.assertEqual(
             self.text.count('DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"'),
@@ -1655,7 +1655,7 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("CONN 60 True", res.stdout)
-        # Unset in settings.py: Django's own defaults, probed on the pinned
+        # Unset in config.settings: Django's own defaults, probed on the pinned
         # Django (1209600 = 2 weeks; 31449600 = 52 weeks).
         self.assertIn("SESSION_AGE 1209600", res.stdout)
         self.assertIn("CSRF_AGE 31449600", res.stdout)

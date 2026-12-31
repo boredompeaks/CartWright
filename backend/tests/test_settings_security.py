@@ -763,7 +763,7 @@ class DatabaseUrlImportTests(SimpleTestCase):
     def test_pgoptions_is_appended_last_so_it_can_lift_the_caps(self):
         # release.sh runs migrate with PGOPTIONS to outlive the request caps;
         # libpq ignores PGOPTIONS when an options parameter is set, so
-        # settings.py appends it (last -c wins).
+        # config.settings appends it (last -c wins).
         res = run_settings_import(
             {
                 **self._BOOT_ENV,
@@ -840,7 +840,7 @@ class DatabaseSessionTimeoutSmokeTests(TestCase):
     # #63 acceptance: the Postgres session timeouts in force on the live
     # connection are the ones the deployment documents. The only deployed
     # channel is DATABASE_URL ?options=-c name=value (forwarded into
-    # OPTIONS and applied by libpq at connect); settings.py appends the
+    # OPTIONS and applied by libpq at connect); config.settings appends the
     # documented defaults (statement 5000, lock 1000, idle-in-transaction
     # 60000 ms) when the URL names none, and a URL pair wins. Skipped off
     # Postgres: sqlite has no such GUCs.
@@ -1465,7 +1465,7 @@ class TransportHardeningTests(SimpleTestCase):
             del os.environ["SECURE_SSL_REDIRECT_TEST"]
 
     def test_dotenv_leaked_flags_cannot_defeat_the_hardened_defaults(self):
-        # settings.py runs load_dotenv() at import, so an untracked backend/.env has already pushed these names into os.environ; the harness must scrub them.
+        # config.settings runs load_dotenv() at import, so an untracked backend/.env has already pushed these names into os.environ; the harness must scrub them.
         leaked = {
             "SESSION_COOKIE_SECURE": "false",
             "CSRF_COOKIE_SECURE": "false",

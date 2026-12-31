@@ -174,7 +174,7 @@ def extract_failing_ids(text: str) -> tuple[set[str], list[str], int]:
 def detect_engine() -> str | None:
     """Return the live database backend's ENGINE, or None if undeterminable.
 
-    Measured from ``connection.settings_dict``: settings.py falls back to
+    Measured from ``connection.settings_dict``: config.settings falls back to
     SQLite silently when DATABASE_URL is unset, which is how a SQLite run could
     be compared against a PostgreSQL baseline. Diagnostic only, never fatal."""
     backend = pathlib.Path(__file__).resolve().parent.parent / "backend"

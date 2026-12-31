@@ -211,6 +211,18 @@
       "reason": "the S20 compliance row cites the mfa route block at lines 59-75; the ruff reformat (b6e887c) compacted the file after that was written and the mfa/* routes now sit at 42-48 of a 49-line file, so the location is verified and the historical line numbers are not (cite refresh is a separate task)",
       "cites_in": ["backend/docs/api-contract.md", "backend/docs/changes.md"]
     },
+    "config/settings.py": {
+      "targets": ["backend/config/settings/"],
+      "mode": "all",
+      "reason": "the flat settings module was split into the config/settings/ package, one module per area; earlier changelog rows cite the flat file",
+      "cites_in": ["backend/docs/changes.md"]
+    },
+    "backend/config/settings.py": {
+      "targets": ["backend/config/settings/"],
+      "mode": "all",
+      "reason": "the flat settings module was split into the config/settings/ package, one module per area; earlier changelog rows cite the flat file",
+      "cites_in": ["backend/docs/changes.md"]
+    },
     "handlers/base.py": {
       "external": true,
       "reason": "the TIER1-launch ENVELOPE-WIRE backlog row's bare cite is Django's OWN django/core/handlers/base.py (the request-handler entry that renders the DRF response before ErrorEnvelopeMiddleware can rewrite it), installed in site-packages and outside this repository; recorded external like django/contrib/admin/options.py so the fully qualified location lives in this reason and the cite prints every run instead of passing silently",

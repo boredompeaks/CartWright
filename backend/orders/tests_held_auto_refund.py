@@ -53,6 +53,11 @@ from orders.state import precondition_failures
 from orders.tests_webhooks import WEBHOOK_SECRET, WEBHOOK_URL, WebhookTestCase
 from orders.webhooks import _reconcile_bound_refunds
 from products.models import Product
+from tests.test_encrypted_field import (
+    _NON_DEBUG_ENV,
+    BOOT_KEY,
+    run_settings_boot,
+)
 
 HELD = "payment.capture_held"
 
@@ -163,10 +168,21 @@ COUNTING_ADAPTER = f"{__name__}.CountingAdapter"
 
 @tag("orders")
 class SettingsDefaultTests(SimpleTestCase):
-    def test_flag_default_is_false_and_env_name_is_pinned(self):
+    def test_flag_default_is_false(self):
         self.assertIs(dj_settings.PAYMENT_HELD_CAPTURE_AUTO_REFUND, False)
-        source = (Path(dj_settings.BASE_DIR) / "config" / "settings.py").read_text()
-        self.assertIn('_env_bool("PAYMENT_HELD_CAPTURE_AUTO_REFUND", False)', source)
+
+    def test_env_var_turns_the_flag_on(self):
+        # A fresh boot, so a misspelt env name in settings reads as still off.
+        result = run_settings_boot(
+            {
+                **_NON_DEBUG_ENV,
+                "TOTP_ENCRYPTION_KEY": BOOT_KEY,
+                "PAYMENT_HELD_CAPTURE_AUTO_REFUND": "true",
+            },
+            "import config.settings as s; print(s.PAYMENT_HELD_CAPTURE_AUTO_REFUND)",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "True")
 
     def test_env_example_documents_the_flag_default_false(self):
         # Documented in either template: essentials in .env.example, the

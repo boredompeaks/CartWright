@@ -398,7 +398,7 @@ def _reconcile_bound_refunds_robust(gateway_payment_id):
     event row is already committed with its payload, so the next capture
     delivery for the payment reconciles it through
     ``_reconcile_recorded_refunds``. task: PR299-worker -- the scheduled
-    ``drain_recorded_refunds`` (config/settings.py:714) now also replays
+    ``drain_recorded_refunds`` (config/settings/scheduling.py) now also replays
     recorded refund events, so a failed callback delays booking instead of
     losing it. The swallow is what protects later callbacks, and
     ``_reconcile_after_commit`` also registers ``robust=True`` so that

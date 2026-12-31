@@ -1,6 +1,6 @@
 """Postgres session timeouts: global defaults and per-path tightening.
 
-``settings.py`` appends the global defaults to ``DATABASE_URL``'s
+``config.settings`` appends the global defaults to ``DATABASE_URL``'s
 ``?options=-c`` pairs (a URL pair wins); ``DatabaseTimeoutMiddleware``
 tightens them per request class and restores them afterwards. Values are
 milliseconds.
