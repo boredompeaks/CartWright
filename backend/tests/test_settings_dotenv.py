@@ -29,11 +29,8 @@ class DotenvLookupTests(SimpleTestCase):
                 (root / path).write_text(f"LOW_STOCK_THRESHOLD={value}\n")
             # A script file: `python -c` would make dotenv search the cwd.
             (root / "probe.py").write_text(PROBE)
-            env = {
-                key: value
-                for key, value in os.environ.items()
-                if key not in {"LOW_STOCK_THRESHOLD", "PYTHON_DOTENV_DISABLED"}
-            }
+            # Nothing else is inherited: the runner's settings need not boot here.
+            env = {key: os.environ[key] for key in ("PATH",) if key in os.environ}
             env.update(DJANGO_DEBUG="true", DJANGO_ENV="local")
             result = subprocess.run(
                 [sys.executable, str(root / "probe.py")],
