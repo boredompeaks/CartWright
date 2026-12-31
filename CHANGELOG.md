@@ -7,14 +7,23 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
-### Breaking
+## [1.1.0] - 2026-12-31
 
-**Breaking for API clients: codes and money.** `error` texts, `details` and HTTP
-statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
+By SemVer the breaking changes below call for a major version; this release is
+1.1.0 as a one-time exception, because nobody runs 1.0.0 in production, and
+SemVer applies strictly from here on.
+
+### Breaking changes
+
+Check API clients, scripts and custom gateway adapters against this list before
+upgrading. Where only an error `code` changed, match the new one: the `error`
+text, `details` and HTTP status are as before. What to do for each code is in
+the [table of codes](backend/docs/api-contract.md#error-codes).
 
 - Missing `Idempotency-Key`: `validation_error` is now `idempotency_key_required`.
 - Key reused for another request: `conflict` is now `idempotency_key_reused`.
 - Payment still being created: `conflict` is now `request_in_progress`.
+- Refund still in progress or superseded: `conflict` is now `request_in_progress`.
 - Lock timeout or deadlock: `conflict`, `unavailable` or `server_error` is now `busy`.
 - Not enough stock: `validation_error` or `conflict` is now `out_of_stock`.
 - Item no longer on sale, at checkout: `validation_error` is now `item_unavailable`.
@@ -26,45 +35,52 @@ statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
 - Second factor needed: `validation_error` or `permission_denied` is now `mfa_required`.
 - Wrong or expired MFA code: `validation_error` is now `mfa_code_invalid`.
 - API key refused: `permission_denied` or `not_authenticated` is now `api_key_refused`.
+- API key revoked while it was refunding: `conflict` is now `api_key_refused`.
+- API key over its refund limit: `validation_error` or `conflict` is now `api_key_limit`.
 - Refund refused by the gateway: `conflict` is now `refund_failed`.
 - Refund outcome unknown (502): `server_error` is now `refund_unclear`.
 - Earlier refund or refund request still open: `conflict` is now `refund_pending`.
 - More than the refundable balance: `conflict` is now `refund_over_balance`.
 - Refund attempt closed: `conflict` is now `refund_attempt_closed`.
-- API key over its refund limit: `validation_error` or `conflict` is now `api_key_limit`.
-- Refund amounts (`amount`, `refunded_total`, `refundable_remaining`): a number such
-  as `250.0` is now a string, `"250.00"`. Requests accept both.
-- `amount_in_rupees`: a number such as `1049.0` is now a string, `"1049.00"`.
-- Schema: `TokenRefresh` is now `TokenRefreshRequest` and `TokenRefreshResponse`.
-- Schema: `Order.coupon` and `Order.shipping_method` were non-null, now nullable.
-- Schema: `Order.guest_token` and both `refresh` fields were required, now optional.
-
-**Other breaking changes**
-
-- **API keys made in 1.0.0 can no longer issue refunds or delete products.** Their
-  other uses keep working until they expire. For refunds, create a key with the
-  `refunds.create` scope and its limits, and send `amount`.
-- **API keys must send `amount` to refund.** Without it the call is a 400.
-- **API keys must send `to_status` to fulfil an order.** Without it the call is a
-  400.
-- A refund `Idempotency-Key` resent with another amount or reason is refused
-  (409) for every caller, whether the attempt settled, failed or is unresolved.
-  Before, a settled refund was returned as if it matched. An unresolved attempt
-  the provider had already paid is recorded even when the answer is 409.
-- `Idempotency-Key`, on refunds and the other write routes that accept API keys,
-  is 1 to 128 letters, digits and `. _ : -`, as at checkout. A keyed request
-  whose body is not a JSON object is a 400.
-- The other write routes that accept API keys refuse `dry_run`, in the query or
-  the body (400), instead of ignoring it and writing. Those routes now read every
-  request body, so one that cannot be parsed is a 400 or 415.
-- **`GET admin/orders/` no longer ignores query names.** A parameter that used to
-  be ignored may now filter the list, and an unknown one is a 400.
-- **Staff enrollment needs a token.** `mfa/setup/` and `mfa/confirm/` without a
-  signed-in session take `enrollment_token` beside the username and password. An
-  admin issues it from the staff user page. Enrolled accounts need no change.
-  Run the migration as usual.
-- **Trusted browsers are asked for a code again.** "Trust this device" from
-  1.0.0 no longer applies, and it now ends when the authenticator changes.
+- A refund the gateway has not processed yet was recorded as paid (201). It now
+  answers 202 with `refund.status` `pending`: treat only `processed` as refunded.
+- Refund amounts (`amount`, `refunded_total`, `refundable_remaining`) and
+  `amount_in_rupees` were numbers such as `250.0`. They are now strings such as
+  `"250.00"`: parse them. Requests accept both.
+- A refund `Idempotency-Key` resent with another amount or reason could return
+  the first refund. It is now refused (409): use a new key for a new refund.
+- `Idempotency-Key` on refunds and the other write routes that accept API keys
+  must now be 1 to 128 letters, digits and `. _ : -` (a UUID works), and a keyed
+  request body must be a JSON object or a form upload.
+- Those routes, apart from `bulk-price` and `bulk-stock`, ignored `dry_run` and
+  wrote. They now refuse it (400): remove it. A body they cannot parse is now a
+  400 or 415.
+- API keys made in 1.0.0 could issue refunds and delete products. They no longer
+  can: create a key with the `refunds.create` scope to refund, and delete
+  products signed in. Their other uses keep working until they expire.
+- API keys could refund without `amount` and fulfil without `to_status`. Both
+  are now a 400: send them.
+- An API key could make 120 requests a minute in all. It can now make 120 reads
+  and 60 writes: slow down bulk scripts.
+- `GET admin/orders/` ignored unknown query names. Some now filter the list and
+  the rest are a 400: send only documented ones.
+- `GET admin/audit-log/` answered an impossible date or a misspelt filter with a
+  list. It is now a 400: fix the parameter.
+- Staff enrolled a first authenticator with username and password. `mfa/setup/`
+  and `mfa/confirm/` now also need an `enrollment_token`, which an admin issues
+  from the staff user page. Enrolled accounts need no change.
+- "Trust this device" from 1.0.0 no longer applies: enter a code once more.
+- Schema, for generated clients: `TokenRefresh` is now `TokenRefreshRequest` and
+  `TokenRefreshResponse`; `Order.coupon` and `Order.shipping_method` are now
+  nullable; `Order.guest_token` and both `refresh` fields are now optional.
+  Regenerate the client.
+- Custom gateway adapters: `create_refund` returned the refund id. Return a
+  `RefundRecord` instead, or the refund stays pending until `fetch_refund`
+  reports its status. To resend a lost refund, also provide
+  `list_refunds_for_payment`
+  ([INTEGRATION.md](INTEGRATION.md#how-to-extend)).
+- The `full` monitoring profile ran on older Docker. It now needs Docker Engine
+  25.0 or newer.
 
 ### Added
 
@@ -183,10 +199,27 @@ statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
 
 ### Upgrading
 
-- With refunds pending, do not roll back to an older version: older code counts
-  them as paid.
-- During a deploy, let every web and worker process finish switching to the new
-  version before you issue refunds.
+From 1.0.0. There is no new, renamed or removed environment variable.
+
+1. Work through the breaking changes above.
+2. Back up, as [`INSTALL.md`](INSTALL.md#upgrading) describes.
+3. Source checkout: `git fetch --tags && git checkout v1.1.0`, then
+   `bash scripts/release.sh`. It migrates before the new web code starts.
+   Published image: `cartwright pull --tag v1.1.0`, then
+   `cartwright up --tag v1.1.0 --migrate`, then
+   `docker compose exec backend python manage.py backfill_totp_encryption`.
+4. The five migrations add tables and columns, widen one column and add one index
+   (built without blocking writes on PostgreSQL). They rewrite and delete no
+   existing rows.
+5. Subscribe your Razorpay webhook to `refund.processed` and `refund.failed`.
+6. Let every web and worker process finish switching to 1.1.0 before you issue
+   refunds.
+7. For refunds by API key, create new keys (under **API keys** in the admin).
+8. Enrolled staff sign in as before, and can now create recovery codes. New
+   staff need an enrollment token from their user page.
+
+With refunds pending, do not roll back to an older version: older code counts
+them as paid.
 
 ## [1.0.0] - 2026-12-29
 
