@@ -65,8 +65,8 @@ may appear, so treat an unknown one by its HTTP status. The list in the source i
 | Code | Meaning | What to do |
 |---|---|---|
 | `idempotency_key_required` | The request needs an `Idempotency-Key` | Fix the input |
-| `idempotency_key_reused` | The key was already used for a different request | Fix the input: new key |
-| `request_in_progress` | This action is still being processed | Same key, shortly |
+| `idempotency_key_reused` | The key was already used for a different request | Resend the original body with the same key to get the first answer. A new key is only for a different action, after checking the first did not happen |
+| `request_in_progress` | This action is still being processed | Same key, shortly; after an unclear refund, up to about 10 minutes |
 | `busy` | Lock timeout or deadlock; try again | Same key, after `Retry-After` |
 | `refund_pending` | An earlier refund or refund request is still open | Ask a person |
 | `refund_failed` | The gateway refused the refund; no money moved | Same key, or a new one |

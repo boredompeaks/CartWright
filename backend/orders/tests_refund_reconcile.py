@@ -19,6 +19,7 @@ from django.db import connection
 from django.test import RequestFactory, TransactionTestCase, tag
 from django.utils import timezone
 
+from common.error_codes import ErrorCode
 from common.models import AuditEvent
 from common.testing import ApiTestCase, refund_answer
 from orders.management.commands import reconcile_refund_attempts as command_module
@@ -323,6 +324,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
             "The refund reservation changed before it was sent; the gateway was not "
             "called. Check the refund, then retry.",
         )
+        self.assertEqual(caught.exception.cause, ErrorCode.REQUEST_IN_PROGRESS)
         gateway.assert_not_called()
         row = Refund.objects.get(pk=reservation.refund.pk)
         self.assertEqual(row.failure_code, "reservation_expired")
@@ -346,6 +348,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
                     self.request_by(), refund_id=pending.pk, source="test"
                 )
         self.assertEqual(caught.exception.message, RECONCILE_MESSAGE)
+        self.assertEqual(caught.exception.cause, ErrorCode.REFUND_PENDING)
         gateway.assert_not_called()
 
 

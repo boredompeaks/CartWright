@@ -4295,7 +4295,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Reload the cart and confirm again. For `idempotency_key_reused`,
-            send a new key.
+            resend the original body with the same key to get the first answer. Use
+            a new key only for a different order, after checking the first was not
+            placed.
         '429':
           content:
             application/json:

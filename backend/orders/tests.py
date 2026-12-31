@@ -1652,6 +1652,7 @@ class VerifyPaymentTests(OrderTestBase):
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        self.assertEqual(res.data["code"], "payment_held")
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
         self.product.refresh_from_db()
@@ -1686,6 +1687,7 @@ class VerifyPaymentTests(OrderTestBase):
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        self.assertEqual(res.data["code"], "payment_held")
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
         # A refused capture after provider confirmation binds held.

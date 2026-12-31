@@ -36,6 +36,8 @@ statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
   as `250.0` is now a string, `"250.00"`. Requests accept both.
 - `amount_in_rupees`: a number such as `1049.0` is now a string, `"1049.00"`.
 - Schema: `TokenRefresh` is now `TokenRefreshRequest` and `TokenRefreshResponse`.
+- Schema: `Order.coupon` and `Order.shipping_method` were non-null, now nullable.
+- Schema: `Order.guest_token` and both `refresh` fields were required, now optional.
 
 **Other breaking changes**
 

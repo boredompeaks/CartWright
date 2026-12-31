@@ -24,6 +24,7 @@ from django.utils import timezone
 from accounts.tests_api_keys import make_key, staff_user
 from common import notifications
 from common.backoff import repeat_due
+from common.error_codes import ErrorCode
 from common.models import AuditEvent
 from common.notifications import drain_notifications
 from orders import held_auto_refund, recorded_refunds
@@ -480,8 +481,9 @@ class RefusedRetryTests(_Base):
             gateway_attempted_at=timezone.now()
         )
 
-        with self.assertRaisesMessage(RefundRefused, "was not called"):
+        with self.assertRaisesMessage(RefundRefused, "was not called") as caught:
             execute_reserved_refund(self.request_by(), refund_id=row.pk)
+        self.assertEqual(caught.exception.cause, ErrorCode.REQUEST_IN_PROGRESS)
 
         row.refresh_from_db()
         self.assertEqual((self.provider.creates, row.claim_token), (1, None))
@@ -495,8 +497,9 @@ class RefusedRetryTests(_Base):
         )
         self.delivery(order, self.provider.refunds[0])
 
-        with self.assertRaisesMessage(RefundRefused, "reconcile"):
+        with self.assertRaisesMessage(RefundRefused, "reconcile") as caught:
             execute_reserved_refund(self.request_by(), refund_id=row.pk)
+        self.assertEqual(caught.exception.cause, ErrorCode.REFUND_PENDING)
 
         row.refresh_from_db()
         self.assertEqual(
@@ -1394,8 +1397,9 @@ class UnlistableAdapterTests(_Base):
         self.assertEqual(row.failure_code, "reconcile_required")
         self.by_hand(row, "--no-money-moved")
 
-        with self.assertRaisesMessage(RefundRefused, "was closed"):
+        with self.assertRaisesMessage(RefundRefused, "was closed") as caught:
             self.refund(order)
+        self.assertEqual(caught.exception.cause, ErrorCode.REFUND_ATTEMPT_CLOSED)
         self.assertEqual(self.provider.creates, 1)
         self.refund(order, key="new")
         self.assertEqual(self.provider.creates, 2)

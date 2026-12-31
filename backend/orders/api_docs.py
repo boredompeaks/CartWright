@@ -123,8 +123,9 @@ checkout = operation(
     errors={
         400: "Fix the input or cart; `error` says what is wrong.",
         404: "No cart to check out.",
-        409: "Reload the cart and confirm again. For "
-        "`idempotency_key_reused`, send a new key.",
+        409: "Reload the cart and confirm again. For `idempotency_key_reused`, "
+        "resend the original body with the same key to get the first answer. Use a "
+        "new key only for a different order, after checking the first was not placed.",
         503: _MAINTENANCE,
     },
 )

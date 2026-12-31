@@ -5,6 +5,7 @@ import re
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 from uuid import uuid4
 
 import razorpay
@@ -15,6 +16,7 @@ from jsonschema import Draft202012Validator
 from accounts.tests_api_keys import enrol, key_client, make_key, staff_user
 from common.error_codes import ErrorCode
 from common.testing import ApiTestCase
+from orders.checkout import placement
 from orders.models import Order, Refund
 from shipping.models import ShippingMethod, ShippingRate
 from tests.test_openapi_schema import COMMITTED_OPENAPI, _as_json_schema
@@ -228,6 +230,15 @@ class ShoppingContractTests(ContractTestCase):
             status=200,
             **token,
         )
+
+    def test_a_cart_that_keeps_changing_is_named(self):
+        self.add(1, 201)
+        stale = mock.patch.object(
+            placement, "_create_order_atomically", return_value=placement._STALE_CART
+        )
+        with stale:
+            self.place(409, "cart_changed", guest_email="asha@example.com")
+        self.assertFalse(Order.objects.exists())
 
     def test_order_history(self):
         self.make_user()
