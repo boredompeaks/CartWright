@@ -65,10 +65,12 @@ from .caching import (
     _default_cache_backend,
     _default_cache_location,
 )
+from .store import *
+from .store import _MONEY_MAX, _env_money
 from .shipping import *
 from .shipping import _shipping_adapters_with_shiprocket, _env_dimensions_cm
-from .store import *
-from .store import _MONEY_MAX, _env_money, _ISO_4217, _env_currency
+from .currency import *
+from .currency import _ISO_4217, _env_currency
 from .admission import *
 from .admission import _default_max_slots, _admission_class_limits
 from .api import *

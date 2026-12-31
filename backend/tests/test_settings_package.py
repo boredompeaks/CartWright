@@ -3,6 +3,7 @@
 import importlib
 import pkgutil
 import sys
+from pathlib import Path
 
 from django.test import SimpleTestCase
 
@@ -12,6 +13,11 @@ MODULES = [m.name for m in pkgutil.iter_modules(config_settings.__path__)]
 
 
 class SettingsPackageTests(SimpleTestCase):
+    def test_no_stray_settings_file_sits_next_to_the_package(self):
+        # Python would import the package and silently ignore the file.
+        stray = Path(config_settings.__path__[0]).with_suffix(".py")
+        self.assertFalse(stray.exists(), f"move {stray} into config/settings/")
+
     def test_every_module_is_imported_by_the_package(self):
         for name in MODULES:
             with self.subTest(module=name):

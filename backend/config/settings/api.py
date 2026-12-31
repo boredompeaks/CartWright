@@ -19,7 +19,7 @@ REST_FRAMEWORK = {
         # session-cookie requests are CSRF-checked on unsafe methods.
         "common.authentication.SessionCartCSRFAuthentication",
     ),
-    # Envelops DRF exceptions before rendering; the middleware above owns only
+    # Envelops DRF exceptions before rendering; the envelope middleware owns only
     # ad-hoc returns, so each response is wrapped once.
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
     # The schema class drf-spectacular registers; without it the generator

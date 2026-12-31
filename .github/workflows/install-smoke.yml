@@ -10,6 +10,7 @@ on:
       - "backend/Dockerfile"
       - "backend/.env.example"
       - "backend/config/settings/**"
+      - "backend/config/dotenv_file.py"
       - "backend/requirements*"
       - "scripts/init.sh"
       - "backend/ops/management/commands/seed_shipping_methods.py"

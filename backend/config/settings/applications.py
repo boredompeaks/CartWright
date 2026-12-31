@@ -16,7 +16,7 @@ INSTALLED_APPS = [
     "rest_framework",
     # The OpenAPI generator (S10) and its bundled UI assets: [sidecar] ships
     # the Swagger UI / Redoc files so no CDN dist is ever fetched (SECURE_CSP
-    # below is self-only).
+    # is self-only).
     "drf_spectacular",
     "drf_spectacular_sidecar",
     # Token tables behind refresh rotation, logout and session invalidation.

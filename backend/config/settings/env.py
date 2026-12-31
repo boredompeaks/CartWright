@@ -8,12 +8,13 @@ import sys
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
-from dotenv import load_dotenv
+
+from config import dotenv_file
 
 settings_logger_name = "config.settings"
 BASE_DIR = Path(__file__).resolve().parents[2]
 
-load_dotenv()
+dotenv_file.load()
 
 
 def _host_list(raw):
@@ -48,7 +49,6 @@ def _env_bool(name, default):
 
 # Env ints never take the app down at startup: a malformed value falls back.
 def _env_int(name, default):
-    # Declared before the Email block, which is the first consumer.
     try:
         return int(os.getenv(name, str(default)))
     except ValueError:
