@@ -318,7 +318,7 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
                 self.client.get("/api/nope-xyz-71/")
 
     def test_strict_defaults_false_when_setting_absent(self):
-        # The getattr default is the production-safety pin: settings.py defines
+        # The getattr default is the production-safety pin: config.settings defines
         # the knob, but a missing attribute must mean rewrite, never raise.
         middleware = ErrorEnvelopeMiddleware(lambda request: None)
         response = HttpResponse(b"{}", status=400, content_type="application/json")

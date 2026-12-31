@@ -71,19 +71,19 @@ services:
       # outranks.
       DATABASE_URL: *database-url
       # #63: bounded, health-checked connections on every app service
-      # (defaults match settings.py; pinned by
+      # (defaults match config.settings; pinned by
       # DatabaseConnectionContractTests). Postgres session timeouts
       # (lock_timeout, statement_timeout,
       # idle_in_transaction_session_timeout) ship bounded defaults from
-      # settings.py and can be overridden per environment with
+      # config.settings and can be overridden per environment with
       # DATABASE_URL ?options=-c values -- see the deploy runbook. The `-`
       # form (not `:-`) defaults only when UNSET: a blank value passes
-      # through and keeps settings.py's own reading (blank health-checks =
+      # through and keeps config.settings's own reading (blank health-checks =
       # False).
       DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
       DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       # Web queues jobs, so it needs the broker AND the result backend: without
-      # either, settings.py falls back to redis://localhost and the publish
+      # either, config.settings falls back to redis://localhost and the publish
       # fails. Not REDIS_URL: unset, web keeps its cache in memory and serves
       # while redis is down; set in .env, it shares rate limits across workers.
       CELERY_BROKER_URL: "${CELERY_BROKER_URL:-${REDIS_URL:-redis://redis:6379/0}}"
@@ -214,7 +214,7 @@ services:
       # #63: same bounded, health-checked connection defaults as backend.
       DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
       DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
-      # Defaulted HERE because settings.py falls back to redis://localhost,
+      # Defaulted HERE because config.settings falls back to redis://localhost,
       # which inside a container is the container itself - a worker would fail
       # every publish. A .env value overrides it.
       REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"

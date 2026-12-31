@@ -22,7 +22,7 @@
 // the T1a red-team run); a browser-shaped UA is therefore sent explicitly
 // and can be overridden with LOAD_USER_AGENT.
 //
-// Throttle budget awareness (config/settings.py DEFAULT_THROTTLE_RATES):
+// Throttle budget awareness (config/settings/api.py DEFAULT_THROTTLE_RATES):
 // auth 10/min, cart 60/min, coupon 10/min, payment 10/min — scopes are
 // per-client (user when authenticated, ident/IP otherwise). Profiles are
 // sized under these budgets; a 429 wall is a RECORDED outcome, not an

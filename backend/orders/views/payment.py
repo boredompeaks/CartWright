@@ -179,7 +179,7 @@ class _AuthenticatedVerifyThrottle(SimpleRateThrottle):
     Both guest throttles above return ``None`` for a logged-in caller, so
     verify -- which now pays a provider fetch per attempt -- had no budget
     at all for accounts. This reuses the existing ``payment`` rate config
-    (``PAYMENT_THROTTLE_RATE``, settings.py) under a per-account key: a
+    (``PAYMENT_THROTTLE_RATE``, settings/api.py) under a per-account key: a
     separate bucket from the scoped intent-create budget (DRF's
     ``ScopedRateThrottle`` already keys intent creation by user pk, so
     create needs no new throttle), and anonymous callers stay governed by

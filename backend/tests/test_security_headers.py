@@ -3,17 +3,14 @@
 Django serves the admin and the API; the storefront's headers belong to Next.
 The pins below read the response, so a setting that never reaches a header
 cannot pass. The two header values that Django already ships by default are
-also pinned in settings.py, because pinning them is the change under test.
+also pinned as settings, because pinning them is the change under test.
 """
 
 import re
-from pathlib import Path
 
 from django.test import TestCase
 
 import config.settings as config_settings
-
-_SETTINGS_SOURCE = Path(config_settings.__file__).read_text(encoding="utf-8")
 
 
 def _directive(csp, name):
@@ -28,12 +25,12 @@ class ExplicitHeaderSettingTests(TestCase):
     def test_nosniff_policy_is_explicit(self):
         response = self.client.get("/health/")
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
-        self.assertIn("SECURE_CONTENT_TYPE_NOSNIFF = True", _SETTINGS_SOURCE)
+        self.assertIs(config_settings.SECURE_CONTENT_TYPE_NOSNIFF, True)
 
     def test_frame_policy_is_explicit_deny(self):
         response = self.client.get("/health/")
         self.assertEqual(response.headers.get("X-Frame-Options"), "DENY")
-        self.assertIn('X_FRAME_OPTIONS = "DENY"', _SETTINGS_SOURCE)
+        self.assertEqual(config_settings.X_FRAME_OPTIONS, "DENY")
 
     def test_referrer_policy_is_explicit_strict_origin(self):
         response = self.client.get("/health/")
