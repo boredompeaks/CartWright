@@ -5,15 +5,15 @@ background workers and a PostgreSQL database, built on Django. **The core is wha
 you deploy.** The Next.js storefront in `frontend/` is a reference client to
 read, copy or replace; the core runs without it.
 
-Version: `0.1.0` ([`VERSION`](VERSION)).
+Version: `1.0.0` ([`VERSION`](VERSION)).
 
 ## Measured facts
 
 | Fact | Figure | Source and conditions |
 |---|---|---|
-| Backend tests on PostgreSQL 17 | 5,982 ran; passed, with 1 skipped and 2 expected failures | [CI run 51933776031](https://github.com/boredompeaks/CartWright/actions/runs/51933776031), commit `2c5a2f9b` merged with `main`, 26 December 2026; the payment gateway is faked |
-| Backend coverage, statements and branches | 97.47% (CI fails under 90%) | same run |
-| API surface | 62 paths, 77 operations | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml); CI fails when it differs from the code |
+| Backend tests on PostgreSQL 17 | 6,521 ran; passed, with 1 skipped and 2 expected failures | [CI run 52547094985](https://github.com/boredompeaks/CartWright/actions/runs/52547094985), commit `4a3873e3` on `main`, 29 December 2026; the payment gateway is faked |
+| Backend coverage, statements and branches | 97.38% (CI fails under 90%) | same run |
+| API surface | 66 paths, 82 operations | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml); CI fails when it differs from the code |
 | Two buyers, one unit left | one checkout answers 201 and the other 409; of two payment verifications, one captures and one is refused | [`backend/tests/test_e2e_concurrency.py`](backend/tests/test_e2e_concurrency.py), in the same run; two concurrent requests, not a load test |
 
 No throughput, latency or memory figures are published here.
@@ -25,6 +25,7 @@ No throughput, latency or memory figures are published here.
   returns, refunds, customer accounts.
 - **Admin** (`/admin/`): catalogue, stock, orders, refunds, staff roles, audit
   log. Staff sign in with a second factor.
+- **GST documents**: PDF invoices and credit notes for orders taxed under GST.
 - **Workers**: a Celery worker and scheduler for email, reservation expiry and
   payment recovery, on Redis.
 - **Integrations**: a Razorpay payment adapter (others plug into the same
@@ -60,8 +61,6 @@ install: `docker compose up` does not migrate the database.
 
 ## Limits
 
-- **No GST invoices.** The tax engine can record tax lines on an order; the core
-  does not produce invoice documents.
 - **Tax is off** until you set `TAX_POLICY_ENABLED` and enter your own rates
   ([`backend/docs/tax.md`](backend/docs/tax.md)).
 - **Automatic refunds are off.** When money is captured for an order the store
@@ -83,15 +82,16 @@ install: `docker compose up` does not migrate the database.
 [`LICENSE`](LICENSE) is the **Business Source License 1.1**. It is
 source-available, not an OSI open-source licence.
 
-- Non-production use (local development, testing, security evaluation, internal
-  proof of concept) needs no commercial licence.
-- Production use is free only if you are an individual or single-brand merchant
-  running at most one live storefront for your own goods, and stay within both
-  INR 2,00,000 (or USD 2,500) of gross merchandise volume and 100 completed
-  orders per calendar month.
-- **Deploying, modifying or white-labelling it for a client, or handing a client
-  a forked instance, needs a commercial licence.** So does hosting it as a
-  service for third parties, or production use above those limits.
+- Evaluation and demos (development, testing, proofs of concept, showing a demo
+  store to a client) need no commercial licence, as long as no real payments or
+  customer orders are taken.
+- One live store selling your own goods or services is free up to 500 completed
+  orders per calendar month, with no sales limit. Over that, you have 60 days to
+  get a commercial licence or return below it. That period is available once in
+  any 12 months; pass the limit again within them and you need a commercial
+  licence to keep running above it.
+- **A client store, paid or unpaid, needs a commercial licence.** So does hosting
+  it as a service for third parties, or a larger or additional store.
 - Each version changes to Apache 2.0 four years after it is first made publicly
   available under this licence.
 
@@ -107,14 +107,15 @@ Commercial licensing: Uzair Malkani, biochem1981@gmail.com.
 | [`INTEGRATION.md`](INTEGRATION.md) | API use without a storefront, payment webhook, extension points |
 | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml) | API schema (staff-only live UI at `/api/v1/schema/swagger-ui/`) |
 | [`backend/docs/api-contract.md`](backend/docs/api-contract.md) | permissions and idempotency, which the schema does not show |
+| [`backend/docs/api-keys.md`](backend/docs/api-keys.md) | staff API keys for scripts and integrations |
 | [`backend/docs/architecture.md`](backend/docs/architecture.md) | how the pieces fit |
 | [`backend/docs/deploy-runbook.md`](backend/docs/deploy-runbook.md) | operating a deployment |
 | [`backend/docs/runbook-incident-recovery.md`](backend/docs/runbook-incident-recovery.md) | incidents |
 | [`monitoring/README.md`](monitoring/README.md) | optional monitoring stack |
 | [`cli/README.md`](cli/README.md) | launcher for published images |
+| [`backend/docs/README.md`](backend/docs/README.md) | every other backend doc, by task |
 | [`SECURITY.md`](SECURITY.md) | reporting a vulnerability |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`RELEASING.md`](RELEASING.md) | working on Cartwright |
-| [`frontend/PLAN.md`](frontend/PLAN.md) | the reference storefront's design notes |
 
 ## Reference storefront
 

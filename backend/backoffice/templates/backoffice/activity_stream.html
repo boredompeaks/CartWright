@@ -1,0 +1,32 @@
+{% if visible %}
+<div class="module">
+  <h2 style="padding: 8px 10px; margin: 0;">Recent activity</h2>
+  <table class="bo-fit-table">
+    <thead>
+      <tr>
+        <th scope="col">When</th>
+        <th scope="col">Actor</th>
+        <th scope="col">Action</th>
+        <th scope="col">Details</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in entries %}
+        <tr>
+          <td>{{ entry.display.when|date:"d M Y H:i" }}</td>
+          <td>{{ entry.display.actor }}</td>
+          <td>{{ entry.display.action }}</td>
+          <td>
+            {% if entry.display.object %}{{ entry.display.object }}{% endif %}
+            {% if entry.display.object and entry.display.details %} — {% endif %}
+            {% for line in entry.display.details %}{{ line }}{% if not forloop.last %}; {% endif %}{% endfor %}
+            {% if not entry.display.object and not entry.display.details %}—{% endif %}
+          </td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="4">No activity yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

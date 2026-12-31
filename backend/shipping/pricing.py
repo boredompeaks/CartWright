@@ -35,6 +35,10 @@ class ShippingUnavailable(Exception):
     carries no store data beyond the public messages.
     """
 
+    def __init__(self, public_message: str):
+        super().__init__(public_message)
+        self.public_message = public_message
+
 
 @dataclass(frozen=True)
 class ShippingQuote:

@@ -303,7 +303,9 @@ class HealthProbeAlertTests(ApiTestCase):
         }
         with isolated_alert_cache(ALERT_RECIPIENTS="staff@x.com"):
             _clear_cooldowns()
-            with mock.patch.object(ops_views, "get_health", return_value=degraded):
+            with mock.patch.object(
+                ops_views.public_health, "get", return_value=degraded
+            ):
                 with mock.patch.object(notifications, "send_email") as send:
                     res = self.client.get("/health/")
             self.assertIsNone(

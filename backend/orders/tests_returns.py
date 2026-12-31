@@ -36,12 +36,12 @@ from ops.models import (
 from orders import returns as returns_module
 from orders import urls as orders_urls
 from orders.admin import (
+    RETURN_CAPABILITY_MAP,
     RETURNS_READ,
     RETURNS_WRITE,
     ReturnRequestAdminForm,
 )
 from orders.admin import return_request as return_request_admin
-from orders.admin.return_request import RETURN_CAPABILITY_MAP
 from orders.models import (
     RETURN_ALLOWED_TRANSITIONS,
     RETURN_OPEN_STATUSES,
@@ -686,7 +686,9 @@ class RefundProviderRefusalTests(ReturnTestCase):
 
     REFUND_PATH = "/api/v1/admin/orders/{order_id}/refund/"
     REFUSAL_BODY = {
-        "error": "The payment gateway refused this refund",
+        "error": "The payment gateway refused this refund and no money moved. "
+        "Retry with the same Idempotency-Key, amount and reason, or use a new "
+        "key for a new refund.",
         "code": "conflict",
         "details": {},
     }

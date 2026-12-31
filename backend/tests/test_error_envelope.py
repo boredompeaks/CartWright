@@ -86,20 +86,18 @@ class ErrorEnvelopeTests(ApiTestCase):
         self.assertEqual(res.data["details"]["minimum_order_amount"], "5000.00")
 
     def test_non_error_json_body_is_untouched(self):
-        # Load is judged from the whole process, so earlier tests would leak in.
-        with (
-            patch.object(ops_views, "get_health", return_value={"status": "degraded"}),
-            patch.object(ops_views.pressure, "current", return_value={"state": "ok"}),
+        with patch.object(
+            ops_views.public_health, "get", return_value={"status": "degraded"}
         ):
             res = self.client.get("/health/")
         self.assertEqual(res.status_code, 503, res.content)
-        self.assertEqual(json.loads(res.content), {"status": "degraded", "load": "ok"})
+        self.assertEqual(json.loads(res.content), {"status": "degraded"})
         self.assertNotIn(b"code", res.content)
 
     def test_error_json_body_on_plain_view_is_rewritten(self):
         with patch.object(
-            ops_views,
-            "get_health",
+            ops_views.public_health,
+            "get",
             return_value={"status": "degraded", "error": "boom"},
         ):
             res = self.client.get("/health/")

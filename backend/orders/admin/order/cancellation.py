@@ -1,71 +1,114 @@
+"""The confirmed bulk cancel of unpaid orders."""
+
 from decimal import Decimal
 
 from django.conf import settings
 from django.contrib import admin, messages
 from django.db import transaction
+from django.utils import timezone
 
 from common.money import quantize_money
 
-from .transitions import (
-    CAPTURE_HELD,
-    CAPTURE_QUEUED,
-    NOT_PENDING,
-    apply_bulk_status,
-    cancel_blocker,
+# The admin cancel writers release the checkout's stock holds with the same
+# vocabulary the API twin uses.
+from products.models import StockReservation
+
+from ...events import notify_transition
+from ...state import (
+    CAPTURED_MONEY_PAYMENT_STATUSES,
+    TRIGGER_ADMIN_BULK_ACTION,
+    fulfilment_for_status,
 )
-
-_UNCHANGED_REASONS = {
-    NOT_PENDING: "(paid, never cancelled here)",
-    CAPTURE_HELD: "(captured payment held — refund it, never cancelled here)",
-    CAPTURE_QUEUED: (
-        "(captured payment queued — wait for it to settle, never cancelled here)"
-    ),
-}
+from .transitions import LockedOrdersMixin, _append_status_event
 
 
-def _confirmation_row(order, blocker):
-    # Only a non-pending order may be "paid", and a cancelled one is not.
-    if blocker is None:
-        outcome = "cancelled"
-    elif order.status == "cancelled":
-        outcome = "unchanged (already cancelled)"
-    else:
-        outcome = f"unchanged {_UNCHANGED_REASONS[blocker]}"
-    return {
-        "label": str(order),
-        "fields": [
-            ("Amount", order.total_amount),
-            ("Currency", order.currency),
-            ("Resulting state", f"{order.status} → {outcome}"),
-        ],
-        "items": [str(item) for item in order.items.all()],
-    }
-
-
-class CancellationMixin:
-    """The unpaid-only cancel action and its confirmation page."""
+class CancellationMixin(LockedOrdersMixin):
+    """Cancel selected and its confirmation page."""
 
     def confirmation_details(self, request, action_name, objects):
-        """What the selection would cancel, and why the rest stays."""
+        """What cancelling this selection actually costs, before it happens.
+
+        The amount and currency, the lines affected and the state each row ends
+        in; rows the action will NOT touch are spelled out too, because "3
+        orders, only 1 cancelled" is the surprise this payload prevents.
+        """
         if action_name != "cancel_pending":
             return {}
-        orders = [(order, cancel_blocker(order)) for order in objects]
-        cancelable = [order for order, blocker in orders if blocker is None]
-        # Money stays Decimal; the currency is a setting, so list what is there.
+        orders = list(objects)
+        # task: T-20261210-006 — a pending order holding captured money is
+        # not cancelable as unpaid, so the confirmation must not promise
+        # its cancellation.
+        cancelable = [
+            order
+            for order in orders
+            if order.status == "pending"
+            and order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES
+            and not order.has_queued_capture()
+        ]
+        # Money stays Decimal end to end and is quantized before rendering;
+        # currencies are listed rather than assumed (the denomination is a
+        # setting, not a constant).
         total = quantize_money(
             sum((order.total_amount for order in cancelable), Decimal("0")),
             settings.DEFAULT_CURRENCY,
         )
-        currencies = sorted({order.currency for order, _ in orders})
+        currencies = sorted({order.currency for order in orders})
         return {
             "summary": (
                 f"{len(cancelable)} of {len(orders)} selected order(s) will be "
                 f"cancelled, totalling {total} {'/'.join(currencies)}"
             ),
-            "rows": [_confirmation_row(order, blocker) for order, blocker in orders],
+            "rows": [self._cancel_confirmation_row(order) for order in orders],
+        }
+
+    def _cancel_confirmation_row(self, order):
+        # task: T-20261210-006 — a pending row holding captured money is
+        # skipped like a paid row, with its own reason naming the refund.
+        held = (
+            order.status == "pending"
+            and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
+        )
+        # #166: a queued capture is skipped like a held one, with its own reason.
+        queued = order.status == "pending" and not held and order.has_queued_capture()
+        pending = order.status == "pending" and not held and not queued
+        # A row is skipped because it is NOT pending, and only one of those
+        # reasons is "it is paid": an already-cancelled order must not be told
+        # it was paid.
+        unchanged_reason = (
+            "(already cancelled)"
+            if order.status == "cancelled"
+            else (
+                "(captured payment held — refund it, never cancelled here)"
+                if held
+                else (
+                    "(captured payment queued — wait for it to settle, "
+                    "never cancelled here)"
+                    if queued
+                    else "(paid, never cancelled here)"
+                )
+            )
+        )
+        return {
+            "label": str(order),
+            "fields": [
+                ("Amount", order.total_amount),
+                ("Currency", order.currency),
+                (
+                    "Resulting state",
+                    f"{order.status} → cancelled"
+                    if pending
+                    else f"{order.status} → unchanged {unchanged_reason}",
+                ),
+            ],
+            "items": [str(item) for item in order.items.all()],
         }
 
     def _cancel_change_message(self, request):
+        """The audit change message for a cancelled selection.
+
+        The operator's optional reason from the interstitial is merged in so the
+        trail carries WHY; with no reason typed the message is the original one.
+        """
         message = "Bulk action: order cancelled."
         note = self.confirmation_note(request, "cancel_pending")
         if note:
@@ -77,28 +120,69 @@ class CancellationMixin:
         unpaid_pks = list(
             queryset.filter(status="pending").values_list("pk", flat=True)
         )
-        cancelled_pks = []
+        count = 0
         queued_skipped = 0
+        cancelled_pks = []
         if unpaid_pks:
             with transaction.atomic():
-                # Re-check under the row lock: a row that flipped to confirmed is
-                # paid now. T-20261210-006: captured money on a pending order goes
-                # through the refund seam. #166: so does a queued capture.
+                # Per-row saves in one atomic block, each status re-checked
+                # under the row lock: a row that flipped pending->confirmed is a
+                # PAID order now, and cancelling paid orders is impossible by
+                # design, so it is skipped, never swept.
                 for order in self._locked_orders(queryset, unpaid_pks):
-                    blocker = cancel_blocker(order)
-                    if blocker == CAPTURE_QUEUED:
-                        queued_skipped += 1
-                    if blocker is not None:
+                    if order.status != "pending":
                         continue
-                    apply_bulk_status(order, "cancelled", actor=request.user)
+                    # task: T-20261210-006 — pending-plus-captured holds
+                    # real money, so it is skipped here under the lock
+                    # (the skipped message routes it to the refund seam)
+                    # rather than cancelled as unpaid.
+                    if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
+                        continue
+                    # #166: a queued capture is charged money not yet applied;
+                    # skip it loudly (counted below), never cancel it.
+                    if order.has_queued_capture():
+                        queued_skipped += 1
+                        continue
+                    _append_status_event(
+                        order,
+                        from_status=order.status,
+                        to_status="cancelled",
+                        actor=request.user,
+                        trigger=TRIGGER_ADMIN_BULK_ACTION,
+                    )
+                    previous_status = order.status
+                    order.status = "cancelled"
+                    # The stamp rides the same save; a pending order's
+                    # cancelled_at is NULL, so the is-none guard never
+                    # overwrites one and a re-run skips already-cancelled rows.
+                    order.cancelled_at = order.cancelled_at or timezone.now()
+                    # A cancelled order was never fulfilled.
+                    order.fulfilment_status = fulfilment_for_status("cancelled")
+                    # updated_at rides update_fields explicitly (see
+                    # _bulk_set_status).
+                    order.save(
+                        update_fields=[
+                            "status",
+                            "cancelled_at",
+                            "fulfilment_status",
+                            "updated_at",
+                        ]
+                    )
+                    # A cancelled checkout releases its holds in this same
+                    # transaction, exactly like the API twin; the active-only
+                    # filter is a no-op on already-released holds.
+                    order.stock_reservations.filter(
+                        status=StockReservation.Status.ACTIVE
+                    ).update(status=StockReservation.Status.RELEASED)
+                    # The side-effect hook rides the same atomic block; skipped
+                    # rows never reach it.
+                    notify_transition(order, previous_status, "cancelled")
+                    count += 1
                     cancelled_pks.append(order.pk)
-        self._report_cancellation(request, queryset, cancelled_pks, queued_skipped)
-
-    def _report_cancellation(self, request, queryset, cancelled_pks, queued_skipped):
-        count = len(cancelled_pks)
-        paid_skipped = queryset.count() - count - queued_skipped
-        # Only rows actually cancelled get a history entry.
+        skipped = queryset.count() - count
         if count:
+            # Only rows actually cancelled get a history entry; skipped rows
+            # (held/queued captures, status flips) must not read as cancelled.
             self.log_bulk_action(
                 request,
                 self.get_queryset(request).filter(pk__in=cancelled_pks),
@@ -115,10 +199,10 @@ class CancellationMixin:
                 f"it to settle before cancelling.",
                 messages.WARNING,
             )
-        if paid_skipped:
+        if skipped - queued_skipped:
             self.message_user(
                 request,
-                f"{paid_skipped} order(s) skipped — paid orders cannot be "
+                f"{skipped - queued_skipped} order(s) skipped — paid orders cannot be "
                 f"cancelled (refund them via "
                 f"POST /api/v1/admin/orders/<id>/refund/).",
                 messages.WARNING,

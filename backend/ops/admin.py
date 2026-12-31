@@ -6,6 +6,8 @@ from django.shortcuts import redirect
 from django.urls import path, reverse
 from django.utils.html import format_html
 
+from backoffice.timezones import is_valid_timezone
+from backoffice.widgets import SearchableTimezoneWidget
 from common.admin import RoleAwareModelAdmin
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
@@ -18,14 +20,78 @@ from .models import (
     SiteSettings,
 )
 
-admin.site.site_header = "Maison Aurel — store admin"
-admin.site.site_title = "Maison Aurel admin"
-admin.site.index_title = "Store operations"
+
+class SiteSettingsForm(forms.ModelForm):
+    """Merchant-facing labels and help text; model help_text stays untouched."""
+
+    class Meta:
+        model = SiteSettings
+        fields = (
+            "name",
+            "logo",
+            "locale",
+            "timezone",
+            "maintenance_mode",
+            "support_email",
+            "support_phone",
+            "whatsapp_number",
+            "whatsapp_message",
+            "instagram_url",
+            "return_window_days",
+        )
+        labels = {
+            "name": "Store name",
+            "logo": "Logo",
+            "locale": "Language",
+            "timezone": "Store time zone",
+            "maintenance_mode": "Pause store",
+            "support_email": "Support email",
+            "support_phone": "Support phone",
+            "whatsapp_number": "WhatsApp number",
+            "whatsapp_message": "WhatsApp message",
+            "instagram_url": "Instagram link",
+            "return_window_days": "Return window (days)",
+        }
+        help_texts = {
+            "name": (
+                "Shown in your storefront and admin header. Leave blank to use "
+                "the storefront's default name."
+            ),
+            "logo": "Shown beside the store name. Leave blank for no logo.",
+            "locale": "Language for your storefront, e.g. en-us.",
+            "timezone": (
+                "Time zone used for dates, times and exports unless a staff "
+                "member picks their own. Leave blank to use the server default."
+            ),
+            "maintenance_mode": "Turn on to pause the store for customers.",
+            "whatsapp_number": (
+                "Digits only, including country code, no '+'. Leave blank to "
+                "hide WhatsApp."
+            ),
+            "whatsapp_message": "Message pre-filled when a customer taps WhatsApp.",
+            "return_window_days": (
+                "Days a customer has to ask for a return after delivery. Leave "
+                f"blank for {DEFAULT_RETURN_WINDOW_DAYS} days; set to "
+                f"{CLOSED_RETURN_WINDOW_DAYS} to stop accepting returns."
+            ),
+        }
+
+    def clean_timezone(self):
+        value = (self.cleaned_data.get("timezone") or "").strip()
+        if value and not is_valid_timezone(value):
+            raise forms.ValidationError("Unknown time zone.")
+        return value
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["timezone"].widget = SearchableTimezoneWidget()
 
 
 @admin.register(SiteSettings)
 class SiteSettingsAdmin(RoleAwareModelAdmin):
     """Singleton settings row — no add/delete, only edit."""
+
+    form = SiteSettingsForm
 
     # Settings are the sensitive surface ``settings.manage`` guards:
     # Admin and the superadmin tier above it, and no one else.
@@ -47,12 +113,11 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
             # in the merchant's only editing surface.
             "Store identity",
             {
-                "fields": ("name", "logo", "locale"),
+                "fields": ("name", "logo", "locale", "timezone"),
                 "description": (
-                    "<p>The name and mark the storefront shows. A blank name is "
-                    "published as blank, and the frontend falls back to its "
-                    "configured name; a logo is published to "
-                    "<code>/api/v1/store/config/</code> as an absolute URL.</p>"
+                    "<p>The store name and logo customers see. Leave the name "
+                    "blank to use the storefront's default name; the logo shows "
+                    "beside the name.</p>"
                 ),
             },
         ),
@@ -69,40 +134,28 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
             },
         ),
         (
-            # Store POLICY the returns gate reads, not a storefront display
-            # channel; without its own fieldset the column would be unreachable.
-            "Store policy (read by the returns gate; blank = store default)",
+            "Store policy (blank = store default)",
             {
                 "fields": ("return_window_days",),
-                # The fieldset description, not the field's ``help_text``:
-                # editing ``help_text`` would write a migration for prose.
                 "description": (
-                    "<p><strong>Return window.</strong> The days a customer has "
-                    "to request a return, counted from delivery where the goods "
-                    "have arrived and from the order date otherwise, with the "
-                    "last day counted as inside the window. Leave blank to "
-                    "publish the store default of "
-                    f"{DEFAULT_RETURN_WINDOW_DAYS} days. <strong>Set it to "
-                    f"{CLOSED_RETURN_WINDOW_DAYS} to close returns entirely:"
-                    " every return request is then refused, whatever the age of "
-                    "the order and including one made at the very moment of "
-                    "delivery, and the customer is told returns are not "
+                    "<p><strong>Return window.</strong> How many days a customer "
+                    "has to ask for a return after delivery. Leave blank to use "
+                    f"the store default of {DEFAULT_RETURN_WINDOW_DAYS} days. "
+                    "Set it to "
+                    f"{CLOSED_RETURN_WINDOW_DAYS} to close returns entirely: "
+                    "every return request is then declined, whatever the age of "
+                    "the order, and the customer is told returns are not "
                     "available rather than that the window expired.</p>"
                 ),
             },
         ),
         (
-            # Its own fieldset because it changes what every customer sees;
-            # the gating that acts on the flag lives elsewhere.
             "Store availability",
             {
                 "fields": ("maintenance_mode",),
                 "description": (
-                    "<p><strong>Maintenance mode</strong> publishes "
-                    "<code>maintenance_mode</code> on <code>/api/v1/store/config/</code>. "
-                    "The storefront's maintenance page and the gating that sends "
-                    "customers to it are SPEC-3-06; this switch only publishes "
-                    "the flag.</p>"
+                    "<p><strong>Pause store</strong> shows a maintenance page to "
+                    "customers. Turn it off to reopen the store.</p>"
                 ),
             },
         ),

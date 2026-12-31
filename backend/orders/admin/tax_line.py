@@ -1,3 +1,5 @@
+"""The view-only tax snapshot."""
+
 from django.contrib import admin
 
 from common.admin import RoleAwareModelAdmin
@@ -7,7 +9,7 @@ from ..models import OrderTaxLine
 
 @admin.register(OrderTaxLine)
 class OrderTaxLineAdmin(RoleAwareModelAdmin):
-    """View-only tax snapshots, written by checkout."""
+    """View-only: no role may add, change or delete a tax snapshot."""
 
     capability_map = {
         "view": "orders.read",

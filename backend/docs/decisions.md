@@ -284,3 +284,20 @@ once variant stock becomes enforceable end to end.
 - The old label survives only as the TRANSITION-ONLY `_OLD_LABEL` constant
   in that command, marked for deletion with the command in a follow-up
   once the production transition is verified (runbook §3d).
+
+---
+
+## 2026-12-29 — Licence terms revised: free own store to 500 orders (owner)
+
+- **Decision (owner):** supersedes the Additional Use Grant recorded on
+  2026-12-12. BSL 1.1, the Change Date and the Change License are unchanged.
+- **Free:** evaluation and demos, including client demos with no real payments
+  or orders; one live store selling your own goods or services, up to 500
+  completed orders per calendar month, with no sales limit and 60 days to
+  license or return below it, available once in any 12 months (a second overage
+  within them needs a Commercial License to keep running above the limit).
+- **Needs a Commercial License:** client stores (paid or unpaid), hosted or
+  multi-tenant services, and larger or additional stores. Sizes: single store,
+  five stores, unlimited stores.
+- **Contributions:** opening a pull request grants the Licensor the right to
+  relicense and sell the contribution; nothing is signed (`CONTRIBUTING.md`).

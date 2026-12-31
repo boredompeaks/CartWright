@@ -13,6 +13,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 
 from config.openapi import ERROR_ENVELOPE_REF
+from orders import api_docs
 
 from ..models import Order
 from ..serializers import OrderSerializer, with_order_read_relations
@@ -53,6 +54,7 @@ _ORDER_HISTORY_PAGE = inline_serializer(
 )
 
 
+@api_docs.order_list
 @extend_schema(
     parameters=[
         OpenApiParameter(
@@ -98,6 +100,7 @@ def order_list(request: Request) -> Response:
     )
 
 
+@api_docs.order_detail
 @extend_schema(
     responses={
         200: OrderSerializer,
@@ -108,9 +111,8 @@ def order_list(request: Request) -> Response:
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def order_detail(request: Request, order_id: int) -> Response:
-    """GET /account/orders/:id — the caller's OWN order only. Ownership is part
-    of the lookup, so a foreign order and an unknown id get the same uniform
-    404 (never a 403 that would leak the id's existence)."""
+    # Ownership is part of the lookup: a foreign order and an unknown id are the
+    # same 404.
     try:
         order = with_order_read_relations(Order.objects).get(
             id=order_id, user=request.user

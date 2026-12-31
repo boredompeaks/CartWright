@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.conf import settings
+from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import JsonResponse
@@ -11,15 +12,23 @@ from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
+from backoffice.audit_format import format_audit_entry
 from common import pressure
 from common.admission import admission_snapshot
 from common.models import AuditEvent
-from common.permissions import HasReportsRead, capability_required
+from common.permissions import (
+    HasReportsRead,
+    capability_required,
+    may_view_audit,
+)
 from config.openapi import ERROR_ENVELOPE_REF
+from ops import api_docs
 from orders.models import Order
 from products.models import StockMovement
 
 from .alerts import check_payment_failure_spike, last_backup_at
+from .health_probe import public_health
 from .models import SiteSettings
 from .services import (
     check_stock_alerts,
@@ -34,53 +43,14 @@ from .services import (
 # config).
 AUDIT_PAGE_SIZE = 50
 
-# What the anonymous probe may carry: release waiters gate on the HTTP status
-# alone, so the body needs only the checks that drive it plus the pre-launch
-# shipping marker. A whitelist, not a blacklist -- counts and ages stay staff-only
-# (notification_outbox_healthy is the one notification bool the status depends on).
-PUBLIC_HEALTH_CHECKS = (
-    "database",
-    "media_writable",
-    "shipping_configured",
-    "notification_outbox_healthy",
-)
-
-# Top-level keys /health/ strips; get_health() still computes them for the
-# dashboard and health_detail.
-STAFF_ONLY_HEALTH_KEYS = frozenset(
-    {
-        "pending_orders",
-        "carts",
-        "low_stock",
-        "out_of_stock",
-        "low_stock_threshold",
-        "stock_alert_checked",
-    }
-)
-
-
-def _public_health(health):
-    """Project get_health()'s full payload onto the public contract.
-
-    Subtract by name rather than rebuilding: the error-envelope seam substitutes arbitrary 503 bodies, and dropping unknown keys would swallow the envelope the middleware is about to wrap.
-    """
-    body = {k: v for k, v in health.items() if k not in STAFF_ONLY_HEALTH_KEYS}
-    checks = body.get("checks")
-    if checks is not None:
-        body["checks"] = {k: v for k, v in checks.items() if k in PUBLIC_HEALTH_CHECKS}
-    return body
-
 
 def health(request):
-    """Public health endpoint: deploy-relevant checks only, no network calls; 200 ok / 503 degraded is the contract release waiters poll.
+    """Public probe: 200 ok / 503 degraded is the contract release waiters poll.
 
-    Deliberately side-effect-free: alerting for a degraded pipeline runs from
-    the worker tick (``common.tasks.drain_notification_outbox``), never from a
-    probe that may be polled by every release waiter and blackbox check.
+    Side-effect-free; degraded-pipeline alerts come from the worker tick.
     """
-    health = get_health()
-    body = {**_public_health(health), "load": pressure.current()["state"]}
-    return JsonResponse(body, status=200 if health["status"] == "ok" else 503)
+    body = public_health.get()
+    return JsonResponse(body, status=200 if body["status"] == "ok" else 503)
 
 
 # The staff probe payload (ops.services.get_health). ``checks`` is a named
@@ -141,10 +111,8 @@ _HEALTH_DETAIL_SCHEMA = {
 }
 
 
+@api_docs.health_detail
 @extend_schema(
-    description="The full probe payload behind ``reports.read``: a ``status`` "
-    "of ok/degraded, a ``checks`` object, and staff counters (pending "
-    "orders, carts, low/out-of-stock counts and threshold).",
     responses={
         200: _HEALTH_DETAIL_SCHEMA,
         401: ERROR_ENVELOPE_REF,
@@ -152,9 +120,9 @@ _HEALTH_DETAIL_SCHEMA = {
     },
 )
 @api_view(["GET"])
+@accepts_api_key("reports.read")
 @permission_classes([HasReportsRead])
 def health_detail(request):
-    """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""
     health = get_health()
     # Staff only and never part of ``status``; absent until a first backup.
     last = last_backup_at() if health["checks"]["database"] else None
@@ -247,9 +215,8 @@ def dashboard(request):
     )
     out_of_stock_items = sellable_queryset().filter(sellable=0).order_by("name")[:10]
 
-    return render(
-        request,
-        "ops/dashboard.html",
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Store dashboard",
             "health": health,
@@ -262,8 +229,37 @@ def dashboard(request):
             "sales_series": sales_series,
             "sales_max_revenue": sales_max_revenue,
             "sales_summary": sales_summary,
-        },
+            "backoffice_live_refresh": True,
+            "show_activity": may_view_audit(request.user),
+        }
     )
+    return render(request, "ops/dashboard.html", context)
+
+
+AUDIT_QUERY_PARAMS = ("actor", "type", "date", "page")
+
+
+def _audit_query(params):
+    """The day asked for (or None) and why the query must be refused (or None)."""
+    unknown = sorted(set(params) - set(AUDIT_QUERY_PARAMS))
+    if unknown:
+        return None, f'"{unknown[0]}" is not a filter. Use actor, type or date.'
+    for name in ("actor", "type"):
+        # PostgreSQL refuses to compare text with a NUL byte.
+        if "\0" in params.get(name, ""):
+            return None, f"The {name} filter holds a NUL byte. Remove it."
+    raw_date = params.get("date")
+    if not raw_date:
+        return None, None
+    try:
+        day = parse_date(raw_date)
+    except ValueError:  # well formed but impossible, such as 2026-02-30
+        day = None
+    if day is None:
+        return None, (
+            f'"{raw_date}" is not a date. Use YYYY-MM-DD, for example 2026-01-31.'
+        )
+    return day, None
 
 
 @capability_required("staff.manage")
@@ -274,7 +270,9 @@ def audit_log(request):
     ``created_at`` is When, ``actor`` is Actor, ``event_type``/``category`` is
     Action, ``detail`` (incl. ``object_repr``) and ``request_id`` are Details.
     Filters: ``actor`` (exact username), ``type`` (exact ``event_type`` value),
-    ``date`` (``YYYY-MM-DD`` on ``created_at``; malformed/impossible dates are ignored).
+    ``date`` (``YYYY-MM-DD`` on ``created_at``). A malformed or impossible date,
+    a NUL byte or an unknown query name is a 400 that names it and lists no
+    entries, so an unfiltered trail is never mistaken for a filtered one.
 
     Decision (#186): ``AuditEvent`` is the sole source for this page, and
     every money/order-state writer feeds it at write time — the refund
@@ -297,35 +295,27 @@ def audit_log(request):
     event_type = request.GET.get("type")
     if event_type:
         entries = entries.filter(event_type=event_type)
-    raw_date = request.GET.get("date")
-    if raw_date:
-        # ``parse_date`` raises for impossible dates (2026-02-30), not just
-        # malformed ones; both are ignored like the absent filter.
-        try:
-            day = parse_date(raw_date)
-        except ValueError:
-            pass
-        else:
-            if day:
-                entries = entries.filter(created_at__date=day)
+    day, filter_error = _audit_query(request.GET)
+    if day:
+        entries = entries.filter(created_at__date=day)
+    if filter_error:
+        entries = entries.none()
     # Active filters ride the pagination links: page is the one param the
     # links replace, so ``?type=...&page=2`` stays within the filtered set.
     filter_params = request.GET.copy()
     filter_params.pop("page", None)
     paginator = Paginator(entries, AUDIT_PAGE_SIZE)
     page = paginator.get_page(request.GET.get("page"))
-    # PR177-delta1: template lookup of detail.items resolves a detail key
-    # named "items" first, so precompute its items here instead.
     for entry in page:
-        entry.detail_items = (
-            list(entry.detail.items()) if isinstance(entry.detail, dict) else []
-        )
-    return render(
-        request,
-        "ops/audit_log.html",
+        entry.display = format_audit_entry(entry)
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Audit log",
             "entries": page,
             "filter_querystring": filter_params.urlencode(),
-        },
+            "filter_error": filter_error,
+        }
     )
+    status = 400 if filter_error else 200
+    return render(request, "ops/audit_log.html", context, status=status)

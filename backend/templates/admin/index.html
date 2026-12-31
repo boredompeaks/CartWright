@@ -4,4 +4,19 @@
 {% block content %}
   {% ops_dashboard_cards %}
   {{ block.super }}
+  {% if backoffice_show_setup_modal %}
+  <div class="bo-setup-backdrop">
+    <div class="bo-setup-modal" role="dialog" aria-modal="true" aria-labelledby="bo-setup-title" aria-describedby="bo-setup-copy">
+      <h2 id="bo-setup-title">Welcome! Let's set up your store.</h2>
+      <p id="bo-setup-copy">We'll walk you through the essentials step by step.</p>
+      <div class="bo-setup-actions">
+        <a class="bo-setup-primary" href="{% url 'backoffice:wizard' %}">Get started</a>
+        <form method="post" action="{% url 'backoffice:setup_dismiss' %}">
+          {% csrf_token %}
+          <button type="submit" class="bo-setup-dismiss">Dismiss</button>
+        </form>
+      </div>
+    </div>
+  </div>
+  {% endif %}
 {% endblock %}

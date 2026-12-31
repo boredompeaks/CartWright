@@ -55,14 +55,22 @@ class SiteSettingsAuditTests(TestCase):
             if event.detail.get("action") == ACTION
         ]
 
-    def test_admin_fieldset_help_names_the_v1_config_endpoint(self):
-        # #79 PR4: staff-facing admin hints point at the canonical v1 path.
+    def test_admin_fieldset_help_is_merchant_facing(self):
         admin = SiteSettingsAdmin(SiteSettings, AdminSite())
         descriptions = " ".join(
             str(fieldset[1].get("description", "")) for fieldset in admin.fieldsets
         )
-        self.assertIn("/api/v1/store/config/", descriptions)
-        self.assertNotIn("/api/settings/", descriptions)
+        self.assertIn("Return window", descriptions)
+        for leak in (
+            "/api/v1/store/config/",
+            "/api/settings/",
+            "SPEC-3-06",
+            "returns gate",
+            "BCP 47",
+            "maintenance_mode",
+            "publish",
+        ):
+            self.assertNotIn(leak, descriptions)
 
     def test_change_writes_actor_and_only_changed_fields_diff(self):
         res = self.client.post(

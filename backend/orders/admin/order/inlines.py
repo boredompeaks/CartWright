@@ -1,3 +1,5 @@
+"""The order's line-item inlines."""
+
 from django.contrib import admin
 
 from ...models import OrderItem
@@ -7,7 +9,9 @@ class OrderItemInline(admin.TabularInline):
     model = OrderItem
     extra = 0
     can_delete = False
-    # Frozen purchase snapshots; an admin edit would falsify history.
+    # The frozen sku/variant_name snapshots render beside the product name they
+    # were taken from; the overrides below keep every column read-only, since an
+    # admin edit would falsify purchase history.
     fields = (
         "product",
         "product_name",
@@ -32,10 +36,12 @@ class OrderItemInline(admin.TabularInline):
 
 
 class OrderItemPackingInline(OrderItemInline):
-    """Item lines for packers, who lack orders.read, so money is withheld.
+    """The item lines as the PACKING operator needs them.
 
-    has_view_permission is needed because Django skips an inline whose
-    permissions are all false.
+    Packing does not hold ``orders.read``, so the per-line money is withheld.
+    ``has_view_permission`` is the one thing it adds: Django skips an inline
+    whose permissions are all false, and "what is in this parcel" is the point
+    of the surface - it stays a read.
     """
 
     fields = ("product_name", "sku", "variant_name", "quantity")

@@ -233,14 +233,17 @@ class BulkStockParityTests(ApiTestCase):
         sole = _product("sole", (4, True))
         sold_out = _product("sold-out", (2, True))
         hidden = _product("hidden", (3, False), (5, True))
+        restocked = _product("restocked", (0, True))
         # Sells out on the first item and comes back on the second.
         swap = _product("swap", (2, True), (0, True))
-        for product in (legacy, swap):
+        # The variant-less row is not sold: its opt-in stays armed, unmailed.
+        for product in (legacy, restocked, swap):
             self._optin(product)
         self._optin(sold_out, spent=True)
         items = [
             _item(swap, -2, "v0"),
             _item(legacy, 3),
+            _item(restocked, 3),
             _item(sole, -1),
             _item(sold_out, -2),
             _item(hidden, -3, "v0"),
@@ -343,7 +346,8 @@ class BulkStockEdgeTests(ApiTestCase):
         self.assertEqual(response.status_code, 201, response.data)
 
     def test_restocking_a_delisted_product_mails_nobody(self):
-        listed, delisted = _product("listed"), _product("delisted")
+        listed = _product("listed", (0, True))
+        delisted = _product("delisted", (0, True))
         Product.objects.filter(pk=delisted.pk).update(is_active=False)
         optins = {
             product: RestockNotification.objects.create(

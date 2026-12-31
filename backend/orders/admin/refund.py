@@ -1,3 +1,5 @@
+"""The read-only window onto issued refunds."""
+
 from django.contrib import admin
 
 from common.admin import RoleAwareModelAdmin
@@ -7,7 +9,13 @@ from ..models import Refund
 
 @admin.register(Refund)
 class RefundAdmin(RoleAwareModelAdmin):
-    """Read-only for finance; refunds are issued only through the shared writer."""
+    """A read-only window onto issued refunds.
+
+    ``refunds.create`` gates it, so finance reconciles the money and support
+    gets no page; no role gets add/change/delete (the superuser bypass
+    included), because a refund is issued only through the shared writer that
+    calls the gateway. Every field renders read-only.
+    """
 
     capability_map = {
         "view": "refunds.create",

@@ -1,0 +1,58 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+<div id="content-main">
+  <h1>API keys</h1>
+
+  <p>A key lets a script or plugin act as you, with only what you tick here and only while your roles allow it.</p>
+
+  {% if secret %}
+  <div class="module">
+    <p><strong>Copy this key now. It will not be shown again.</strong></p>
+    <p><code id="new-api-key">{{ secret }}</code></p>
+  </div>
+  {% endif %}
+
+  {% if not eligible %}
+    <p>Superuser accounts cannot have API keys. Sign in as a staff account to create one.</p>
+  {% elif not has_mfa %}
+    <p>Set up multi-factor authentication on your account before creating a key. Ask an administrator for an enrollment token.</p>
+  {% else %}
+  <form method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <input type="submit" value="Create key" class="default">
+  </form>
+  {% endif %}
+
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Key</th><th>May do</th><th>Owner</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+    {% for key in keys %}
+      <tr>
+        <td>{{ key.name }}</td>
+        <td><code>{{ key.prefix }}&hellip;</code></td>
+        <td>{% for label in key.labels %}{{ label }}{% if not forloop.last %}, {% endif %}{% endfor %}{% if key.refund_limit %} (up to {{ key.refund_limit }} {{ key.refund_currency }} each, {{ key.refund_daily_limit }} a day){% endif %}</td>
+        <td>{{ key.user.get_username }}</td>
+        <td>{{ key.created_at }}</td>
+        <td>{{ key.last_used_at|default:"Never" }}</td>
+        <td>{{ key.expires_at }}</td>
+        <td>
+          {{ key.status|capfirst }}
+          {% if not key.revoked_at %}
+            <form method="post" action="{% url 'backoffice:api_key_revoke' key.pk %}">
+              {% csrf_token %}
+              <input type="submit" value="Revoke">
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="8">No keys yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

@@ -21,10 +21,7 @@ from django.utils import timezone
 
 from common.models import AuditEvent
 from common.testing import ApiTestCase
-from orders import refunds as refunds_module
-from orders.management.commands import (
-    reconcile_refund_attempts as command_module,
-)
+from orders.management.commands import reconcile_refund_attempts as command_module
 from orders.models import Order, Refund
 from orders.provider import (
     REFUND_ATTEMPT_NOTE,
@@ -35,11 +32,13 @@ from orders.provider import (
 from orders.refunds import (
     RefundGatewayError,
     RefundRefused,
-    _execute_reservation,
+    execute_reservation,
     execute_reserved_refund,
     issue_refund,
     reserve_refund,
 )
+from orders.refunds import gateway as refund_gateway
+from orders.refunds import service as refund_service
 
 RECONCILE_MESSAGE = (
     "This order has a refund attempt whose gateway outcome is unknown; "
@@ -148,7 +147,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
             return "rfnd_M1"
 
         with mock.patch.object(
-            refunds_module, "refund_payment", side_effect=fake_gateway
+            refund_gateway, "refund_payment", side_effect=fake_gateway
         ):
             receipt = issue_refund(
                 self.request_by(),
@@ -165,7 +164,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
     def test_crash_after_call_sweeps_to_reconcile_required_and_blocks_next(self):
         order = self.captured_order()
         with mock.patch.object(
-            refunds_module,
+            refund_gateway,
             "refund_payment",
             side_effect=RefundGatewayError("timeout"),
         ):
@@ -189,7 +188,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
         self.assertEqual(row.status, "failed")
         self.assertEqual(row.failure_code, "reconcile_required")
 
-        with mock.patch.object(refunds_module, "refund_payment") as gateway:
+        with mock.patch.object(refund_gateway, "refund_payment") as gateway:
             with self.assertRaises(RefundRefused) as caught:
                 issue_refund(
                     self.request_by(),
@@ -275,11 +274,11 @@ class AttemptEvidenceTests(RefundInFlightBase):
         # The retry reopens the row (provider lookup with no gateway id is
         # NotFound by construction) and then dies before the next attempt.
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=_NotFound()
+            refund_gateway, "get_provider_adapter", return_value=_NotFound()
         ):
             with mock.patch.object(
-                refunds_module,
-                "_execute_reservation",
+                refund_service,
+                "execute_reservation",
                 side_effect=RuntimeError("process died"),
             ):
                 with self.assertRaises(RuntimeError):
@@ -287,7 +286,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
                         self.request_by(),
                         order_id=order.pk,
                         amount=Decimal("300.00"),
-                        reason="retry",
+                        reason=row.reason,
                         idempotency_key="keep-1",
                         source="test",
                     )
@@ -314,14 +313,15 @@ class AttemptEvidenceTests(RefundInFlightBase):
         self.lapse(reservation.refund)
         call_command("sweep_refund_reservations", stdout=StringIO())
 
-        with mock.patch.object(refunds_module, "refund_payment") as gateway:
+        with mock.patch.object(refund_gateway, "refund_payment") as gateway:
             with self.assertRaises(RefundRefused) as caught:
-                _execute_reservation(
+                execute_reservation(
                     reservation, self.request_by(), source="test", on_settled=None
                 )
         self.assertEqual(
             caught.exception.message,
-            "The refund reservation is no longer PENDING; the gateway was not called",
+            "The refund reservation changed before it was sent; the gateway was not "
+            "called. Check the refund, then retry.",
         )
         gateway.assert_not_called()
         row = Refund.objects.get(pk=reservation.refund.pk)
@@ -340,7 +340,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
             reserved_until=timezone.now() + timedelta(minutes=5),
             actor=self.staff,
         )
-        with mock.patch.object(refunds_module, "refund_payment") as gateway:
+        with mock.patch.object(refund_gateway, "refund_payment") as gateway:
             with self.assertRaises(RefundRefused) as caught:
                 execute_reserved_refund(
                     self.request_by(), refund_id=pending.pk, source="test"
@@ -549,19 +549,22 @@ class ReconcileCommandTests(RefundInFlightBase):
                 self.fetch_calls.append((payment_id, refund_id))
                 raise ProviderRefundNotFound(refund_id)
 
+            def list_refunds_for_payment(self, payment_id):
+                return []
+
             def create_refund(self, payment_id, amount_minor, idempotency_key):
                 self.create_calls.append((payment_id, amount_minor, idempotency_key))
                 return "rfnd_REISSUED"
 
         adapter = _RetryAdapter()
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
                 amount=Decimal("300.00"),
-                reason="retry after verified absence",
+                reason=row.reason,
                 idempotency_key="inflight-retry",
                 source="test",
             )
@@ -622,19 +625,22 @@ class ReconcileCommandTests(RefundInFlightBase):
                     return _record("rfnd_B", payment_id, 10000)
                 raise ProviderRefundNotFound(refund_id)
 
+            def list_refunds_for_payment(self, payment_id):
+                return []
+
             def create_refund(self, payment_id, amount_minor, idempotency_key):
                 self.create_calls.append((payment_id, amount_minor, idempotency_key))
                 return "rfnd_A_NEW"
 
         adapter = _Adapter()
         with mock.patch.object(
-            refunds_module, "get_provider_adapter", return_value=adapter
+            refund_gateway, "get_provider_adapter", return_value=adapter
         ):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
                 amount=Decimal("100.00"),
-                reason="retry after verified absence",
+                reason=attempt.reason,
                 idempotency_key="a-key",
                 source="test",
             )
@@ -816,8 +822,9 @@ class ReconcileCommandTests(RefundInFlightBase):
         Refund.objects.create(
             order=order,
             amount=Decimal("300.00"),
-            reason="echo already bound",
+            reason="another attempt's refund",
             kind=Refund.Kind.PARTIAL,
+            idempotency_key="another-attempt",
             status=Refund.Status.PROCESSED,
             gateway_refund_id="rfnd_R1",
             actor=self.staff,
@@ -945,9 +952,9 @@ class SweepVersusInFlightRaceTests(TransactionTestCase):
         def run():
             try:
                 with mock.patch.object(
-                    refunds_module, "refund_payment", side_effect=fake_gateway
+                    refund_gateway, "refund_payment", side_effect=fake_gateway
                 ):
-                    _execute_reservation(
+                    execute_reservation(
                         reservation, self.request, source="test", on_settled=None
                     )
             except Exception as exc:  # noqa: BLE001 -- asserted below

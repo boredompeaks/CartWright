@@ -61,6 +61,12 @@ class ShippingMethodAdmin(RoleAwareModelAdmin):
         return super().get_queryset(request).annotate(_rate_count=Count("rates"))
 
 
+class _AlwaysAppliedRelatedFilter(admin.RelatedFieldListFilter):
+    def has_output(self):
+        # Django drops a one-choice filter, and with it a value in the address.
+        return bool(self.used_parameters) or super().has_output()
+
+
 @admin.register(ShippingRate)
 class ShippingRateAdmin(RoleAwareModelAdmin):
     capability_map = SHIPPING_CAPABILITY_MAP
@@ -71,7 +77,7 @@ class ShippingRateAdmin(RoleAwareModelAdmin):
         "postal_code_prefix",
         "is_active",
     )
-    list_filter = ("is_active", "method")
+    list_filter = ("is_active", ("method", _AlwaysAppliedRelatedFilter))
     # Autocomplete, not a raw id box: method codes are the client-facing
     # identifiers, so typing an id would mint a method nobody can order.
     autocomplete_fields = ("method",)

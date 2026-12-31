@@ -41,6 +41,7 @@ from rest_framework.response import Response
 from rest_framework.test import APIRequestFactory
 from rest_framework.views import APIView
 
+from accounts.api_key_auth import KeyScopePermission
 from common.permissions import HasProductsWriteOrReadOnly
 from products.restock_views import IsAuthenticatedOrSubmittedEmail
 
@@ -352,8 +353,14 @@ def _effective_permission_classes(cls, initkwargs):
 
     Mirrors ``as_view``: an initkwarg wins, otherwise the class attribute --
     which is DRF's ``DEFAULT_PERMISSION_CLASSES`` when the view declares none.
+    The scope gate for API keys is left out: it only ever refuses a key, and lets
+    every other caller through to the classes returned here.
     """
-    return tuple(initkwargs.get("permission_classes", cls.permission_classes))
+    return tuple(
+        gate
+        for gate in initkwargs.get("permission_classes", cls.permission_classes)
+        if not issubclass(gate, KeyScopePermission)
+    )
 
 
 def _permission_probe(cls, initkwargs, method, body=None, actions=None):

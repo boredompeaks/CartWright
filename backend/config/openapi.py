@@ -14,8 +14,11 @@ the operationId collision warnings are the pre-S10 numeral-suffix
 resolution, kept so published operationIds do not change.
 """
 
+from django.core.exceptions import ImproperlyConfigured
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
+
+from config.api_docs import RESPONSE_NOTES
 
 # The one wire shape every error takes (common/errors.py), declared as a
 # component in SPECTACULAR_SETTINGS["APPEND_COMPONENTS"]. A dict response in
@@ -91,4 +94,35 @@ def type_blank_string_alternatives(result, generator, request, public):
                 type_node(value)
 
     type_node(result)
+    return result
+
+
+# Older spellings that mount the same views as their canonical path.
+DEPRECATED_ALIASES = (
+    "/api/v1/store/orders/guest-claim/",
+    "/api/v1/store/orders/guest-claim-account/",
+    "/api/v1/store/orders/guest-recovery/",
+    "/api/v1/store/products/inventory/adjustments/",
+)
+
+
+def deprecate_aliases(result, generator, request, public):
+    """Flag alias paths; a view-level flag would mark the canonical path too."""
+    for path in DEPRECATED_ALIASES:
+        for operation in result["paths"].get(path, {}).values():
+            operation["deprecated"] = True
+    return result
+
+
+def apply_response_notes(result, generator, request, public):
+    """Set each response description declared through ``config.api_docs``."""
+    for path, methods in result["paths"].items():
+        for method, operation in methods.items():
+            for code, note in operation.pop(RESPONSE_NOTES, {}).items():
+                if code not in operation["responses"]:
+                    raise ImproperlyConfigured(
+                        f"{method.upper()} {path} has a note for {code}, "
+                        "which it does not declare."
+                    )
+                operation["responses"][code]["description"] = note
     return result

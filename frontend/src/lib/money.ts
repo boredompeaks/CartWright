@@ -10,7 +10,8 @@ export function toHundredths(value: string): number {
 }
 
 /** Display-only: server-provided money strings, never arithmetic. */
-export function formatINR(value: string | number): string {
+export function formatINR(value: string | number | null): string {
+  if (value === null) return "Price unavailable";
   const n = typeof value === "string" ? Number(value) : value;
   if (Number.isNaN(n)) return String(value);
   return formatter.format(n);

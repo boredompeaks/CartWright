@@ -16,7 +16,14 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/lib/use-cart", () => ({
   useCart: () => ({
     data: {
-      items: [{ id: 1, quantity: 2, product: { name: "Rose", price: "500.00" } }],
+      items: [
+        {
+          id: 1,
+          quantity: 2,
+          variant: null,
+          product: { name: "Rose", price: "500.00", variants: [] },
+        },
+      ],
     },
     isPending: false,
     isError: false,

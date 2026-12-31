@@ -1,3 +1,5 @@
+"""Coupon administration."""
+
 from django.contrib import admin
 from django.utils import timezone
 
@@ -5,13 +7,16 @@ from common.admin import RoleAwareModelAdmin
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
 
+# The committed-uses count the coupon changelist displays (#236).
 from ..inventory import coupon_committed_uses
 from ..models import Coupon
 
 
 @admin.register(Coupon)
 class CouponAdmin(RoleAwareModelAdmin):
-    # No read-only split in the map, so every permission rides discounts.write.
+    # Promotions are marketing's domain and the map has no read-only split, so
+    # every permission rides ``discounts.write``; least privilege means no other
+    # role gets a coupon surface.
     capability_map = {
         "view": "discounts.write",
         "add": "discounts.write",
@@ -36,16 +41,28 @@ class CouponAdmin(RoleAwareModelAdmin):
     readonly_fields = ("used_count",)
 
     def save_model(self, request, obj, form, change):
-        """Audit the before and after of an edit. The old value is read from
-        the database because save_form has already changed obj.
+        """Record the real before -> after value of a promotion edit.
+
+        Django's own changelist-edit LogEntry names the column but not what it
+        changed from or to. The snapshot is read from the DATABASE, not off the
+        instance, because ``save_form`` has already applied the submitted values
+        by the time ``save_model`` runs.
         """
         if not change:
+            super().save_model(request, obj, form, change)
             return
         stored = (
             type(obj).objects.filter(pk=obj.pk).values_list(*self.list_editable).first()
         )
         before = dict(zip(self.list_editable, stored or (), strict=False))
-        super().save_model(request, obj, form, change)
+        # Checkout moves used_count while this form is open: never write it back.
+        obj.save(
+            update_fields=[
+                f.name
+                for f in obj._meta.concrete_fields
+                if not f.primary_key and f.name != "used_count"
+            ]
+        )
         changes = model_field_changes(obj, self.list_editable, before=before)
         if changes:
             log_mutation(
@@ -59,8 +76,8 @@ class CouponAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Usage")
     def usage_display(self, obj):
-        # wt38-delta1 (#236): counter plus capped COD redemptions, so a limit
-        # raise is judged against effective use.
+        # wt38-delta1 (#236): show effective uses (counter + capped COD
+        # redemptions) so a limit raise is judged against the truth.
         committed = coupon_committed_uses(obj)
         if obj.usage_limit is None:
             return f"{committed} / ∞"

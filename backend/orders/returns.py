@@ -50,7 +50,7 @@ from .models import (
     ReturnStatus,
     return_transition_allowed,
 )
-from .refunds import RefundGatewayError, RefundRefused, _echo_candidate, issue_refund
+from .refunds import RefundGatewayError, RefundRefused, echo_candidate, issue_refund
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 from .tax import RETURN_KEY_PREFIX, refund_tax_share
 
@@ -348,7 +348,7 @@ def refund_due_for_return(return_request):
                 return True
             return (
                 existing.failure_code == Refund.FailureCode.RESERVATION_EXPIRED
-                and _echo_candidate(order, existing) is not None
+                and echo_candidate(order, existing) is not None
             )
         return True
 
@@ -556,6 +556,7 @@ def issue_refund_for_return(return_request, *, request):
         amount=amount,
         reason=reason,
         idempotency_key=_refund_key(return_request),
+        key_is_identity=True,
         source="admin",
     )
     if receipt.refund.status != Refund.Status.PROCESSED:

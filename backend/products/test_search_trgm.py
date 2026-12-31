@@ -47,7 +47,8 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         )
         # Only Rose carries a sized variant (30), distinct from product size.
         self.p_rose.variants.update(size_value=Decimal("30.00"))
-        # Variant-less legacy row: sells from its product-level columns.
+        # Variant-less legacy row: still lists, but has no variant price,
+        # stock or size (strict variant authority, no legacy fallback).
         self.p_legacy = Product.objects.create(
             name="Legacy Musk",
             description="Deep resinous musk.",
@@ -176,9 +177,9 @@ class CatalogueSearchTrgmTests(ApiTestCase):
 
     def test_in_stock_true_uses_the_sellable_definition(self):
         _res, ids = self._ids({"in_stock": "true"})
-        # Newest-first default: legacy (legacy column), jasmine, rose.
-        # Oud is out: its only variant is at 0 despite the legacy column.
-        self.assertEqual(ids, [self.p_legacy.id, self.p_jasmine.id, self.p_rose.id])
+        # Newest-first default: jasmine, rose. Oud is out (its only variant
+        # is at 0) and variant-less legacy has no sellable stock.
+        self.assertEqual(ids, [self.p_jasmine.id, self.p_rose.id])
         _res, ids = self._ids({"in_stock": "false"})
         self.assertEqual(
             set(ids),
@@ -197,7 +198,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
             is_active=False,
         )
         _res, ids = self._ids({"in_stock": "true"})
-        self.assertEqual(ids, [self.p_legacy.id, self.p_jasmine.id, self.p_rose.id])
+        self.assertEqual(ids, [self.p_jasmine.id, self.p_rose.id])
         # Without the filter (or with in_stock=false) Oud is still listed:
         # it has an active variant, it is merely out of stock.
         for params in ({}, {"in_stock": "false"}):
@@ -214,9 +215,9 @@ class CatalogueSearchTrgmTests(ApiTestCase):
                 )
 
     def test_in_stock_includes_sellable_one(self):
-        # Boundary: sellable EXACTLY 1 (active variant stock=1, legacy
-        # column 10) is in stock — a `> 1` filter would wrongly drop it,
-        # while Oud at sellable 0 stays excluded in the same literal list.
+        # Boundary: sellable EXACTLY 1 (active variant stock=1) is in stock
+        # — a `> 1` filter would wrongly drop it, while Oud at sellable 0
+        # and the variant-less legacy row stay excluded.
         p_one = self.make_product(
             name="Solo Amber",
             category="Woody",
@@ -229,16 +230,18 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         _res, ids = self._ids({"in_stock": "true"})
         self.assertEqual(
             ids,
-            [p_one.id, self.p_legacy.id, self.p_jasmine.id, self.p_rose.id],
+            [p_one.id, self.p_jasmine.id, self.p_rose.id],
         )
 
-    def test_size_matches_product_size_or_variant_size(self):
+    def test_size_matches_active_variant_size_only(self):
+        # Only active variant size_value is the size authority; Product.size
+        # (legacy column) is not a catalogue filter input any more.
         _res, ids = self._ids({"size": "75"})
-        self.assertEqual(ids, [self.p_legacy.id])
+        self.assertEqual(ids, [])
         _res, ids = self._ids({"size": "30"})
         self.assertEqual(ids, [self.p_rose.id])
         _res, ids = self._ids({"size": "50"})
-        self.assertEqual(set(ids), {self.p_rose.id, self.p_jasmine.id})
+        self.assertEqual(ids, [])
         _res, ids = self._ids({"size": "999"})
         self.assertEqual(ids, [])
         # Boundary values are valid sizes that simply match nothing.
@@ -260,7 +263,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         _res, ids = self._ids({"size": "99"})
         self.assertEqual(ids, [])
         res, _ids = self._ids({"facets": "1"})
-        self.assertEqual(res.data["facets"]["sizes"], [30, 50, 75, 100])
+        self.assertEqual(res.data["facets"]["sizes"], [30])
 
     def test_invalid_size_is_a_400_naming_the_field(self):
         # task: PR210-delta1 — the field is named in the envelope details.
@@ -300,8 +303,8 @@ class CatalogueSearchTrgmTests(ApiTestCase):
                     {"value": "Oriental", "count": 1},
                     {"value": "Woody", "count": 1},
                 ],
-                "price_bounds": {"min": "50.00", "max": "300.00"},
-                "sizes": [30, 50, 75, 100],
+                "price_bounds": {"min": "100.00", "max": "300.00"},
+                "sizes": [30],
             },
         )
         self.assertEqual(len(ids), 4)
@@ -317,7 +320,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
             {
                 "categories": [{"value": "Floral", "count": 2}],
                 "price_bounds": {"min": "100.00", "max": "300.00"},
-                "sizes": [30, 50],
+                "sizes": [30],
             },
         )
 
@@ -367,10 +370,16 @@ class CatalogueSearchTrgmTests(ApiTestCase):
     # -- Pre-existing params stay compatible ----------------------------------
 
     def test_existing_filters_and_ordering_regressions(self):
+        # The variant-less row has no price, so it is last both ways.
         _res, ids = self._ids({"ordering": "price"})
         self.assertEqual(
             ids,
-            [self.p_legacy.id, self.p_rose.id, self.p_oud.id, self.p_jasmine.id],
+            [self.p_rose.id, self.p_oud.id, self.p_jasmine.id, self.p_legacy.id],
+        )
+        _res, ids = self._ids({"ordering": "-price"})
+        self.assertEqual(
+            ids,
+            [self.p_jasmine.id, self.p_oud.id, self.p_rose.id, self.p_legacy.id],
         )
         _res, ids = self._ids({"category": "floral", "min_price": "150"})
         self.assertEqual(ids, [self.p_jasmine.id])

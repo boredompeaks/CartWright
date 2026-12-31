@@ -15,7 +15,7 @@ import sys
 from . import __version__
 
 DEFAULT_REGISTRY = "ghcr.io/boredompeaks"
-# PR201-delta1: ghcr-publish/release compute ghcr.io/<repo>-backend; repo is cartwright.
+# ghcr-publish/release compute ghcr.io/<repo>-backend; repo is cartwright.
 DEFAULT_IMAGE_NAME = "cartwright-backend"
 DEFAULT_COMPOSE = "docker-compose.yml"
 DEFAULT_VERSION = "latest"
@@ -70,7 +70,7 @@ def _capture(cmd, env=None):
 
 
 def _compose_services(compose, env=None):
-    # PR201-delta3: validate names before migrate/up, so a typo migrates nothing.
+    # Validate names before migrate/up, so a typo migrates nothing.
     rc, out = _capture(
         ["docker", "compose", "-f", compose, "config", "--services"], env=env
     )
@@ -78,7 +78,7 @@ def _compose_services(compose, env=None):
 
 
 def _database_is_fresh(compose, env=None):
-    # PR201-delta3: only a table-less DB is provably fresh; anything else is not.
+    # Only a table-less DB is provably fresh; anything else is not.
     cmd = ["docker", "compose", "-f", compose, "run", "--rm", "backend"]
     cmd += ["python", "manage.py", "shell", "-c", _FRESH_DB_PROBE]
     rc, out = _capture(cmd, env=env)
@@ -102,7 +102,7 @@ def build_parser():
 
     p = sub.add_parser("image", help="print the image reference")
     p.add_argument("--image", help="full image reference (wins over --tag)")
-    p.add_argument("--tag", dest="version", help="image tag, e.g. v0.1.0")
+    p.add_argument("--tag", dest="version", help="image tag, e.g. v1.0.0")
 
     p = sub.add_parser("pull", help="pull the image")
     p.add_argument("--image")
@@ -155,7 +155,7 @@ def main(argv=None):
     if args.command == "up":
         image = image_ref(image=args.image, version=args.version)
         env = _compose_env(image)
-        # PR201-delta3: validate services first; a typo must not migrate then fail.
+        # Validate services first; a typo must not migrate then fail.
         if args.services:
             rc, known = _compose_services(args.compose, env=env)
             if rc != 0:
@@ -172,7 +172,7 @@ def main(argv=None):
                     file=sys.stderr,
                 )
                 return 2
-        # PR201-delta3: auto-migrate a provably fresh DB; existing DB needs --migrate.
+        # Auto-migrate a provably fresh DB; existing DB needs --migrate.
         wants_backend = not args.services or "backend" in args.services
         migrate = args.migrate
         if args.migrate:

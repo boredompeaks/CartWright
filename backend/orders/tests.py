@@ -42,11 +42,12 @@ from config.settings import _env_currency
 from orders import events as order_events
 from orders import state as order_state
 from orders.admin import OrderAdmin
+from orders.checkout.writer import mint_order_reservations
 from orders.inventory import CouponUsageExceeded, commit_order_sale
 from orders.models import Coupon, Order, OrderItem, OrderStatusEvent, PaymentEvent
 from orders.serializers import OrderItemSerializer, OrderSerializer
 from orders.views import payment as payment_views
-from orders.views.checkout import _mint_order_reservations, apply_coupon
+from orders.views.checkout import apply_coupon
 from orders.views.payment import create_payment
 from products.models import Product, StockMovement, StockReservation
 from shipping.models import ShippingMethod, ShippingRate
@@ -2928,9 +2929,13 @@ class OrderStateSourceTests(SimpleTestCase):
     """orders.state is the single source of truth for the order machine: the constants are aliases of the same objects, and the current edges are pinned so a redefined copy cannot go unnoticed."""
 
     def test_machine_constants_are_single_sourced(self):
+        from orders.admin.order import bulk_status, model_admin
         from orders.views import admin as orders_views_admin
 
         self.assertIs(Order.STATUS_CHOICES, order_state.STATUS_CHOICES)
+        self.assertIs(bulk_status.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS)
+        self.assertIs(model_admin.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS)
+        self.assertIs(model_admin.transition_allowed, order_state.transition_allowed)
         self.assertIs(
             orders_views_admin.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS
         )
@@ -4616,7 +4621,7 @@ class ReservationLifecycleTests(OrderTestBase):
         )
         # Re-run the view's mint for the same order; the duplicate create hits the real constraint and
         # the fallback fires.
-        _mint_order_reservations(
+        mint_order_reservations(
             order, order.items.select_related("product").all(), self.buyer
         )
         hold.refresh_from_db()
@@ -4632,7 +4637,7 @@ class ReservationLifecycleTests(OrderTestBase):
         hold = order.stock_reservations.get()
         line = order.items.get()
         StockReservation.objects.filter(pk=hold.pk).update(variant=None)
-        _mint_order_reservations(
+        mint_order_reservations(
             order, order.items.select_related("product").all(), self.buyer
         )
         hold.refresh_from_db()
@@ -5764,6 +5769,7 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
             stock=1000,
             category="Floral",
         )
+        product.variants.create(name="Default", price=Decimal("500.00"), stock=1000)
 
         for iteration in range(20):
             coupon = Coupon.objects.create(

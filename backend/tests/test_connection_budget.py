@@ -39,6 +39,15 @@ class PlanTests(SimpleTestCase):
                 self.assertEqual(budget.per_release, per_release)
                 self.assertTrue(budget.fits)
 
+    def test_a_fraction_of_a_cpu_never_adds_a_process(self):
+        # cpu share -> (web workers, threads, celery)
+        for cores, expected in ((0.5, (2, 6, 2)), (3.9, (3, 6, 3))):
+            with self.subTest(cores=cores):
+                budget = budget_module.plan(197, cores, 16384, {})
+                self.assertEqual(sizes(budget), expected)
+                # gunicorn refuses "--workers 3.0".
+                self.assertEqual({type(n) for n in sizes(budget)}, {int})
+
     def test_scarce_connections_shrink_celery_before_web(self):
         budget = budget_module.plan(15, 8, 16384, {})
         self.assertEqual(sizes(budget), (1, 4, 1))

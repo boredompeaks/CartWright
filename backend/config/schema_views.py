@@ -30,6 +30,7 @@ from urllib.parse import quote
 from django.http import HttpResponse, JsonResponse
 from django.utils import translation
 from django.utils.html import escape
+from drf_spectacular.utils import extend_schema_view
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularRedocView,
@@ -38,7 +39,10 @@ from drf_spectacular.views import (
 from rest_framework import exceptions
 from rest_framework.response import Response
 
+from config import api_docs
 
+
+@extend_schema_view(get=api_docs.schema)
 class CachedSchemaAPIView(SpectacularAPIView):
     """Generate the OpenAPI document once per (process, request identity).
 

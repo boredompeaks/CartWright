@@ -135,8 +135,6 @@ reportlab==5.2.0
 # HarfBuzz shaping, so reportlab sets Indic scripts correctly.
 uharfbuzz==0.57.0
 coverage==7.18.0
-# Property-based tests (orders/tests_admin_properties.py).
-hypothesis==6.179.0
 # GATE-1 (2026-10-04): ruff is both the linter and the FORMATTER OF RECORD
 # for this tree (config: backend/pyproject.toml; gate: the `lint` job in
 # .github/workflows/backend-tests.yml). Pinned like everything else above
@@ -188,3 +186,6 @@ pip-tools==7.7.0
 #     does. With only simple_output set, mutmut dies on a cp1252 console with
 #     UnicodeEncodeError on the braille character it writes to stdout.
 mutmut==2.5.1
+
+# Property-based tests (test-only, so not in requirements-prod.in).
+hypothesis==6.179.0

@@ -1,3 +1,5 @@
+"""The view-only status trail."""
+
 from django.contrib import admin
 
 from common.admin import RoleAwareModelAdmin
@@ -7,9 +9,11 @@ from ..models import OrderStatusEvent
 
 @admin.register(OrderStatusEvent)
 class OrderStatusEventAdmin(RoleAwareModelAdmin):
-    """View-only: the trail is append-only, superusers included.
+    """View-only surface for the append-only trail.
 
-    The model save guard is the second layer.
+    Staff holding ``orders.read`` can read it; no role gets add/change/delete
+    and even the superuser bypass is refused there. Every field renders
+    read-only; the model save guard is the second immutable layer.
     """
 
     capability_map = {

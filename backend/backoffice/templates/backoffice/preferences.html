@@ -1,0 +1,47 @@
+{% extends "admin/base_site.html" %}
+{% load timezone_tags %}
+
+{% block content %}
+<div id="content-main">
+  <h1>Preferences</h1>
+
+  <p>
+    These settings apply to your own staff account only.
+    {% if is_superuser %}
+      You are signed in as a full-access superuser, which can reach every part of the admin.
+    {% elif roles %}
+      Your staff role{{ roles|length|pluralize }}: {{ roles|join:", " }}.
+    {% else %}
+      Your account has no staff role assigned yet.
+    {% endif %}
+  </p>
+
+  <form method="post" novalidate>
+    {% csrf_token %}
+    {{ form.as_p }}
+    <input type="submit" value="Save preferences" class="default">
+  </form>
+
+  <dl class="module">
+    <dt>Time zone</dt>
+    <dd>
+      {% store_timezone_name as store_tz %}
+      Your time zone overrides how dates and times are shown to you. Leave
+      blank to use the store time zone (currently {{ store_tz }}). Exports
+      always use the store time zone.
+    </dd>
+    <dt>Language</dt>
+    <dd>
+      Controls the language of admin labels and messages. Leave blank to use
+      the store default (currently {{ resolved.language }}).
+    </dd>
+    <dt>Theme</dt>
+    <dd>
+      Controls the admin colour scheme. System follows your device's light or
+      dark setting.
+    </dd>
+  </dl>
+
+  <p><a href="{% url 'backoffice:wizard' %}">Open the setup guide</a></p>
+</div>
+{% endblock %}

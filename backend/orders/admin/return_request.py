@@ -1,3 +1,5 @@
+"""The staff half of a customer return."""
+
 from django import forms
 from django.contrib import admin, messages
 from django.db import transaction
@@ -8,7 +10,9 @@ from common.permissions import user_has_capability
 
 from .. import refunds as refunds_core
 
-# The return machine lives on the model, deliberately not in orders.state.
+# The order machine lives in orders.state; the return row and its own machine
+# stay here, out of orders.state on purpose (that module is audited and holds
+# the order dimensions only).
 from ..models import (
     ReturnRequest,
     ReturnRequestLine,
@@ -16,7 +20,9 @@ from ..models import (
     return_transition_allowed,
 )
 
-# Transitions and their hooks (including the approval refund) run in this seam.
+# The return lifecycle's write seam: hooks (including the approval refund)
+# run here rather than in the admin, so a future event layer can join the
+# same seam.
 from ..returns import (
     ReturnTransitionRefused,
     ensure_refund_capability,
@@ -25,36 +31,49 @@ from ..returns import (
     transition_return,
 )
 
-# Read and write are separate so a role can see the queue without deciding.
+# The return-request surface: read is ``returns.read`` and every write is
+# ``returns.write``, so a role can be given the queue without the decision.
 RETURNS_READ = "returns.read"
+
+
 RETURNS_WRITE = "returns.write"
+
 
 RETURN_CAPABILITY_MAP = {
     "view": RETURNS_READ,
-    # The customer's ask, filed through the API; a hand-written row is a return
-    # nobody asked for.
+    # The CUSTOMER's ask, filed through the API seam; a hand-written row here
+    # would be a return nobody asked for.
     "add": None,
     "change": RETURNS_WRITE,
-    # Deleting erases the review trail, so not even a superuser can.
+    # Deleting one erases the review trail, so not even the superuser bypass
+    # reaches the form.
     "delete": None,
 }
 
 
 class ReturnRequestAdminForm(forms.ModelForm):
-    """The machine check lives here, not in save_model: an aborted save_model
-    is still logged by log_change as a change that never happened. Reads old
-    under select_for_update; ReturnRequest.save re-checks the edge.
+    """The change form's machine check, and the operator's answer when it fails.
+
+    Putting the check here rather than in ``save_model`` is deliberate: an
+    aborted ``save_model`` still gets logged by Django's ``log_change``, which
+    would leave a "Changed status" entry on a row that never moved. ``old`` is
+    read under ``select_for_update()`` inside the view's transaction, and
+    ``ReturnRequest.save`` re-checks the edge regardless, so the guarantee is
+    engine-independent.
     """
 
     class Meta:
         model = ReturnRequest
+        # The admin overrides this with its own field list; the declaration here
+        # is what lets the form be built and unit-tested on its own.
         fields = ("status",)
 
     def clean_status(self):
         status = self.cleaned_data["status"]
         if not self.instance.pk:
-            # Unreachable (add is disabled); avoids DoesNotExist for a row with
-            # no pk.
+            # The add form cannot be reached, so a row with no pk never gets
+            # here; the guard keeps the lookup honest rather than raising
+            # DoesNotExist.
             return status
         with transaction.atomic():
             old = (
@@ -71,9 +90,12 @@ class ReturnRequestAdminForm(forms.ModelForm):
 
 
 def _needs_unwrapped_changeform(request):
-    """True only for a POST into a status with a before-save hook: it may call
-    a gateway, and an outer transaction would turn the refund reservation's
-    commit into a savepoint.
+    """Whether this changeform POST must run without Django's atomic wrapper.
+
+    Only a POST that moves the return into a status with a before-save hook
+    needs the unwrapped path: the hook may call a payment gateway, and an
+    outer transaction would reduce the refund reservation's commit to a
+    savepoint. Everything else keeps Django's normal wrapper.
     """
     if request.method == "POST":
         return has_transition_hooks(request.POST.get("status"), phase="before_save")
@@ -81,7 +103,8 @@ def _needs_unwrapped_changeform(request):
 
 
 class ReturnRequestLineInline(admin.TabularInline):
-    """The customer's recorded quantities, read-only."""
+    """The recorded quantities, read-only: the customer filed them through
+    the API seam, and staff review them here rather than rewriting them."""
 
     model = ReturnRequestLine
     extra = 0
@@ -96,17 +119,24 @@ class ReturnRequestLineInline(admin.TabularInline):
         return False
 
     def has_view_permission(self, request, obj=None):
-        # Django checks inline permissions separately and no role holds line
-        # model permissions, so without this the rows are invisible to
-        # returns.read staff.
+        # Django permission-checks inlines separately from the parent, and
+        # no role carries ReturnRequestLine model permissions: without this
+        # the rows would be invisible to the very staff the parent's
+        # returns.read capability admits. Visibility follows the parent's
+        # read capability; add/change/delete stay denied above.
         user = request.user
         return user.is_superuser or user_has_capability(user, RETURNS_READ)
 
 
 @admin.register(ReturnRequest)
 class ReturnRequestAdmin(RoleAwareModelAdmin):
-    """Review a return and walk its status. No scoped door, list_editable or
-    bulk action: the change form is the one admin write path.
+    """The staff half of a return: review it, then walk it.
+
+    The queue is the changelist and the decision is the ``status`` field,
+    checked by ``ReturnRequestAdminForm.clean_status`` and again by
+    ``ReturnRequest.save``; the customer's own input renders read-only. There is
+    deliberately no scoped second door, and no ``list_editable`` cell or bulk
+    action, so the change form is the ONE admin write path.
     """
 
     form = ReturnRequestAdminForm
@@ -122,7 +152,8 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
         "updated_at",
     )
     list_filter = ("status", "reason_code", "created_at")
-    # Staff find a request by order reference; pk for parity with RefundAdmin.
+    # The order reference is how staff find the request; the pk is here for the
+    # same reason RefundAdmin carries it.
     search_fields = ("id", "order__id", "order__order_number", "reason_code")
     readonly_fields = (
         "order",
@@ -137,8 +168,10 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
     date_hierarchy = "created_at"
 
     def get_inline_instances(self, request, obj=None):
-        # Read-only inline: leave it off POST so the one-field status POST
-        # needs no management-form data.
+        # The line inline is a read-only display: it has nothing to submit,
+        # so it joins only the rendered form. Excluding it on POST keeps
+        # the one-field status POST contract (and the transition seam it
+        # drives) free of inline management-form requirements.
         if request.method == "POST":
             return []
         return super().get_inline_instances(request, obj)
@@ -151,19 +184,28 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Refund")
     def refund_label(self, return_request):
-        """The refund's id only. Refund.__str__ carries money, and support
-        holds returns.write without refunds.create.
+        """The refund's id, never its amount or kind.
+
+        ``Refund.__str__`` carries the money, and support has returns.write
+        without refunds.create; rendering the FK directly would widen what
+        this queue shows beyond the refund capability.
         """
         if return_request.refund_id is None:
             return "—"
         return f"Refund #{return_request.refund_id}"
 
     def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
-        """Run hooked moves without Django's atomic wrapper. The approval
-        hook's two-phase refund must commit its PENDING reservation before the
-        gateway call, or a later rollback could erase a refund the provider
-        already made. transition_return keeps the status write atomic and re-
-        checks under lock.
+        """Run hooked moves without Django's outer transaction.
+
+        Django wraps an admin POST in one ``transaction.atomic()``. The
+        approval hook calls the two-phase refund writer, whose PENDING
+        reservation must be committed BEFORE the gateway call; an outer
+        transaction would reduce that commit to a savepoint and let a later
+        rollback erase a refund the provider already moved. So a status
+        with a before-save hook runs the same view without the wrapper;
+        :func:`transition_return` keeps the status write itself atomic and
+        re-checks it under the row lock. Other statuses keep Django's
+        wrapper unchanged.
         """
         try:
             if _needs_unwrapped_changeform(request):
@@ -176,8 +218,12 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
             return HttpResponseRedirect(request.path)
 
     def save_model(self, request, obj, form, change):
-        """Route the move through the lifecycle seam, which re-checks the edge
-        under lock and runs hooks (the approval refund).
+        """Route the status move through the lifecycle seam.
+
+        The form already checked the edge for the operator; the seam
+        re-checks it under the row lock, runs the target status's hooks
+        (the approval refund) and writes the status and its refund link
+        together.
         """
         old = None
         if change:
@@ -187,12 +233,14 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
                 .first()
             )
         if old is None:
-            # Add is disabled; keep base behaviour rather than invent a
-            # transition.
+            # Add is disabled, but keep the base behaviour if that ever
+            # changes rather than inventing a transition.
             return super().save_model(request, obj, form, change)
 
-        # #114 slice 2: the due check refuses inexact amounts with
-        # RefundRefused; surface it as a message, not a 500.
+        # The due check computes the return gross, which since #114 slice 2
+        # refuses inexact amounts with RefundRefused; surface that through
+        # the same ReturnTransitionRefused channel changeform_view already
+        # turns into an operator message, instead of a 500.
         try:
             refund_due = (
                 old != ReturnRequest.Status.APPROVED
@@ -202,9 +250,11 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
         except refunds_core.RefundRefused as exc:
             raise ReturnTransitionRefused(exc.message) from exc
         if refund_due:
-            # Approval moves money, so it needs the refund capability:
-            # returns.write must not be a refund backdoor. The hook re-checks,
-            # so a balance change in between cannot slip past.
+            # Approval is the money move now, so it carries the same
+            # capability as direct refund issuance; returns.write alone
+            # must not become a refund backdoor. The hook checks again at
+            # the seam, so a balance that changes between this early check
+            # and the refund call cannot slip past it.
             ensure_refund_capability(request.user, obj)
 
         saved = transition_return(

@@ -138,13 +138,13 @@ def onboarding(request):
         }
         for role in STAFF_ROLES
     ]
-    return render(
-        request,
-        "admin/onboarding.html",
+    context = admin.site.each_context(request)
+    context.update(
         {
             "title": "Staff onboarding",
             "roles": roles,
             "surface_count": len(surfaces),
             "is_superuser": request.user.is_superuser,
-        },
+        }
     )
+    return render(request, "admin/onboarding.html", context)
