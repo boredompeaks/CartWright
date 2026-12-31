@@ -44,6 +44,7 @@ from ..state import (
     ADMIN_FULFILMENT_NEXT,
     ALLOWED_TRANSITIONS,
     CAPTURED_MONEY_PAYMENT_STATUSES,
+    COD_COLLECTED_ADVICE,
     FULFILMENT_QUEUE_STATUSES,
     PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_API_CANCEL,
@@ -277,6 +278,11 @@ def admin_order_fulfill(request, order_id):
             actor=request.user,
             trigger=TRIGGER_ADMIN_API_FULFIL,
         )
+        short = []
+        if target == "delivered":
+            short = shipping_lifecycle.collect_cod_on_delivery(
+                order, actor=request.user
+            )
         # Side effects ride the same atomic block, after the audit row.
         notify_transition(order, previous_status, target)
         # Privileged-action record the admin surface would have written.
@@ -300,6 +306,7 @@ def admin_order_fulfill(request, order_id):
                 "from_status": previous_status,
                 "to_status": target,
                 "trigger": TRIGGER_ADMIN_API_FULFIL,
+                **({"stock_not_taken": short} if short else {}),
             },
             source=AuditEvent.Source.API,
         )
@@ -382,6 +389,15 @@ def admin_order_cancel(request, order_id):
                     f"'{order.payment_status}' is held against order "
                     f"'{order.status}'. Issue a refund instead "
                     f"(POST /api/v1/admin/orders/<id>/refund/).",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if order.payment_status == "cod_collected":
+            return Response(
+                {
+                    "error": "Order cannot be cancelled: cash on delivery is "
+                    f"already recorded for it. {COD_COLLECTED_ADVICE}",
                 },
                 status=status.HTTP_409_CONFLICT,
             )

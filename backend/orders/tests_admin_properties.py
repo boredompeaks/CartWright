@@ -116,7 +116,9 @@ class StatusChangeProperties(_OrderCase):
 
         for order, (old, payment) in zip(orders, rows, strict=True):
             expected = (
-                old == "pending" and payment not in CAPTURED_MONEY_PAYMENT_STATUSES
+                old == "pending"
+                and payment not in CAPTURED_MONEY_PAYMENT_STATUSES
+                and payment != "cod_collected"
             )
             self.assertEqual(str(order) in promised, expected)
             self.assert_moved_or_untouched(order, old, "cancelled", expected)

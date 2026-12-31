@@ -307,7 +307,8 @@ admin_fulfil = operation(
     "Advance an order's fulfilment",
     "Moves an order one step: confirmed, shipped, delivered. Name the step in "
     "`to_status` so a repeat is refused instead of advancing again; API keys "
-    "must send it and an Idempotency-Key. " + key_scope("orders.fulfill"),
+    "must send it and an Idempotency-Key. Delivering a cash-on-delivery order "
+    "records its cash as received and takes the stock. " + key_scope("orders.fulfill"),
     sends={"to_status": "shipped"},
     returns={
         "message": "Order status advanced to shipped",

@@ -123,8 +123,17 @@ def _require_no_queued_capture(order):
     return []
 
 
+def _require_no_collected_cash(order):
+    """The gateway cannot refund cash, so a cancel would keep it on a dead order."""
+    if order.payment_status == "cod_collected":
+        return ["cash on delivery is already recorded for this order"]
+    return []
+
+
 register_transition_preconditions("confirmed", _require_not_held_for_refund)
 register_transition_preconditions(
     "shipped", _require_captured_payment, _require_items_to_ship
 )
-register_transition_preconditions("cancelled", _require_no_queued_capture)
+register_transition_preconditions(
+    "cancelled", _require_no_queued_capture, _require_no_collected_cash
+)

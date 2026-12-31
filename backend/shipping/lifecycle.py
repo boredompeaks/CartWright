@@ -19,6 +19,7 @@ from orders.events import notify_transition
 from orders.inventory import coupon_committed_uses, lock_product_rows
 from orders.models import Coupon, Order, OrderItem, OrderStatusEvent
 from orders.state import (
+    ADMIN_FULFILMENT_NEXT,
     PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_CHANGE_FORM,
     fulfilment_for_parcels,
@@ -104,8 +105,12 @@ def _write_fulfilment(order, fulfilment):
     order.save(update_fields=["fulfilment_status", "updated_at"])
 
 
-def sync_order_status(shipment, *, actor=None):
+def sync_order_status(shipment, *, actor=None, delivered_follows=False):
     """Mirror ``shipment``'s status onto its order where the machine allows it.
+
+    A carrier scan (no ``actor``) on a COD order also takes the steps staff had
+    not taken yet, which the shipped check allows only while cash is owed. ``delivered_follows`` says this scan is followed
+    by a delivered one in the same transaction.
 
     Refusals are non-fatal and name the rule that held; "delivered" is gated on
     every parcel having arrived, and the order is locked and compared to the
@@ -132,65 +137,106 @@ def sync_order_status(shipment, *, actor=None):
             # status change - no second OrderStatusEvent is written.
             _write_fulfilment(order, fulfilment)
             return OrderSyncResult()
-        if not transition_allowed(order.status, target):
+        catching_up = (
+            actor is None
+            and order.payment_method == PAYMENT_METHOD_COD
+            and order.status in ("pending", "confirmed")
+        )
+        steps = _steps_to(order.status, target) if catching_up else [target]
+        if not catching_up and not transition_allowed(order.status, target):
             return OrderSyncResult(
                 refusal=f"{order.status} -> {target} is not a legal transition"
             )
-        failures = precondition_failures(order, target)
+        failures = [
+            reason for step in steps for reason in precondition_failures(order, step)
+        ]
         if failures:
             return OrderSyncResult(refusal="; ".join(failures))
-        if target == ORDER_DELIVERED and not _every_parcel_delivered(parcel_statuses):
+        waiting = steps[-1] == ORDER_DELIVERED and not _every_parcel_delivered(
+            parcel_statuses
+        )
+        if waiting:
+            steps = steps[:-1]
+        # A catch-up that ends delivered mails only the delivery.
+        mail_shipped = not (
+            catching_up
+            and (target == ORDER_DELIVERED or delivered_follows)
+            and not _other_parcels_outstanding(shipment)
+        )
+        for step in steps:
+            _advance_order(
+                order,
+                step,
+                fulfilment,
+                shipment,
+                actor=actor,
+                notify=step != "shipped" or mail_shipped,
+            )
+        if waiting:
             # The parcel move is a fact even though the order cannot follow
-            # (a sibling has not arrived): record the aggregate it completed,
-            # without a status change or event.
+            # (a sibling has not arrived): record the aggregate it completed.
             _write_fulfilment(order, fulfilment)
             return OrderSyncResult(refusal="not every parcel has been delivered")
-
-        previous = order.status
-        order.status = target
-        order.fulfilment_status = fulfilment
-        # ``updated_at`` must be listed explicitly: ``auto_now`` is skipped on
-        # ``update_fields``, and a transition is a write.
-        order.save(update_fields=["status", "fulfilment_status", "updated_at"])
-        OrderStatusEvent.objects.create(
-            order=order,
-            from_status=previous,
-            to_status=target,
-            actor=actor,
-            trigger=TRIGGER_ADMIN_CHANGE_FORM,
-        )
-        # #186: the ops audit page reads AuditEvent only, so a shipment-
-        # driven order transition (including an unchanged-parcel resave
-        # retrying a previously refused sync) records its event here,
-        # inside the transition transaction, exactly once per move.
-        AuditEvent.record(
-            {
-                "shipped": AuditEvent.EventType.ORDER_SHIPPED,
-                "delivered": AuditEvent.EventType.ORDER_DELIVERED,
-            }[target],
-            actor=actor,
-            order=order,
-            detail={
-                "from_status": previous,
-                "to_status": target,
-                # Only the staff admin save passes an actor; carrier
-                # poll/webhook scans arrive actorless and must not be
-                # attributed to an admin form nobody submitted.
-                "trigger": (
-                    TRIGGER_ADMIN_CHANGE_FORM
-                    if getattr(actor, "is_authenticated", False)
-                    else "carrier_scan"
-                ),
-                "shipment_id": shipment.pk,
-            },
-            source=(
-                AuditEvent.Source.ADMIN
-                if getattr(actor, "is_authenticated", False)
-                else AuditEvent.Source.SYSTEM
-            ),
-        )
-        notify_transition(order, previous, target)
     return OrderSyncResult(moved_to=target)
+
+
+def _steps_to(status, target):
+    """The statuses after ``status`` up to and including ``target``."""
+    steps = []
+    while status != target:
+        status = ADMIN_FULFILMENT_NEXT[status]
+        steps.append(status)
+    return steps
+
+
+def _other_parcels_outstanding(shipment):
+    return (
+        Shipment.objects.filter(order_id=shipment.order_id)
+        .exclude(pk=shipment.pk)
+        .exclude(status=Shipment.Status.DELIVERED)
+        .exists()
+    )
+
+
+def _advance_order(order, target, fulfilment, shipment, *, actor, notify):
+    """One lifecycle step: the row, its status event, audit row and mail."""
+    previous = order.status
+    order.status = target
+    order.fulfilment_status = fulfilment
+    # ``updated_at`` must be listed explicitly: ``auto_now`` is skipped on
+    # ``update_fields``, and a transition is a write.
+    order.save(update_fields=["status", "fulfilment_status", "updated_at"])
+    OrderStatusEvent.objects.create(
+        order=order,
+        from_status=previous,
+        to_status=target,
+        actor=actor,
+        trigger=TRIGGER_ADMIN_CHANGE_FORM,
+    )
+    # #186: the ops audit page reads AuditEvent only, so a shipment-driven
+    # order transition records its event here, inside the transition
+    # transaction, exactly once per move.
+    staff = getattr(actor, "is_authenticated", False)
+    AuditEvent.record(
+        {
+            "confirmed": "order.fulfilled",
+            "shipped": AuditEvent.EventType.ORDER_SHIPPED,
+            "delivered": AuditEvent.EventType.ORDER_DELIVERED,
+        }[target],
+        actor=actor,
+        order=order,
+        detail={
+            "from_status": previous,
+            "to_status": target,
+            # Carrier poll/webhook scans arrive actorless and must not be
+            # attributed to an admin form nobody submitted.
+            "trigger": TRIGGER_ADMIN_CHANGE_FORM if staff else "carrier_scan",
+            "shipment_id": shipment.pk,
+        },
+        source=AuditEvent.Source.ADMIN if staff else AuditEvent.Source.SYSTEM,
+    )
+    if notify:
+        notify_transition(order, previous, target)
 
 
 # Core carrier vocabulary -> this app's shipment vocabulary (the one mapping,
@@ -419,16 +465,25 @@ def _sole_variant_id(product_id):
 
 
 def _decrement_cod_sale_stock(
-    order, shipment, *, reason=StockMovement.Reason.SALE, prefix="cod-sale"
+    order,
+    shipment,
+    *,
+    actor=None,
+    reason=StockMovement.Reason.SALE,
+    prefix="cod-sale",
 ):
     """Take the order's units off stock, once per shipment (note-probed).
 
     ``commit_order_sale`` is not used: its refusals would roll back a scan that
     already happened at the door. A stock refusal is logged and the scan
     stands; database errors propagate so the whole scan rolls back and is
-    retried.
+    retried. Returns the names of the lines whose stock could not be taken.
     """
-    note = f"{prefix}:{shipment.tracking_number}"
+    # Staff can deliver an order that has no parcel.
+    reference = shipment.tracking_number if shipment else f"order-{order.pk}"
+    note = f"{prefix}:{reference}"
+    short: list[str] = []
+    names: dict[tuple[int, int | None], str] = {}
     groups: dict[tuple[int, int | None], int] = {}
     for item in order.items.all().order_by("pk"):
         if item.product_id is None:
@@ -437,10 +492,10 @@ def _decrement_cod_sale_stock(
             # never reach the sort against numeric product ids.
             logger.warning(
                 "COD collection decrement skipped deleted-product line "
-                "item %s on order %s (shipment %s)",
+                "item %s on order %s (%s)",
                 item.pk,
                 order.pk,
-                shipment.tracking_number,
+                reference,
             )
             continue
         # Keyed on the variant the movement will record, so lines that land on
@@ -448,6 +503,7 @@ def _decrement_cod_sale_stock(
         variant_id = item.variant_id or _sole_variant_id(item.product_id)
         key = (item.product_id, variant_id)
         groups[key] = groups.get(key, 0) + item.quantity
+        names[key] = item.product_name
     # A short group is skipped on its own; later groups still decrement.
     for (product_id, variant_id), quantity in sorted(
         groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
@@ -468,7 +524,7 @@ def _decrement_cod_sale_stock(
         )
         try:
             Product.objects.get(pk=product_id).adjust_stock(
-                None,
+                actor,
                 -quantity,
                 reason,
                 note,
@@ -481,10 +537,12 @@ def _decrement_cod_sale_stock(
                 "(shipment %s, product %s variant %s); the scan stands, "
                 "stock needs review",
                 order.pk,
-                shipment.tracking_number,
+                reference,
                 product_id,
                 variant_id,
             )
+            short.append(names[(product_id, variant_id)])
+    return short
 
 
 def _end_cod_holds(order, status):
@@ -494,7 +552,7 @@ def _end_cod_holds(order, status):
     )
 
 
-def _record_cod_collection_side_effects(order, shipment):
+def _record_cod_collection_side_effects(order, shipment, actor):
     """The sale-commit bookkeeping collection owes and capture normally pays.
 
     ``commit_order_sale`` cannot run here: its stock/coupon refusals would roll
@@ -502,7 +560,7 @@ def _record_cod_collection_side_effects(order, shipment):
     cod_pending->cod_collected transition, so replays cannot repeat it.
     """
     consume_sold_lines(order)
-    _decrement_cod_sale_stock(order, shipment)
+    short = _decrement_cod_sale_stock(order, shipment, actor=actor)
     _end_cod_holds(order, StockReservation.Status.CONVERTED)
     if order.coupon_id is not None:
         coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
@@ -527,6 +585,14 @@ def _record_cod_collection_side_effects(order, shipment):
                 coupon.usage_limit,
                 coupon.used_count,
             )
+    return short
+
+
+# Shown wherever staff can mark a delivery by hand.
+COD_DELIVERY_NOTE = (
+    "Marking a cash-on-delivery order delivered records the cash as received "
+    "and takes the units off stock."
+)
 
 
 def lock_for_cod_delivery(orders):
@@ -543,7 +609,88 @@ def lock_for_cod_delivery(orders):
     list(Coupon.objects.select_for_update().filter(pk__in=coupon_ids).order_by("pk"))
 
 
-def _apply_cod_scan_outcome(shipment, carrier_status):
+def collect_cod_on_delivery(order, *, actor=None, shipment=None):
+    """Record the cash of a delivered COD order as received, exactly once.
+
+    The caller holds the order lock and passes the row read under it. Returns
+    the names of lines whose stock could not be taken.
+    """
+    if order.payment_status != "cod_pending":
+        return []
+    lock_for_cod_delivery([order])
+    _set_cod_payment_status(order, "cod_collected")
+    return _record_cod_collection_side_effects(order, shipment, actor)
+
+
+def collect_cod_for_parcel(shipment, *, actor):
+    """A parcel marked delivered by staff settles as a delivered scan would.
+
+    Runs before the order sync: an order already delivered is left as it is.
+    """
+    order = Order.objects.select_for_update().get(pk=shipment.order_id)
+    if order.status == "delivered":
+        return []
+    return _apply_cod_scan_outcome(shipment, "delivered", actor=actor) or []
+
+
+def cod_parcel_was_parked(shipment):
+    """Whether this parcel's cash was left unrecorded as one of several."""
+    return Shipment.objects.filter(
+        pk=shipment.pk, internal_note__contains=COD_MULTI_PARCEL_MARKER
+    ).exists()
+
+
+def collect_cod_for_delivered_order(order_id, *, actor):
+    """Settle an order that staff's last parcel has just delivered.
+
+    Several cash parcels are left unrecorded, as a courier scan leaves them.
+    """
+    order = Order.objects.select_for_update().get(pk=order_id)
+    if len(_cod_collectable_shipments(order.pk)) > 1:
+        return []
+    return collect_cod_on_delivery(order, actor=actor)
+
+
+def returned_parcel_refusal(shipment):
+    """Why staff may not mark ``shipment`` delivered after a return, or None.
+
+    The caller holds the parcel lock, so a return scan cannot slip past.
+    """
+    if not _rto_terminal(shipment):
+        return None
+    return (
+        "This parcel was returned undelivered, so it cannot be marked delivered. "
+        "To send the goods again, place a new order."
+    )
+
+
+def cod_delivery_refusal(order):
+    """Why staff may not yet mark a parcel of ``order`` delivered, or None.
+
+    The order could not follow to delivered, so the cash would be recorded on an
+    order that never closes. A cancelled order collects nothing.
+    """
+    if (
+        order.payment_method == PAYMENT_METHOD_COD
+        and order.payment_status == "cod_pending"
+        and order.status != "cancelled"
+        and not transition_allowed(order.status, ORDER_DELIVERED)
+    ):
+        return (
+            "Cash on delivery: confirm the order and mark it shipped before "
+            "marking a parcel delivered."
+        )
+    return None
+
+
+def cod_stock_warning(order_id, names):
+    return (
+        f"Order #{order_id}: cash recorded, but stock was not taken for "
+        f"{', '.join(names)}. Count the shelf and adjust stock."
+    )
+
+
+def _apply_cod_scan_outcome(shipment, carrier_status, *, actor=None):
     """COD money follows the carrier word, honestly and recoverably.
 
     Delivered collects (the carrier took the cash on that scan, whatever
@@ -583,12 +730,19 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
             _park_cod_multi_parcel(order, shipment, carrier_status, collectables)
             return
     if carrier_status == "delivered":
-        lock_for_cod_delivery([order])
-        was_pending = order.payment_status == "cod_pending"
-        _set_cod_payment_status(order, "cod_collected")
-        if was_pending and order.payment_status == "cod_collected":
-            _record_cod_collection_side_effects(order, shipment)
-        return
+        # The scan writers sync first: an order still unshipped failed the
+        # shipped checks, and cash recorded on it could never be closed.
+        if order.status not in ("shipped", "delivered"):
+            return
+        short = collect_cod_on_delivery(order, actor=actor, shipment=shipment)
+        if short and actor is None:
+            # No staff member is watching a scan to be warned.
+            AuditEvent.record(
+                "order.stock_not_taken",
+                order=order,
+                detail={"stock_not_taken": short, "shipment_id": shipment.pk},
+            )
+        return short
     if carrier_status == "exception":
         _flag_cod_qc_hold(shipment)
         return
@@ -697,6 +851,7 @@ def sync_shipment_tracking(shipment, adapter):
     Returns the events this sync appended.
     """
     scans = adapter.fetch_tracking(shipment.tracking_number)
+    delivering = any(scan.status == "delivered" for scan in scans)
     appended = []
     with transaction.atomic():
         locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
@@ -737,7 +892,11 @@ def sync_shipment_tracking(shipment, adapter):
                 and SHIPMENT_STATUS_RANK[locked.status]
                 < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
             ):
-                appended.append(_apply_scan_step(locked, Shipment.Status.IN_TRANSIT))
+                appended.append(
+                    _apply_scan_step(
+                        locked, Shipment.Status.IN_TRANSIT, delivered_follows=True
+                    )
+                )
                 shipment.status = locked.status
             previous = locked.status
             locked.status = target
@@ -754,7 +913,7 @@ def sync_shipment_tracking(shipment, adapter):
             # Stepwise, like the admin: the order machine walks
             # confirmed -> shipped -> delivered, so each appended scan
             # syncs before the next one lands.
-            sync_order_status(shipment)
+            sync_order_status(shipment, delivered_follows=delivering)
             _apply_cod_scan_outcome(locked, scan.status)
         shipment.status = locked.status
     return appended
@@ -804,14 +963,14 @@ def append_carrier_scan(shipment, scan):
             and SHIPMENT_STATUS_RANK[locked.status]
             < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
         ):
-            _apply_scan_step(locked, Shipment.Status.IN_TRANSIT)
+            _apply_scan_step(locked, Shipment.Status.IN_TRANSIT, delivered_follows=True)
         event = _apply_scan_step(locked, target)
         shipment.status = locked.status
         _apply_cod_scan_outcome(locked, scan.status)
         return event
 
 
-def _apply_scan_step(locked, target):
+def _apply_scan_step(locked, target, *, delivered_follows=False):
     """Move one locked shipment to ``target``: status, event, order sync."""
     previous = locked.status
     locked.status = target
@@ -822,7 +981,7 @@ def _apply_scan_step(locked, target):
         to_status=target,
         actor=None,
     )
-    sync_order_status(locked)
+    sync_order_status(locked, delivered_follows=delivered_follows)
     return event
 
 

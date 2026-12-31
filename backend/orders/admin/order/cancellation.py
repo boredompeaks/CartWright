@@ -16,6 +16,7 @@ from products.models import StockReservation
 from ...events import notify_transition
 from ...state import (
     CAPTURED_MONEY_PAYMENT_STATUSES,
+    COD_COLLECTED_ADVICE,
     TRIGGER_ADMIN_BULK_ACTION,
     fulfilment_for_status,
 )
@@ -43,6 +44,7 @@ class CancellationMixin(LockedOrdersMixin):
             for order in orders
             if order.status == "pending"
             and order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES
+            and order.payment_status != "cod_collected"
             and not order.has_queued_capture()
         ]
         # Money stays Decimal end to end and is quantized before rendering;
@@ -70,13 +72,18 @@ class CancellationMixin(LockedOrdersMixin):
         )
         # #166: a queued capture is skipped like a held one, with its own reason.
         queued = order.status == "pending" and not held and order.has_queued_capture()
-        pending = order.status == "pending" and not held and not queued
+        collected = order.payment_status == "cod_collected"
+        pending = (
+            order.status == "pending" and not held and not queued and not collected
+        )
         # A row is skipped because it is NOT pending, and only one of those
         # reasons is "it is paid": an already-cancelled order must not be told
         # it was paid.
         unchanged_reason = (
             "(already cancelled)"
             if order.status == "cancelled"
+            else "(cash collected, never cancelled here)"
+            if collected
             else (
                 "(captured payment held — refund it, never cancelled here)"
                 if held
@@ -143,6 +150,8 @@ class CancellationMixin(LockedOrdersMixin):
                     if order.has_queued_capture():
                         queued_skipped += 1
                         continue
+                    if order.payment_status == "cod_collected":
+                        continue
                     _append_status_event(
                         order,
                         from_status=order.status,
@@ -180,6 +189,12 @@ class CancellationMixin(LockedOrdersMixin):
                     count += 1
                     cancelled_pks.append(order.pk)
         skipped = queryset.count() - count
+        # Any status: a shipped or delivered row is not "refund it" either.
+        collected_skipped = (
+            queryset.filter(payment_status="cod_collected")
+            .exclude(status="cancelled")
+            .count()
+        )
         if count:
             # Only rows actually cancelled get a history entry; skipped rows
             # (held/queued captures, status flips) must not read as cancelled.
@@ -199,10 +214,18 @@ class CancellationMixin(LockedOrdersMixin):
                 f"it to settle before cancelling.",
                 messages.WARNING,
             )
-        if skipped - queued_skipped:
+        if collected_skipped:
             self.message_user(
                 request,
-                f"{skipped - queued_skipped} order(s) skipped — paid orders cannot be "
+                f"{collected_skipped} order(s) skipped — their cash on delivery "
+                f"is already recorded. {COD_COLLECTED_ADVICE}",
+                messages.WARNING,
+            )
+        refund_skipped = skipped - queued_skipped - collected_skipped
+        if refund_skipped:
+            self.message_user(
+                request,
+                f"{refund_skipped} order(s) skipped — paid orders cannot be "
                 f"cancelled (refund them via "
                 f"POST /api/v1/admin/orders/<id>/refund/).",
                 messages.WARNING,
