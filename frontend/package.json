@@ -33,7 +33,7 @@
   },
   "overrides": {
     "@node-minify/core": {
-      "glob": "14.0.9"
+      "glob": "15.0.14"
     },
     "miniflare": {
       "undici": "7.30.5"
