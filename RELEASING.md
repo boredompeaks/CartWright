@@ -127,6 +127,7 @@ CARTWRIGHT_IMAGE=ghcr.io/<owner>/<repo>-backend:v1.0.0 docker compose up -d
 
 | Version | Notes |
 |---|---|
+| `v1.1.0` | has breaking changes (see `CHANGELOG.md`); numbered as a minor release as a one-time exception, because nobody runs 1.0.0 in production, with strict SemVer from here on |
 | `v1.0.0` | first tagged release; the `/api/v1` contract and the order and payment model are stable from here |
 | `0.1.0` | untagged source baseline; no image or release page was published |
 
