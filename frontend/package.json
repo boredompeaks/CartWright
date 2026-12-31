@@ -32,11 +32,12 @@
     "wrangler": "^4.150.0"
   },
   "overrides": {
-    "@node-minify/core": {
-      "glob": "14.0.9"
+    "@opennextjs/cloudflare": {
+      "glob": "15.0.14"
     },
     "miniflare": {
-      "undici": "7.30.5"
+      "undici": "7.30.5",
+      "ws": "8.23.4"
     }
   }
 }

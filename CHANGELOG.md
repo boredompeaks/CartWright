@@ -77,6 +77,8 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Changed
 
+- cAdvisor is updated to v0.62.0; the `full` monitoring profile now needs Docker
+  Engine 25.0 or newer.
 - Performance: `/health/` runs only the checks it publishes and each web process
   reuses the answer for about 10 seconds. The body and status codes are unchanged.
 

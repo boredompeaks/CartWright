@@ -224,3 +224,46 @@ tests:
             exp_annotations:
               summary: "More than 5% of requests are being shed (at least 100 requests in 5 minutes)"
               action: "See which class in the shed panel; correlate with latency and database timeouts before raising limits."
+
+  - name: cadvisor up without any named container pages
+    interval: 30s
+    input_series:
+      - series: 'up{job="cadvisor",instance="cadvisor:8080"}'
+        values: '1x20'
+      - series: 'container_last_seen{job="cadvisor",instance="cadvisor:8080",id="/"}'
+        values: '0+30x20'
+    alert_rule_test:
+      - { eval_time: 4m, alertname: ContainerMetricsMissing, exp_alerts: [] }
+      - eval_time: 6m
+        alertname: ContainerMetricsMissing
+        exp_alerts:
+          - exp_labels: { severity: critical, job: cadvisor, instance: "cadvisor:8080" }
+            exp_annotations:
+              summary: "cadvisor at cadvisor:8080 reports no containers"
+              action: "Check that Docker Engine is 25.0 or newer and read the cadvisor logs for Docker errors; container OOM and vanished alerts are blind until this clears."
+
+  - name: cadvisor reporting a named container stays silent
+    interval: 30s
+    input_series:
+      - series: 'up{job="cadvisor",instance="cadvisor:8080"}'
+        values: '1x20'
+      - series: 'container_last_seen{job="cadvisor",instance="cadvisor:8080",id="/docker/a",name="backend"}'
+        values: '0+30x20'
+    alert_rule_test:
+      - { eval_time: 8m, alertname: ContainerMetricsMissing, exp_alerts: [] }
+
+  - name: no cadvisor target stays silent
+    interval: 30s
+    input_series:
+      - series: 'up{job="node",instance="node-exporter:9100"}'
+        values: '1x20'
+    alert_rule_test:
+      - { eval_time: 8m, alertname: ContainerMetricsMissing, exp_alerts: [] }
+
+  - name: a down cadvisor is left to TargetDown
+    interval: 30s
+    input_series:
+      - series: 'up{job="cadvisor",instance="cadvisor:8080"}'
+        values: '0x20'
+    alert_rule_test:
+      - { eval_time: 8m, alertname: ContainerMetricsMissing, exp_alerts: [] }
