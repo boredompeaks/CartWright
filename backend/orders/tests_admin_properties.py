@@ -6,7 +6,7 @@ from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
 from django.contrib.messages.storage.cookie import CookieStorage
 from django.test import RequestFactory, SimpleTestCase, tag
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from hypothesis.extra.django import TestCase
 
@@ -125,6 +125,7 @@ class StatusChangeProperties(_OrderCase):
 @tag("orders")
 class ShortAddressProperties(SimpleTestCase):
     @given(address=st.text(max_size=200))
+    @example(address="x" * 200)
     def test_preview_is_one_bounded_line(self, address):
         preview = _admin().short_address(Order(address=address))
         flat = " ".join(address.split())
