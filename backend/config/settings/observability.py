@@ -8,7 +8,7 @@ import os
 from common.sentry import init_sentry
 
 from .core import DJANGO_ENV
-from .env import SETTINGS_LOGGER, _env_float, _env_int
+from .env import _env_float, _env_int, settings_logger_name
 
 # Comma-separated admin mailboxes; empty disables alerts.
 ALERT_RECIPIENTS = os.getenv("ALERT_RECIPIENTS", "")
@@ -41,7 +41,7 @@ def _env_log_level(name, default):
     if raw in _VALID_LOG_LEVELS:
         return raw
     if raw:
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring unsupported %s value %r; using %s", name, raw, default
         )
     return default
@@ -145,7 +145,7 @@ def _init_error_tracking(
         release=release,
         sample_rate=sample_rate,
         traces_sample_rate=traces_sample_rate,
-        log=logging.getLogger(SETTINGS_LOGGER),
+        log=logging.getLogger(settings_logger_name),
     )
 
 

@@ -72,23 +72,83 @@ answered 503, and a payment whose browser never returns is not recorded.
 
 ### Staff second factor
 
-Superusers enrol with `enroll_superuser_mfa` (see `INSTALL.md`); the API refuses
-them. Another staff account needs "Staff status" and its role (below) first,
-then enrols itself:
+Every staff role that handles money, stock or customer data signs in with a
+password and a code from an authenticator app. Other active staff may turn this
+on: issue them a token and they follow steps 3 and 4 below. From then on every
+sign-in asks them for the code, until they turn it off or are reset. Customers
+cannot enroll.
+
+**First install, in order:**
+
+1. The owner is a superuser, enrolled on the server with
+   `enroll_superuser_mfa` (see [INSTALL.md](INSTALL.md#install-the-core)).
+2. In the admin, the owner adds a user, ticks "Staff status", saves, and gives
+   them a staff role (below).
+3. On that user's page, "Multi-factor authentication", "Issue enrollment token".
+   It is emailed and shown once. It works once, for 24 hours; a new one ends the
+   old one.
+4. The staff member opens `MFA_ENROLL_URL` (the storefront's
+   `/staff/mfa/enroll`) and enters username, password and token. Without a
+   storefront:
 
 ```bash
 API=http://localhost:8000/api/v1
-CREDS='"username":"<username>","password":"<password>"'
+CREDS='"username":"<username>","password":"<password>","enrollment_token":"<token>"'
 curl -s -X POST $API/account/mfa/setup/ -H 'Content-Type: application/json' -d "{$CREDS}"
 # add "secret" from the reply to an authenticator app, then send its current code
 curl -s -X POST $API/account/mfa/confirm/ -H 'Content-Type: application/json' -d "{$CREDS,\"code\":\"<code>\"}"
 # wait for the next code; superusers start here
-curl -s -X POST $API/account/login/ -H 'Content-Type: application/json' -d "{$CREDS,\"totp\":\"<code>\"}"
+curl -s -X POST $API/account/login/ -H 'Content-Type: application/json' -d '{"username":"<username>","password":"<password>","totp":"<code>"}'
 ```
 
 The last reply carries `access`, the Bearer token for staff calls. Each code
-works once. The enrolment link on the admin sign-in page opens the storefront at
-`MFA_ENROLL_URL`, so without a storefront use these calls.
+works once.
+
+`confirm` returns eight `recovery_codes`, shown only then. Keep them: each one
+works once in `totp` at sign-in. After 5 wrong codes in a row, every code is
+refused for 15 minutes.
+
+**Lost phone, with a recovery code.** Sign in with one code, then enroll the new
+phone with another:
+
+```bash
+curl -s -X POST $API/account/login/ -c jar -H 'Content-Type: application/json' -d '{"username":"<username>","password":"<password>","totp":"<recovery code 1>"}'
+AUTH="Authorization: Bearer <access from that reply>"
+curl -s -X POST $API/account/mfa/setup/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<recovery code 2>"}'
+# add the new "secret" to the app, then send its current code
+curl -s -X POST $API/account/mfa/confirm/ -b jar -c jar -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
+```
+
+`setup` turns the old device off and revokes your API keys at once. Nobody can
+sign in to the account until `confirm` (or an administrator's reset). Your other
+sessions can no longer refresh, but access tokens already issued work until they
+expire (15 minutes by default). `confirm` returns eight new codes. Keeping the
+cookie jar keeps this one signed in. `setup` issues a new secret each time: to
+get one again before confirming, call `token/refresh/` with the jar, then `setup`
+with the new Bearer token and no `code`.
+
+**Turning it off** (`account/mfa/disable/` with a code from the app) ends your
+API keys. A role that requires the factor must enroll again before its next
+sign-in; anyone else signs in with a password, and needs a new token to turn it
+back on.
+
+**New recovery codes** need a code from the app, not a recovery code:
+
+```bash
+curl -s -X POST $API/account/mfa/recovery-codes/ -H "$AUTH" -H 'Content-Type: application/json' -d '{"code":"<code>"}'
+```
+
+**Lost phone, no recovery code:**
+
+- Staff: an administrator opens your user page and chooses "Reset MFA". This
+  ends your sign-ins, revokes your API keys and issues a new enrollment token. An
+  administrator cannot reset themselves, a superuser, or anyone with rights they
+  lack, and a `superadmin` role cannot issue tokens for roles it cannot grant.
+  Access tokens already issued work until they expire (15 minutes by default).
+- Superuser: `manage.py enroll_superuser_mfa <username> --reset`.
+
+A changed password, a deactivation or removing "Staff status" ends an unused
+enrollment token; issue a new one.
 
 ### Staff roles and variant stock
 
@@ -126,8 +186,21 @@ curl -s -c jar -b jar -X POST $API/store/orders/payment/ -H "X-CSRFToken: $CSRF"
 
 1. **Payment provider.** Implement the `ProviderAdapter` protocol in
    `backend/orders/provider.py` (signature verify, fetch record, create intent,
-   create refund, verify webhook) and point `PAYMENT_PROVIDER_ADAPTER` at your
-   class. The boot check refuses a non-conforming adapter.
+   create refund, fetch refund, verify webhook) and point
+   `PAYMENT_PROVIDER_ADAPTER` at your class. The boot check refuses a
+   non-conforming adapter.
+   To resend a refund whose response was lost, also provide
+   `list_refunds_for_payment` (the complete list, or raise) and have
+   `create_refund` store its idempotency key on the refund as the note
+   `refund_attempt`, returned in `raw["notes"]`. Without the listing every such
+   retry answers 502, and so does one while a listed refund of the same amount
+   has no note. An operator then
+   [records it by hand](backend/docs/held-payments.md#recording-a-refund-by-hand).
+   A refund the gateway refused outright (`ProviderRefundRefused`) moved no
+   money, so a retry sends it again without a listing, unless an earlier send of
+   that refund went unanswered. If the gateway answers a
+   create with a failed refund, raise `ProviderUnavailable`; do not return its
+   id.
 2. **Lifecycle hooks.** From your own `AppConfig.ready()`, call
    `orders.lifecycle.register_lifecycle_hook(event, hook)`. Hooks run after
    commit, never veto, and must be idempotent and outbox-backed.
@@ -142,7 +215,7 @@ curl -s -c jar -b jar -X POST $API/store/orders/payment/ -H "X-CSRFToken: $CSRF"
 ## How to extend
 
 - Add a Django app under `backend/`, register it in `INSTALLED_APPS`, and keep the
-  existing conventions: DRF class-based views, capability checks in
+  existing conventions: DRF views (one endpoint per view), capability checks in
   `common/permissions.py`, Decimal money, `transaction.atomic()` +
   `select_for_update()` on side-effectful flows.
 - Add capabilities to `common/roles.py` rather than inlining `is_staff` checks.

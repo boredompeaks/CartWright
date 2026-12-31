@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { formatINR } from "@/lib/money";
 import type { Product } from "@/lib/types";
+import { sizeLabel } from "@/lib/variant";
 import ProductImage from "./ProductImage";
 
 /**
- * The API exposes only `size`, so the screen's lot/concentration slots are
+ * The API exposes only variant sizes, so the screen's lot/concentration slots are
  * deliberately omitted rather than invented. GridSkeleton mirrors the 3:4
  * plate so the fallback cannot cause the CLS it exists to prevent.
  */
@@ -45,10 +46,10 @@ export default function ProductCard({
           {formatINR(product.price)}
         </p>
       </div>
-      {/* Screen meta line: hairline rule, `{size} ml` in secondary ink;
+      {/* Screen meta line: hairline rule, sizes in secondary ink;
           §2.2.3 volumes are tabular too. */}
       <p className="mt-2 border-t border-hairline pt-2 text-sm tabular-nums lining-nums text-ink-secondary">
-        {product.size} ml
+        {sizeLabel(product)}
       </p>
     </Link>
   );

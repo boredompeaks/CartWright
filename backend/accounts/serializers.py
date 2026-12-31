@@ -1,27 +1,31 @@
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from common.permissions import requires_mfa
 from products.serializers import ProductSerializer
 
 from . import mfa_trust
+from .mfa_messages import (
+    MFA_RESET_REQUIRED,
+    MFA_SIGN_IN_CODE_INVALID,
+    MFA_SIGN_IN_CODE_REQUIRED,
+)
+from .mfa_policy import factor_applies, no_device_message, sign_in_factor
 from .models import (
-    MFA_CODE_INVALID,
-    MFA_CODE_REQUIRED,
-    MFA_ENROLLMENT_REQUIRED,
     Address,
-    TOTPDevice,
+    FactorGeneration,
+    PendingEmailVerification,
     WishlistItem,
 )
 
 # Raised only by the storefront serializer, so it lives beside its single raiser.
 MFA_STAFF_LOGIN_REQUIRED = (
-    "This is a staff account. Staff sign in on the staff sign-in page, "
-    "where multi-factor authentication is part of the login."
+    "This account signs in with multi-factor authentication. Use the staff "
+    "sign-in page, which asks for the code."
 )
 
 
@@ -40,12 +44,14 @@ class RegisterSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
 
-        user = User.objects.create_user(
-            username=validated_data["username"],
-            email=validated_data["email"],
-            password=validated_data["password"],
-            is_active=False,
-        )
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=validated_data["username"],
+                email=validated_data["email"],
+                password=validated_data["password"],
+                is_active=False,
+            )
+            PendingEmailVerification.objects.create(user=user)
 
         return user
 
@@ -82,53 +88,57 @@ class RegisterSerializer(serializers.ModelSerializer):
 
 
 class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Login serializer with mandatory TOTP for the MFA population (SPEC-17-05).
+    """Staff sign-in. With two-factor on or required, send `totp`, an
+    authenticator or recovery code, unless the device is trusted."""
 
-    BACKEND_REQUESTS.md defines no MFA contract, so the simpler
-    single-request shape is used and declared: the population
-    :func:`common.permissions.requires_mfa` names (PRISTINE-13b: superusers,
-    ``staff.manage`` holders, and every role holding a capability that moves
-    money, reaches customer PII or changes stock) must include a valid
-    ``totp`` code in the login body; everyone else is untouched. Failures
-    raise after ``super().validate()`` has accepted the password, so
-    LoginView's existing rejection path audits them as AUTH_LOGIN_FAILED and
-    no tokens are ever minted without the second factor. Rollout: a required
-    user with no confirmed device is blocked at login (mandatory means
-    mandatory) with the enrollment path named in the message.
-
-    A device the user explicitly trusted skips the challenge
-    (:func:`accounts.mfa_trust.is_trusted_device`); otherwise the code goes
-    through :meth:`TOTPDevice.consume_code`.
-    """
+    # The TOTP check runs after the password, so a failure is audited and mints no
+    # tokens. A required role with no confirmed device is blocked.
 
     # Optional at the field level so non-privileged logins stay byte-compatible;
     # enforcement adds the requirement in validate().
-    totp = serializers.CharField(required=False)
+    totp = serializers.CharField(
+        required=False,
+        help_text="Authenticator or recovery code; each works once. After 5 wrong "
+        "codes in a row, every code is refused for 15 minutes.",
+    )
+
+    @classmethod
+    def get_token(cls, user):
+        # Only reaches a caller whose validate() below accepted the factor.
+        token = super().get_token(user)
+        # Read first, so a factor turned off meanwhile leaves the number stale.
+        generation = FactorGeneration.of(user)
+        if factor_applies(user):
+            token["mfa_generation"] = generation
+        return token
 
     def validate(self, attrs):
         data = super().validate(attrs)
-        if requires_mfa(self.user):
-            device = TOTPDevice.active_for(self.user)
+        code_required, device = sign_in_factor(self.user)
+        if code_required:
             if device is None:
-                raise serializers.ValidationError({"totp": [MFA_ENROLLMENT_REQUIRED]})
+                message = no_device_message(self.user)
+                raise serializers.ValidationError({"totp": [message]})
             if not mfa_trust.is_trusted_device(
                 self.context["request"], self.user, device
             ):
                 code = attrs.get("totp")
                 if not code:
-                    raise serializers.ValidationError({"totp": [MFA_CODE_REQUIRED]})
-                if device.consume_code(code) is None:
-                    raise serializers.ValidationError({"totp": [MFA_CODE_INVALID]})
+                    raise serializers.ValidationError(
+                        {"totp": [MFA_SIGN_IN_CODE_REQUIRED]}
+                    )
+                if device.consume_code(code, allow_recovery=True) is None:
+                    raise serializers.ValidationError(
+                        {"totp": [MFA_SIGN_IN_CODE_INVALID]}
+                    )
         return data
 
 
 class AddressSerializer(serializers.ModelSerializer):
-    """Saved address, explicit fields and explicit caps.
+    """A saved delivery address."""
 
-    ``user`` is deliberately absent: the owner comes from the request, never from
-    the body, and the declared ``max_length`` values keep absurd values a 400
-    instead of a truncated column.
-    """
+    # `user` is deliberately absent (the owner comes from the request); max_length
+    # keeps absurd values a 400 instead of a truncated column.
 
     label = serializers.CharField(max_length=40, required=False, allow_blank=True)
     line1 = serializers.CharField(max_length=255)
@@ -157,7 +167,7 @@ class AddressSerializer(serializers.ModelSerializer):
 
 
 class WishlistItemSerializer(serializers.ModelSerializer):
-    """A wishlist entry with the product in the catalogue's own shape."""
+    """A saved product."""
 
     product = ProductSerializer(read_only=True)
 
@@ -168,35 +178,23 @@ class WishlistItemSerializer(serializers.ModelSerializer):
 
 
 class WishlistAddSerializer(serializers.Serializer):
-    """Add body: ``product_id`` only; the owner never comes from the client."""
+    """The product to save."""
 
     product_id = serializers.IntegerField()
 
 
 class StorefrontTokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Customer storefront login — no ``totp`` field at all.
+    """Shopper sign-in."""
 
-    The storefront has no TOTP: R-17.9 binds the accounts that need the
-    second factor, so a customer was being shown, and could post, an
-    authentication-code field that no server check ever read. This door
-    declares the parent's explicit ``username``/``password`` and nothing
-    more, which makes ``totp`` a non-field in both directions: the storefront
-    form cannot render it, and a body that includes it is ignored rather than
-    half-honoured.
-
-    An account :func:`common.permissions.requires_mfa` covers is REFUSED
-    here instead of being authenticated. This serializer has no factor to
-    demand, so letting one through would turn the customer door into a way
-    around the very rule that made it necessary — the caller is pointed at
-    the door that does enforce R-17.9. PRISTINE-13b: the refusal asks the
-    same predicate the enforcing doors ask, so finance, support, inventory
-    and marketing cannot slip through the shop door either. The answer
-    reveals nothing the caller has not already proven with a correct
-    password.
-    """
+    # No totp field, so an account that owes a code is refused here rather than
+    # let in without it. The refusal reveals nothing a correct password has not.
 
     def validate(self, attrs):
         data = super().validate(attrs)
-        if requires_mfa(self.user):
+        code_required, device = sign_in_factor(self.user)
+        if code_required:
+            # The staff page cannot help someone only a reset can.
+            if device is None and no_device_message(self.user) == MFA_RESET_REQUIRED:
+                raise PermissionDenied(MFA_RESET_REQUIRED)
             raise PermissionDenied(MFA_STAFF_LOGIN_REQUIRED)
         return data

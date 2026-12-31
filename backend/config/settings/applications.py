@@ -31,6 +31,7 @@ INSTALLED_APPS = [
     # The policy-driven tax engine and its owner-maintained rate table.
     "tax",
     "ops",
+    "backoffice",
     "common",
     "corsheaders",
 ]
@@ -55,8 +56,13 @@ MIDDLEWARE = [
     # their CORS headers; before the CSRF/auth stack so shedding is cheap.
     "common.admission.AdmissionControlMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "accounts.api_key_auth.RefuseStrayApiKeyMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "accounts.sessions.factor_session_middleware",
+    # Staff preferences (timezone/language/theme) for /admin/, resolved from
+    # the user's row and always deactivated before the next request.
+    "backoffice.middleware.StaffPreferenceMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     # Rewrites ad-hoc {"error": ...} returns into the uniform envelope (or raises
@@ -84,6 +90,7 @@ TEMPLATES = [
                 # Puts the request's CSP nonce in template context so admin
                 # script/style tags render the same nonce the middleware sends.
                 "django.template.context_processors.csp",
+                "backoffice.context_processors.backoffice_theme",
             ],
         },
     },

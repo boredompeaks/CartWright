@@ -38,6 +38,7 @@ from common.money import (
     to_minor_units,
 )
 from config.openapi import ERROR_ENVELOPE_REF
+from orders import api_docs
 
 from ._deadlock import map_deadlock_exhaustion
 from .inventory import (
@@ -54,7 +55,7 @@ from .lifecycle import (
 )
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent
-from .provider import get_provider_adapter
+from .provider import REFUND_ATTEMPT_NOTE, get_provider_adapter
 
 # Re-exported: existing callers (views/payment, purge_payment_events) and tests
 # import these from orders.webhooks.
@@ -786,6 +787,12 @@ def _apply_captured(event, body):
     return PaymentEvent.Outcome.APPLIED
 
 
+def _attempt_note(refund_entity):
+    # Razorpay sends an empty list, not an object, when there are no notes.
+    notes = refund_entity.get("notes")
+    return notes.get(REFUND_ATTEMPT_NOTE) if isinstance(notes, dict) else None
+
+
 def _apply_refunded(event, body):
     """Record a provider refund and move the order's refund dimension.
 
@@ -878,6 +885,7 @@ def _apply_refunded(event, body):
             amount=event.amount,
             event_id=event.event_id,
             adopt_pending=False,
+            attempt_note=_attempt_note(refund),
         )
         if refund_row is None:
             return PaymentEvent.Outcome.RECORDED
@@ -1088,6 +1096,7 @@ _RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
 )
 
 
+@api_docs.razorpay_webhook
 @extend_schema(
     request=_RAZORPAY_WEBHOOK_REQUEST,
     auth=[],
@@ -1123,13 +1132,8 @@ _RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
 @throttle_scope("webhook")
 @map_deadlock_exhaustion
 def razorpay_webhook(request):
-    """POST /api/v1/webhooks/razorpay/ - a signed payment event delivery.
-
-    Answers 200 for every delivery recorded (applied, refused, recorded only or
-    a replay) so the provider stops retrying; 400 for one it will never accept;
-    503 while no webhook secret is configured, or (with Retry-After) for a
-    recent capture whose order is not yet known.
-    """
+    # 200 for anything recorded so the provider stops retrying; 503 for a recent
+    # capture whose order is not yet known, so it retries.
     # The RAW body, before anything parses it: DRF marks request.data access as
     # having consumed the stream, and the signature covers the exact bytes.
     raw_body = request.body

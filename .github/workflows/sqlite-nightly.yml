@@ -3,7 +3,7 @@
 #
 # Never a gate: schedule + workflow_dispatch only, so it cannot block a PR. It
 # is the SERIAL reference for the parallel PostgreSQL job's statement baseline,
-# and it ASSERTS its engine because settings.py falls back to SQLite silently
+# and it ASSERTS its engine because config.settings falls back to SQLite silently
 # when DATABASE_URL is unset - an inherited URL would make this a duplicate
 # PostgreSQL run under a SQLite name.
 name: sqlite-nightly
@@ -64,7 +64,7 @@ jobs:
       - name: Install pinned dependencies from the lock
         run: pip install -r requirements.lock
 
-      # settings.py falls back to SQLite silently, so "the nightly ran" must
+      # config.settings falls back to SQLite silently, so "the nightly ran" must
       # not be mistaken for "SQLite ran".
       - name: Assert the engine is SQLite
         run: |

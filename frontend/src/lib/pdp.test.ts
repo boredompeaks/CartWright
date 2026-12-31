@@ -113,7 +113,7 @@ describe("restock preservation (U-W4-F3, §5.2 item 4)", () => {
 describe("SEO metadata kept verbatim (§8.1)", () => {
   it("pins the title shape and the not-found fallback", () => {
     expect(pageSource).toContain(
-      "`${product.name} — Eau de Parfum ${product.size} ml`",
+      "`${product.name} — Eau de Parfum ${sizeLabel(product)}`.trim()",
     );
     expect(pageSource).toContain('return { title: "Product not found" };');
     expect(pageSource).toContain("https://schema.org/InStock");
@@ -260,7 +260,7 @@ describe("purchase panel (U-W11-T6 hero slice, design screen hero_flow)", () => 
   it("renders the single real volume as the selected option, never a second SKU", () => {
     expect(pageSource).toContain('aria-label="Volume"');
     expect(pageSource).toContain("border border-ink px-4 py-3.5");
-    expect(pageSource).toContain("{product.size} ml");
+    expect(pageSource).toContain(">{size}</span>");
     // One SKU per product: the screen's 100 ml sibling has no product row.
     expect(pageSource).not.toMatch(/100\s*ml/);
     expect(pageSource).not.toContain("€");
@@ -307,7 +307,7 @@ describe("philosophy section (U-W15-T18, screen 'The Philosophy of the Scent')",
   });
 
   it("captions the figure with real product data, never the screen's material claims", () => {
-    expect(philosophyBlock()).toContain("{product.name} · {product.size} ml");
+    expect(philosophyBlock()).toContain('[product.name, size].filter(Boolean).join(" · ")');
     expect(stripComments(pageSource)).not.toMatch(
       /Matières Premières|Fig\. 04|Grasse|Formulateur/,
     );

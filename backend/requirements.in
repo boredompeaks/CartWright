@@ -142,8 +142,6 @@ coverage==7.18.0
 # local run and a CI run agree byte for byte, and dropping it would let the
 # gate silently start reformatting on whatever ruff is current.
 ruff==0.17.7
-# Property-based tests.
-hypothesis==6.179.0
 # TIER-2 item 3: pre-commit, the runner for .pre-commit-config.yaml (ruff +
 # trailing-whitespace + check-yaml, all on pinned revs). A DEVELOPMENT tool,
 # not a runtime one, but it is pinned here for the same reason ruff is: the
@@ -188,3 +186,6 @@ pip-tools==7.7.0
 #     does. With only simple_output set, mutmut dies on a cp1252 console with
 #     UnicodeEncodeError on the braille character it writes to stdout.
 mutmut==2.5.1
+
+# Property-based tests (test-only, so not in requirements-prod.in).
+hypothesis==6.179.0

@@ -93,7 +93,8 @@ vi.mock("../ProductImage", () => ({ default: () => null }));
 const LINE = {
   id: 10,
   quantity: 2,
-  product: { id: 5, name: "Line", price: "500.00", size: 50 },
+  variant: null,
+  product: { id: 5, name: "Line", price: "500.00", variants: [] },
 };
 
 function placed(overrides: Record<string, unknown> = {}) {

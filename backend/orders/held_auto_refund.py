@@ -34,11 +34,12 @@ from .lifecycle import PAYMENT_CAPTURE_HELD, register_lifecycle_hook
 from .models import Order, Refund
 from .recorded_refunds import _reconcile_bound_refunds
 from .refunds import (
+    RESERVATION_TTL,
     RefundRefused,
-    _transition_refund,
-    _unrepresented_reserved_total,
     register_refund_booked_hook,
     reserve_refund,
+    transition_refund,
+    unrepresented_reserved_total,
 )
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 from .tasks import issue_held_capture_refund
@@ -98,6 +99,7 @@ def _reserve_held_intent(order_pk, gateway_payment_id):
                 reason=REASON,
                 idempotency_key=_key(order_pk, gateway_payment_id),
                 claim_issued=False,
+                key_is_identity=True,
             )
 
     try:
@@ -150,14 +152,14 @@ def reconcile_held_intent(order):
         # echo and its still-PENDING reservation are one provider money, and
         # deducting both would shrink this intent for money already counted
         # (task: PR299-overreserve2).
-        others = _unrepresented_reserved_total(order, exclude_pks={intent.pk}, now=now)
+        others = unrepresented_reserved_total(order, exclude_pks={intent.pk}, now=now)
         available = (
             quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
         if quantize_money(intent.amount) <= available:
             continue
         if available <= Decimal("0.00"):
-            _transition_refund(
+            transition_refund(
                 intent,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,
@@ -335,21 +337,6 @@ def reconcile_held_capture_refunds():
     and gets its intent reserved again (PR299-deadlock-fix).
     """
     now = timezone.now()
-    targets = []
-    failed = Refund.objects.filter(
-        idempotency_key__startswith=KEY_PREFIX,
-        status=Refund.Status.FAILED,
-        failure_code__in=(
-            Refund.FailureCode.RESERVATION_EXPIRED,
-            Refund.FailureCode.SETTLE_OVERDRAWN,
-            # task: PR193-delta4 -- refused re-create must not strand the
-            # held intent; held-key prefix + one enqueue/tick is the bound.
-            Refund.FailureCode.PROVIDER_REFUSED,
-            # Possibly-moved attempt: the worker fetches the provider first.
-            Refund.FailureCode.RECONCILE_REQUIRED,
-        ),
-    ).order_by("pk")
-    targets.extend(failed.values_list("pk", "order_id", "idempotency_key"))
     crashed = Refund.objects.filter(
         idempotency_key__startswith=KEY_PREFIX,
         status=Refund.Status.PENDING,
@@ -379,7 +366,7 @@ def reconcile_held_capture_refunds():
                 if locked.gateway_attempted_at is not None
                 else Refund.FailureCode.RESERVATION_EXPIRED
             )
-            updated = _transition_refund(
+            transition_refund(
                 locked,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,
@@ -389,8 +376,25 @@ def reconcile_held_capture_refunds():
                 claim_token=None,
                 updated_at=now,
             )
-        if updated == 1:
-            targets.append((refund.pk, refund.order_id, refund.idempotency_key))
+    failed = Refund.objects.filter(
+        idempotency_key__startswith=KEY_PREFIX,
+        status=Refund.Status.FAILED,
+        failure_code__in=(
+            Refund.FailureCode.RESERVATION_EXPIRED,
+            Refund.FailureCode.SETTLE_OVERDRAWN,
+            # task: PR193-delta4 -- refused re-create must not strand the
+            # held intent; held-key prefix + one enqueue/tick is the bound.
+            Refund.FailureCode.PROVIDER_REFUSED,
+            # Possibly-moved attempt: the worker fetches the provider first.
+            Refund.FailureCode.RECONCILE_REQUIRED,
+        ),
+    ).exclude(
+        # Sent with no answer: each resend leaves the row PENDING, where no
+        # operator command acts, so it stays FAILED for a while first.
+        failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+        gateway_attempted_at__gt=now - 2 * RESERVATION_TTL,
+    )
+    targets = failed.order_by("pk").values_list("pk", "order_id", "idempotency_key")
     enqueued = 0
     for _pk, order_id, key in targets:
         gateway_payment_id = _held_gateway_id(

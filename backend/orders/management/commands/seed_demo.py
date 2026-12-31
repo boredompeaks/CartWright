@@ -50,7 +50,7 @@ from django.utils import timezone
 from common.roles import STAFF_ROLES
 from orders.management.commands.seed_e2e import _database_is_a_test_db
 from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
-from products.models import Product, StockMovement
+from products.models import Product, ProductVariant, StockMovement
 
 DEMO_TAG = "demo-"
 # The only declared deployment environments that are demo-safe. local covers a
@@ -135,36 +135,53 @@ def _seed_staff_users(credentials):
         u.save()
 
 
+def _seed_product(name, slug, description, price, size_ml, stock):
+    """A catalogue row and the one variant customers buy."""
+    product = Product.objects.create(
+        name=f"{DEMO_TAG}{name}",
+        slug=f"{DEMO_TAG}{slug}",
+        description=description,
+        category="demo",
+    )
+    ProductVariant.objects.create(
+        product=product,
+        name="Default",
+        price=Decimal(price),
+        stock=stock,
+        size_value=Decimal(size_ml),
+        size_unit="ml",
+    )
+    return product
+
+
 def _seed_products():
     """Create the three catalog rows the demo programs expect."""
-    p_plenty = Product.objects.create(
-        name=f"{DEMO_TAG}Plenty Cartwright",
-        slug=f"{DEMO_TAG}plenty-cartwright",
-        description="Demo product with ample stock.",
-        price=Decimal("499.00"),
-        size=100,
-        stock=50,
-        category="demo",
+    return (
+        _seed_product(
+            "Plenty Cartwright",
+            "plenty-cartwright",
+            "Demo product with ample stock.",
+            "499.00",
+            100,
+            50,
+        ),
+        _seed_product(
+            "Last Unit Cartwright",
+            "last-unit-cartwright",
+            "Demo product with exactly one unit left.",
+            "999.00",
+            50,
+            1,
+        ),
+        _seed_product(
+            "Low Stock Cartwright",
+            "low-stock-cartwright",
+            "Demo product with low stock.",
+            "299.00",
+            30,
+            3,
+        ),
     )
-    p_last = Product.objects.create(
-        name=f"{DEMO_TAG}Last Unit Cartwright",
-        slug=f"{DEMO_TAG}last-unit-cartwright",
-        description="Demo product with exactly one unit left.",
-        price=Decimal("999.00"),
-        size=50,
-        stock=1,
-        category="demo",
-    )
-    p_low = Product.objects.create(
-        name=f"{DEMO_TAG}Low Stock Cartwright",
-        slug=f"{DEMO_TAG}low-stock-cartwright",
-        description="Demo product with low stock.",
-        price=Decimal("299.00"),
-        size=30,
-        stock=3,
-        category="demo",
-    )
-    return p_plenty, p_last, p_low
 
 
 def _seed_coupon():
@@ -210,6 +227,7 @@ def _seed_paid_orders(product, credentials):
         OrderItem.objects.create(
             order=order,
             product=product,
+            variant=product.variants.get(),
             quantity=1,
             price=Decimal("499.00"),
         )

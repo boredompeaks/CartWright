@@ -7,13 +7,13 @@ from django.core.exceptions import ImproperlyConfigured
 from common.capacity import detect_cpu_cores
 
 from .env import (
-    SETTINGS_LOGGER,
     _env_bool,
     _env_float,
     _env_int,
     _env_json_dict,
     _env_positive_int,
     _is_test_run,
+    settings_logger_name,
 )
 
 # Admission control (#357): adaptive concurrency, not a fixed cap - AIMD on the
@@ -39,11 +39,17 @@ ADMISSION_MIN_SLOTS = _env_positive_int(
     "ADMISSION_MIN_SLOTS",
     # An explicit initial limit below four lowers the floor with it.
     max(
-        2, ADMISSION_CPU_CORES, min(4, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4))
+        2,
+        int(ADMISSION_CPU_CORES),
+        min(4, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4)),
     ),
 )
-
-_default_max_slots = max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 16)
+_default_max_slots = max(
+    ADMISSION_MIN_SLOTS,
+    int(ADMISSION_CPU_CORES * 16),
+    # Below one CPU, an explicit initial limit of up to 16 must still boot.
+    min(16, _env_positive_int("ADMISSION_INITIAL_SLOTS", 4)),
+)
 
 if ADMISSION_ENABLED and GUNICORN_THREADS > 1:
     _default_max_slots = min(_default_max_slots, GUNICORN_THREADS - 1)
@@ -55,7 +61,7 @@ if ADMISSION_MIN_SLOTS > ADMISSION_MAX_SLOTS:
 
 ADMISSION_INITIAL_SLOTS = _env_positive_int(
     "ADMISSION_INITIAL_SLOTS",
-    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 4)),
+    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, int(ADMISSION_CPU_CORES * 4))),
 )
 
 if not ADMISSION_MIN_SLOTS <= ADMISSION_INITIAL_SLOTS <= ADMISSION_MAX_SLOTS:
@@ -129,7 +135,7 @@ def _admission_class_limits():
     limits = {cls: min(limit, ADMISSION_MAX_SLOTS) for cls, limit in limits.items()}
     for cls, raw in _env_json_dict("ADMISSION_CLASS_LIMITS").items():
         if cls not in limits:
-            logging.getLogger(SETTINGS_LOGGER).warning(
+            logging.getLogger(settings_logger_name).warning(
                 "Ignoring unknown ADMISSION_CLASS_LIMITS[%s]=%r; classes are %s",
                 cls,
                 raw,
@@ -137,14 +143,14 @@ def _admission_class_limits():
             )
             continue
         if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-            logging.getLogger(SETTINGS_LOGGER).warning(
+            logging.getLogger(settings_logger_name).warning(
                 "Ignoring ADMISSION_CLASS_LIMITS[%s]=%r; budgets are positive ints",
                 cls,
                 raw,
             )
             continue
         if raw > ADMISSION_MAX_SLOTS:
-            logging.getLogger(SETTINGS_LOGGER).warning(
+            logging.getLogger(settings_logger_name).warning(
                 "Clamping ADMISSION_CLASS_LIMITS[%s]=%r to ADMISSION_MAX_SLOTS=%s",
                 cls,
                 raw,

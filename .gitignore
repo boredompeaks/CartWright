@@ -57,3 +57,17 @@ opencode.json
 probe.py
 
 Saturday, Jul 25, 2026 at 5_23 AM.txt
+
+# Internal, WIP and snapshot notes: kept locally, not tracked
+/backend/docs/spec-run-state.md
+/backend/docs/audit.md
+/backend/docs/fix-plan.md
+/backend/docs/vulnerabilities.md
+/backend/docs/test-gaps.md
+/backend/docs/release-gate.md
+/backend/docs/requests.md
+/frontend/PLAN.md
+/frontend/docs/run/
+/BACKEND_REQUESTS.md
+/backend/products/*.png
+/docs-internal/

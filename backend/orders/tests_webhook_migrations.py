@@ -60,10 +60,12 @@ class PaymentEventDedupBackfillTests(TransactionTestCase):
         self.assertIn(("orders", "0041_payment_event_capture_indexes"), graph.nodes)
         self.assertIn(("orders", "0042_invoice"), graph.nodes)
         self.assertIn(("orders", "0043_creditnote"), graph.nodes)
+        self.assertIn(("orders", "0044_refund_api_key"), graph.nodes)
+        self.assertIn(("orders", "0045_refund_api_key_index"), graph.nodes)
         orders_leaves = [node for node in graph.leaf_nodes() if node[0] == "orders"]
         self.assertEqual(
             orders_leaves,
-            [("orders", "0043_creditnote")],
+            [("orders", "0045_refund_api_key_index")],
         )
 
     def test_backfill_keys_pre113_rows_so_redelivery_dedups(self):

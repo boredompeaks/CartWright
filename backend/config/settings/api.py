@@ -2,6 +2,8 @@
 
 import os
 
+from config.api_tags import TAGS
+
 from .env import BASE_DIR, _env_bool, _env_int
 
 REST_FRAMEWORK = {
@@ -33,7 +35,11 @@ REST_FRAMEWORK = {
     ],
     # Endpoints opt in with a ``throttle_scope``; views without one are
     # unthrottled.
-    "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
+    # ApiKeyThrottle does nothing unless an API key authenticated the request.
+    "DEFAULT_THROTTLE_CLASSES": (
+        "rest_framework.throttling.ScopedRateThrottle",
+        "accounts.api_key_throttle.ApiKeyThrottle",
+    ),
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
         "invoice": os.getenv("THROTTLE_INVOICE_RATE", "30/min"),
@@ -128,12 +134,30 @@ def _repo_version():
 SPECTACULAR_SETTINGS = {
     "TITLE": "Cartwright API",
     "DESCRIPTION": (
-        "Cartwright headless commerce core -- storefront, accounts, admin "
-        "operations and the payment/carrier webhooks, under /api/v1/. "
-        "Money travels as decimal JSON values (minor units exist only at "
-        "the payment gateway). Every error response uses one envelope: "
-        "{error, code, details}."
+        "Store and staff API for Cartwright. All paths start with `/api/v1/` "
+        "on your store's host.\n\n"
+        "**Sign in**\n\n"
+        "- Shoppers: `account/storefront/login/`. Staff: `account/login/`. "
+        "Send the token as `Authorization: Bearer <access>`.\n"
+        "- Integrations: `Authorization: Api-Key <key>`, on operations that "
+        "list it. Operations name the scope a key needs; product list and "
+        "detail reads take any key, and product delete refuses keys.\n"
+        "- Guests: carts use cookies, so on writes send `X-CSRFToken` with the "
+        "value of the `csrftoken` cookie; guest orders use "
+        "`X-Guest-Order-Token`. A server-side client over HTTPS must also "
+        "send `Origin` or `Referer` with the API's own origin on those writes."
+        "\n\n"
+        "**Idempotency-Key**: checkout and refunds require it. Staff order, "
+        "product and stock writes accept it, and API keys must send it there; "
+        "other operations ignore it. Use a new value for each action, and "
+        "reuse it only to retry that action.\n\n"
+        "**Errors** are `{error, code, details}`; carrier webhooks answer with "
+        "no body.\n\n"
+        "**Money** is usually a decimal string. Refund responses and "
+        "`amount_in_rupees` are JSON numbers, and the payment `amount` and "
+        "gateway events use minor units."
     ),
+    "TAGS": TAGS,
     "VERSION": _repo_version(),
     "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
     # The schema/UIs are browser pages, so staff reach them with the Django
@@ -151,6 +175,8 @@ SPECTACULAR_SETTINGS = {
     "POSTPROCESSING_HOOKS": [
         "drf_spectacular.hooks.postprocess_schema_enums",
         "config.openapi.type_blank_string_alternatives",
+        "config.openapi.deprecate_aliases",
+        "config.openapi.apply_response_notes",
     ],
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",

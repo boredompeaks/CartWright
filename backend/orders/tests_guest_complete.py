@@ -622,7 +622,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
         # Devin #225-4: a session that recorded only the order id (placed
         # before email recording) still matches via the conversion audit
         # fingerprint, in the original guest namespace only.
-        from orders.views.checkout import GUEST_ORDER_EMAILS_SESSION_KEY
+        from orders.checkout.replay import GUEST_ORDER_EMAILS_SESSION_KEY
 
         placed = self.guest_post(
             idempotency_key="purchase-legacy", guest_email=GUEST_EMAIL

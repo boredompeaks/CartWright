@@ -12,9 +12,19 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
+from accounts.api_keys import record_refusal
+from common.idempotency import (
+    IDEMPOTENCY_KEY_HEADER,
+    IDEMPOTENCY_KEY_INVALID,
+    IDEMPOTENCY_KEY_RULE,
+    IDEMPOTENCY_KEY_SCHEMA,
+    is_valid_idempotency_key,
+)
 from common.money import quantize_money
 from common.permissions import HasRefundsCreate
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from orders import api_docs
 
 from ..models import Order, Refund, RefundRequest
 
@@ -23,6 +33,7 @@ from ..models import Order, Refund, RefundRequest
 from ..refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
+    RefundKeyLimit,
     RefundRefused,
     issue_refund,
 )
@@ -30,9 +41,6 @@ from ..serializers import RefundRequestSerializer
 
 # The refundable money set is the machine's own answer, never a literal.
 from ..state import CAPTURED_MONEY_PAYMENT_STATUSES
-
-# The idempotency header contract is defined once, in checkout.
-from .checkout import IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_MAX_LENGTH
 
 REFUSAL_STATUS = {
     "invalid": status.HTTP_400_BAD_REQUEST,
@@ -64,6 +72,13 @@ def _refund_payload(refund):
     }
 
 
+def _number():
+    """A money field the renderer sends as a JSON number."""
+    return serializers.DecimalField(
+        max_digits=10, decimal_places=2, coerce_to_string=False
+    )
+
+
 _REFUND_REQUEST = inline_serializer(
     name="AdminRefundRequest",
     fields={
@@ -73,7 +88,7 @@ _REFUND_REQUEST = inline_serializer(
             required=False,
             allow_null=True,
             help_text="Amount to refund; null or omitted refunds the "
-            "remaining refundable balance.",
+            "remaining refundable balance. Required with an API key.",
         ),
         "reason": serializers.CharField(
             help_text="Required: every refund names its operator reason."
@@ -87,15 +102,13 @@ _REFUND_RECEIPT = inline_serializer(
         "order_id": serializers.IntegerField(),
         "status": enum_ref_field("OrderStatusEnum"),
         "payment_status": enum_ref_field("PaymentStatusEnum"),
-        "refunded_total": serializers.DecimalField(max_digits=10, decimal_places=2),
-        "refundable_remaining": serializers.DecimalField(
-            max_digits=10, decimal_places=2
-        ),
+        "refunded_total": _number(),
+        "refundable_remaining": _number(),
         "refund": inline_serializer(
             name="AdminRefundRow",
             fields={
                 "id": serializers.IntegerField(),
-                "amount": serializers.DecimalField(max_digits=10, decimal_places=2),
+                "amount": _number(),
                 "kind": serializers.ChoiceField(choices=Refund.Kind.choices),
                 "status": serializers.ChoiceField(choices=Refund.Status.choices),
                 "reason": serializers.CharField(),
@@ -108,16 +121,20 @@ _REFUND_RECEIPT = inline_serializer(
 )
 
 
+@api_docs.admin_refund
 @extend_schema(
     request=_REFUND_REQUEST,
     parameters=[
         OpenApiParameter(
             name=IDEMPOTENCY_KEY_HEADER,
-            type=str,
+            type=IDEMPOTENCY_KEY_SCHEMA,
             location=OpenApiParameter.HEADER,
             required=True,
-            description="Required operator action id; a keyed retry collapses "
-            "onto the refund it already produced.",
+            description="Required, one per refund: "
+            f"{IDEMPOTENCY_KEY_RULE}. A retry with the same amount and reason "
+            "returns the refund it already produced; another amount or reason "
+            "is refused (409). Omitting amount means the amount the key already "
+            "has.",
         )
     ],
     responses={
@@ -132,49 +149,26 @@ _REFUND_RECEIPT = inline_serializer(
     },
 )
 @api_view(["POST"])
+@accepts_api_key("refunds.create")
 @permission_classes([HasRefundsCreate])
 def admin_order_refund(request, order_id):
-    """[R-1.14] POST /api/v1/admin/orders/:id/refund — refund a captured payment.
-
-    Spec 1.14 makes a paid order refundable in full or in part, and the
-    finance operator the one who reconciles payments and refunds ([1.31]), so
-    authority is the ``refunds.create`` capability (finance/admin). That is
-    the split spec 1.1 spells out: a catalogue manager must not be able to
-    issue refunds, and neither can a support agent who may read and fulfil
-    orders.
-
-    Two-phase and serialized: the reservation transaction locks the Order row
-    (this order's refund rows beside it, since they are the other half of the
-    balance being spent), recomputes the balance, and commits the PENDING row
-    before the gateway is called; the gateway call then runs outside every
-    transaction and outside the lock. Settlement writes PROCESSED and the
-    payment-dimension move in a short atomic block of its own, a definitive
-    gateway refusal leaves the attempt as a committed FAILED row with its
-    reservation released, and an ambiguous gateway outcome leaves it PENDING
-    with its reservation held (never silently released).
-
-    ``Idempotency-Key`` is REQUIRED: a missing/blank header is a 400 before
-    any core call, because every refund attempt must name the operator action
-    it belongs to. A keyed retry then collapses onto the refund it already
-    produced (no second gateway call).
-
-    The payment dimension moves to the choices orders.state already declares
-    (``partially_refunded`` / ``refunded``) — this writer is their first
-    writer, and no new choice was added for them.
-    """
+    # Two-phase: the PENDING row is committed under the Order lock, then the gateway
+    # is called outside any transaction. A definitive refusal commits FAILED and
+    # releases the reservation; an ambiguous outcome stays PENDING and holds it.
+    # The key is required so a retry never makes a second gateway call.
     body = _object_body(request.data)
 
-    idempotency_key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
+    idempotency_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
 
-    if not idempotency_key:
+    if not idempotency_key.strip():
         return Response(
             {"error": "Idempotency-Key header is required"},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
+    if not is_valid_idempotency_key(idempotency_key):
         return Response(
-            {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
+            {"error": IDEMPOTENCY_KEY_INVALID}, status=status.HTTP_400_BAD_REQUEST
         )
 
     try:
@@ -187,6 +181,8 @@ def admin_order_refund(request, order_id):
             source="API",
         )
     except RefundRefused as exc:
+        if isinstance(exc, RefundKeyLimit):
+            record_refusal(request.auth, "refund_limit", request)
         return Response({"error": exc.message}, status=REFUSAL_STATUS[exc.code])
     except RefundGatewayRefused:
         # T-20261118-007 (AUD-025): a definitive provider refusal is a
@@ -195,7 +191,11 @@ def admin_order_refund(request, order_id):
         # stays retryable in place; provider detail stays in the core log and
         # the caller gets the fact only.
         return Response(
-            {"error": "The payment gateway refused this refund"},
+            {
+                "error": "The payment gateway refused this refund and no money "
+                "moved. Retry with the same Idempotency-Key, amount and reason, "
+                "or use a new key for a new refund."
+            },
             status=status.HTTP_409_CONFLICT,
         )
     except RefundGatewayError:
@@ -275,6 +275,7 @@ def refund_request_amount(order, item_ids):
     return quantize_money(total)
 
 
+@api_docs.refund_request
 @extend_schema(
     request=RefundRequestSerializer,
     responses={
@@ -288,10 +289,8 @@ def refund_request_amount(order, item_ids):
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def refund_request(request, order_id):
-    """POST /api/v1/store/orders/:id/refund-request/ — the customer's ask, not the
-    refund: no gateway call and no ``Refund`` row, so it never touches
-    ``payment_status``. The lookup is ownership-scoped and locked, and a
-    partial unique index bounds filings to one pending request per order."""
+    # A request only: no gateway call, no Refund row, payment_status untouched. A
+    # partial unique index allows one pending request per order.
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(

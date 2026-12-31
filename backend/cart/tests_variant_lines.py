@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
 from django.test import tag
 from django.utils import timezone
@@ -7,9 +8,9 @@ from django.utils import timezone
 from cart.models import Cart, CartItem
 from cart.services import _merge_items
 from common.testing import ApiTestCase
+from orders.checkout.writer import mint_order_reservations
 from orders.models import Order
-from orders.views.checkout import _mint_order_reservations
-from products.models import StockReservation
+from products.models import Product, StockReservation
 
 
 @tag("cart")
@@ -143,7 +144,7 @@ class MultiVariantLineTests(ApiTestCase):
         self.assertEqual(order.stock_reservations.count(), 2)
         self.assertEqual(self._holds(order), expected)
         buyer = order.user
-        _mint_order_reservations(
+        mint_order_reservations(
             order, order.items.select_related("product").all(), buyer
         )
         self.assertEqual(order.stock_reservations.count(), 2)
@@ -243,7 +244,7 @@ class MultiVariantLineTests(ApiTestCase):
             order=order, variant=self.variant_b, product=self.product
         ).update(quantity=99, status=StockReservation.Status.RELEASED)
 
-        _mint_order_reservations(
+        mint_order_reservations(
             order, order.items.select_related("product").all(), buyer
         )
 
@@ -407,3 +408,41 @@ class MultiVariantLineTests(ApiTestCase):
             self._lines(cart),
             [(self.variant_a.id, 2), (self.variant_b.id, 3)],
         )
+
+
+@tag("cart")
+class VariantlessProductCartTests(ApiTestCase):
+    def setUp(self):
+        self.make_user("buyer")
+        self.api_login("buyer")
+        self.product = Product.objects.create(
+            name="Bare", description="d", category="c", price="9.00", stock=5
+        )
+
+    def _add(self):
+        return self.client.post(
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
+        )
+
+    def _assert_unavailable(self, res):
+        self.assertEqual(res.status_code, 404, res.data)
+        self.assertEqual(res.data["error"], "Product not found")
+
+    def test_add_is_refused_as_unavailable(self):
+        self._assert_unavailable(self._add())
+        self.assertFalse(CartItem.objects.exists())
+
+    def test_an_existing_line_reads_and_deletes_but_does_not_grow(self):
+        cart = Cart.objects.create(user=User.objects.get(username="buyer"))
+        line = CartItem.objects.create(cart=cart, product=self.product, quantity=1)
+        url = f"/api/v1/store/cart/{line.pk}/"
+
+        self.assertEqual(self.client.get("/api/v1/store/cart/").status_code, 200)
+        self._assert_unavailable(self._add())
+        self._assert_unavailable(self.client.patch(url, {"quantity": 2}, format="json"))
+        line.refresh_from_db()
+        self.assertEqual(line.quantity, 1)
+        self.assertEqual(self.client.delete(url).status_code, 200)
+        self.assertFalse(CartItem.objects.exists())

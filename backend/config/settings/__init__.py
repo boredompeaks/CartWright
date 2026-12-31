@@ -3,12 +3,16 @@
 Every deployment-shaped value is env-driven, and non-development boots fail closed
 when a required value is missing. One module per area; the import order below is
 the order the boot guards run in.
+
+The star imports carry every public name. Django also reads upper-case names that
+start with an underscore, so those are listed by hand, next to the helpers tests
+use; tests/test_settings_package.py fails if a setting is left out.
 """
 
-# ruff: noqa: F401
+# ruff: noqa: F401, F403
 # isort: off
+from .env import *
 from .env import (
-    BASE_DIR,
     _host_list,
     _env_hosts,
     _env_bool,
@@ -21,9 +25,8 @@ from .env import (
     _env_json_dict,
     _env_float,
 )
+from .core import *
 from .core import (
-    DEBUG,
-    THIS_MACHINE_HOSTS,
     _DEVELOPMENT_SECRET_KEY,
     _PUBLISHED_MARKERS,
     _PUBLISHED_WORDS,
@@ -31,283 +34,55 @@ from .core import (
     _allows_weak_secrets,
     _is_weak_secret_key,
     _WEAK_SECRETS_ALLOWED,
-    SECRET_KEY,
     _VALID_DEPLOY_ENVIRONMENTS,
     _deployment_environment,
-    DJANGO_ENV,
-    ALLOWED_HOSTS,
 )
-from .applications import (
-    INSTALLED_APPS,
-    MIDDLEWARE,
-    ROOT_URLCONF,
-    TEMPLATES,
-    WSGI_APPLICATION,
-)
+from .applications import *
+from .database import *
 from .database import (
     _query_options,
     _parse_database_url,
     _database_from_url,
     _databases_from_url,
-    DATABASES,
-    TEST_RUNNER,
 )
-from .localization import (
-    _LANGUAGE_TAG,
-    _env_time_zone,
-    _env_language_code,
-    LANGUAGE_CODE,
-    TIME_ZONE,
-    USE_I18N,
-    USE_TZ,
-)
-from .email import (
-    EMAIL_BACKEND,
-    EMAIL_HOST,
-    EMAIL_PORT,
-    EMAIL_HOST_USER,
-    EMAIL_HOST_PASSWORD,
-    EMAIL_USE_TLS,
-    EMAIL_TIMEOUT,
-    NOTIFICATION_OUTBOX_TTL_SECONDS,
-    NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE,
-    NOTIFICATION_OUTBOX_LEASE_SECONDS,
-    NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
-    NOTIFICATION_OUTBOX_RETRY_BASE_SECONDS,
-    NOTIFICATION_OUTBOX_RETRY_MAX_SECONDS,
-    NOTIFICATION_INTENT_MAX_ATTEMPTS,
-    DEFAULT_FROM_EMAIL,
-    FRONTEND_URL,
-    UNSUBSCRIBE_BASE_URL,
-)
-from .payments import (
-    RAZORPAY_KEY_ID,
-    RAZORPAY_KEY_SECRET,
-    RAZORPAY_WEBHOOK_SECRET,
-    RAZORPAY_TIMEOUT,
-    PAYMENT_EVENT_RETENTION_DAYS,
-    PAYMENT_HELD_CAPTURE_AUTO_REFUND,
-    RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS,
-    STRAND_HEAL_MIN_AGE_SECONDS,
-    STRAND_HEAL_MAX_AGE_SECONDS,
-    STRAND_HEAL_SCAN_BATCH,
-    STRAND_HEAL_PROBE_BATCH,
-    STRAND_HEAL_PROBE_COOLDOWN_SECONDS,
-    STRAND_HEAL_MAX_PAYMENTS_PER_ORDER,
-    PAYMENT_PROVIDER_ADAPTER,
-)
-from .shipping import (
-    SHIPROCKET_ENABLED,
-    SHIPROCKET_EMAIL,
-    SHIPROCKET_PASSWORD,
-    SHIPROCKET_WEBHOOK_TOKEN,
-    SHIPROCKET_BASE_URL,
-    SHIPROCKET_PICKUP_LOCATION,
-    SHIPROCKET_QUOTE_TTL_SECONDS,
-    SHIPROCKET_TIMEOUT_SECONDS,
-    SHIPROCKET_TRACKING_POLL_SECONDS,
-    DELHIVERY_ENABLED,
-    DELHIVERY_TOKEN,
-    DELHIVERY_CLIENT_NAME,
-    DELHIVERY_WEBHOOK_TOKEN,
-    DELHIVERY_BASE_URL,
-    DELHIVERY_PICKUP_LOCATION,
-    DELHIVERY_PICKUP_TIME,
-    DELHIVERY_QUOTE_TTL_SECONDS,
-    DELHIVERY_TIMEOUT_SECONDS,
-    DELHIVERY_TRACKING_POLL_SECONDS,
-    SHIPROCKET_ADAPTER_PATH,
-    DELHIVERY_ADAPTER_PATH,
-    _shipping_adapters_with_shiprocket,
-    SHIPPING_PROVIDER_ADAPTERS,
-    SHIPPING_DEFAULT_WEIGHT_GRAMS,
-    _env_dimensions_cm,
-    SHIPPING_DEFAULT_DIMENSIONS_CM,
-    SHIPPING_PICKUP_ADDRESS,
-    SHIPPING_PICKUP_NAME,
-)
-from .scheduling import (
-    REDIS_URL,
-    CELERY_BROKER_URL,
-    CELERY_RESULT_BACKEND,
-    CELERY_TASK_SERIALIZER,
-    CELERY_RESULT_SERIALIZER,
-    CELERY_ACCEPT_CONTENT,
-    CELERY_TASK_TRACK_STARTED,
-    CELERY_TIMEZONE,
-    CELERY_ENABLE_UTC,
-    CELERY_WORKER_HIJACK_ROOT_LOGGER,
-    CELERY_TASK_DEFAULT_QUEUE,
-    CELERY_TASK_ALWAYS_EAGER,
-    CELERY_BEAT_EXPIRE_EVERY_MINUTES,
-    CELERY_BEAT_DRAIN_OUTBOX_SECONDS,
-    CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS,
-    NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS,
-    NOTIFICATION_DRAIN_INTERVAL_SECONDS,
-    CELERY_BEAT_PURGE_HOUR,
-    CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS,
-    CELERY_BEAT_DRAIN_RECORDED_REFUNDS_SECONDS,
-    CELERY_BEAT_STRAND_HEAL_SECONDS,
-    _interval_schedule,
-    _beat_schedule,
-    CELERY_BEAT_SCHEDULE,
-    CELERY_BEAT_EXTRA_SCHEDULE,
-)
-from .files import (
-    STATIC_URL,
-    STATIC_ROOT,
-    WHITENOISE_USE_FINDERS,
-    WHITENOISE_AUTOREFRESH,
-    MEDIA_URL,
-    MEDIA_ROOT,
-    MEDIA_BACKEND,
-    _S3_MEDIA_BACKEND,
-    _env_media_storage_options,
-    STORAGES,
-    MAX_UPLOAD_MB,
-)
-from .accounts import (
-    AUTH_PASSWORD_VALIDATORS,
-    MFA_ENROLL_URL,
-    MFA_TRUST_DAYS,
-    MFA_TRUST_COOKIE_NAME,
-    MFA_TRUST_COOKIE_SAMESITE,
-    ADMIN_LOGIN_THROTTLE_RATE,
-    ACCOUNT_LOGIN_BACKOFF_THRESHOLD,
-    ACCOUNT_LOGIN_BACKOFF_BASE_SECONDS,
-    ACCOUNT_LOGIN_BACKOFF_MAX_SECONDS,
-    ACCOUNT_LOGIN_BACKOFF_WINDOW_SECONDS,
-    ACCOUNT_CHALLENGE_SECRET,
-    ACCOUNT_CHALLENGE_MAX_AGE,
-    SIMPLE_JWT,
-    JWT_REFRESH_COOKIE_NAME,
-    JWT_REFRESH_COOKIE_PATH,
-    JWT_REFRESH_COOKIE_SAMESITE,
-    _env_iso_date,
-    JWT_REFRESH_BODY_ACCEPT_ENABLED,
-    JWT_REFRESH_BODY_ACCEPT_START,
-    JWT_REFRESH_BODY_ACCEPT_DAYS,
-    SESSION_COOKIE_SAMESITE,
-)
+from .localization import *
+from .localization import _LANGUAGE_TAG, _env_time_zone, _env_language_code
+from .email import *
+from .payments import *
+from .shipping import *
+from .shipping import _shipping_adapters_with_shiprocket, _env_dimensions_cm
+from .scheduling import *
+from .scheduling import _interval_schedule, _beat_schedule
+from .files import *
+from .files import _S3_MEDIA_BACKEND, _env_media_storage_options
+from .accounts import *
+from .accounts import _env_iso_date
+from .caching import *
 from .caching import (
     _REDIS_URL,
     _test_redis_location,
     _default_alert_cache_location,
     _default_cache_backend,
     _default_cache_location,
-    CACHES,
 )
-from .store import (
-    LOW_STOCK_THRESHOLD,
-    DASHBOARD_SALES_WINDOW_DAYS,
-    PRODUCTS_PAGE_SIZE,
-    CATALOGUE_CACHE_SECONDS,
-    CATALOGUE_STALE_SECONDS,
-    CATALOGUE_BREAKER_WINDOW_SECONDS,
-    CATALOGUE_BREAKER_FAILURES,
-    CATALOGUE_BREAKER_OPEN_SECONDS,
-    CATALOGUE_RETRY_AFTER_SECONDS,
-    CATALOGUE_LIST_DEADLINE_MS,
-    CATALOGUE_SEARCH_DEADLINE_MS,
-    CATALOGUE_FACETS_DEADLINE_MS,
-    CHECKOUT_DEDUP_WINDOW_SECONDS,
-    CART_LOCK_WAIT_MS,
-    ORDER_HISTORY_PAGE_SIZE,
-    ORDER_HISTORY_MAX_PAGE_SIZE,
-    RETURNS_HISTORY_PAGE_SIZE,
-    RETURNS_HISTORY_MAX_PAGE_SIZE,
-    RESERVATION_TTL,
-    _MONEY_MAX,
-    _env_money,
-    SHIPPING_FREE_THRESHOLD,
-    COD_ENABLED,
-    COD_MAX_ORDER_TOTAL,
-    _ISO_4217,
-    _env_currency,
-    DEFAULT_CURRENCY,
-    TAX_POLICY_ENABLED,
-    TAX_REGIME,
-    TAX_SELLER_JURISDICTION,
-    TAX_DEFAULT_COUNTRY,
-)
-from .admission import (
-    GUNICORN_THREADS,
-    ADMISSION_ENABLED,
-    ADMISSION_CPU_CORES,
-    ADMISSION_MIN_SLOTS,
-    _default_max_slots,
-    ADMISSION_MAX_SLOTS,
-    ADMISSION_INITIAL_SLOTS,
-    ADMISSION_RESERVED_SLOTS,
-    ADMISSION_TARGET_LATENCY_MS,
-    ADMISSION_TARGET_QUEUE_MS,
-    ADMISSION_DECREASE_FACTOR,
-    ADMISSION_ADJUST_EVERY,
-    ADMISSION_EWMA_ALPHA,
-    ADMISSION_QUEUE_DECAY,
-    ADMISSION_WAIT_MS,
-    ADMISSION_PROTECTED_WAIT_MS,
-    ADMISSION_MAX_WAITERS,
-    ADMISSION_SEARCH_WAIT_MS,
-    _admission_class_limits,
-    ADMISSION_CLASS_LIMITS,
-    ADMISSION_RETRY_AFTER_SECONDS,
-    ADMISSION_MONEY_HOLD_MS,
-)
-from .api import (
-    REST_FRAMEWORK,
-    _version_from,
-    _repo_version,
-    SPECTACULAR_SETTINGS,
-    ERROR_ENVELOPE_STRICT,
-)
+from .store import *
+from .store import _MONEY_MAX, _env_money, _ISO_4217, _env_currency
+from .admission import *
+from .admission import _default_max_slots, _admission_class_limits
+from .api import *
+from .api import _version_from, _repo_version
+from .observability import *
 from .observability import (
-    ALERT_RECIPIENTS,
-    BACKUP_ALERT_MAX_AGE_HOURS,
-    ALERT_COOLDOWN_SECONDS,
-    PAYMENT_FAILURE_SPIKE_COUNT,
-    PAYMENT_FAILURE_SPIKE_WINDOW_SECONDS,
     _VALID_LOG_LEVELS,
     _env_log_level,
     _build_logging,
-    APP_LOG_LEVEL,
-    LOGGING,
-    SENTRY_DSN,
-    SENTRY_ENVIRONMENT,
-    SENTRY_SAMPLE_RATE,
-    SENTRY_TRACES_SAMPLE_RATE,
-    SENTRY_RELEASE,
     _init_error_tracking,
-    ERROR_TRACKING_ENABLED,
 )
-from .security import (
-    CSRF_COOKIE_SECURE,
-    SESSION_COOKIE_DOMAIN,
-    CSRF_COOKIE_DOMAIN,
-    CSRF_COOKIE_HTTPONLY,
-    DEV_FRONTEND_ORIGINS,
-    CORS_ALLOWED_ORIGINS,
-    CSRF_TRUSTED_ORIGINS,
-    CORS_ALLOW_CREDENTIALS,
-    CORS_EXPOSE_HEADERS,
-    CORS_ALLOW_HEADERS,
-    SECURE_CONTENT_TYPE_NOSNIFF,
-    X_FRAME_OPTIONS,
-    SECURE_REFERRER_POLICY,
-    SECURE_CSP,
-    SECURE_HSTS_SECONDS,
-    SECURE_HSTS_INCLUDE_SUBDOMAINS,
-    SECURE_HSTS_PRELOAD,
-    SECURE_SSL_REDIRECT,
-    _proxy_header_name,
-    _proxy_header_value,
-    SECURE_PROXY_SSL_HEADER,
-    USE_X_FORWARDED_HOST,
-    SESSION_COOKIE_SECURE,
-)
+from .security import *
+from .security import _proxy_header_name, _proxy_header_value
+from .credentials import *
 from .credentials import (
     _TOTP_KEY_LABEL,
     _derive_development_totp_key,
     _totp_encryption_key,
-    TOTP_ENCRYPTION_KEY,
 )

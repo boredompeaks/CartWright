@@ -63,8 +63,25 @@ def get_user_roles(user: User | AnonymousUser | None) -> frozenset[str]:
 
 def user_has_capability(user: User | AnonymousUser | None, capability: str) -> bool:
     """True when one of the user's roles grants ``capability``; unknown
-    identifiers deny by default."""
-    return bool(get_user_roles(user) & CAPABILITY_ROLES.get(capability, frozenset()))
+    identifiers deny by default.
+
+    A user signed in with an API key also needs it among the key's scopes. The
+    check is here so that no caller of this function can forget it.
+    """
+    return user_has_any_capability(user, frozenset({capability}))
+
+
+def user_has_any_capability(
+    user: User | AnonymousUser | None, capabilities: frozenset[str]
+) -> bool:
+    """:func:`user_has_capability` for any of several, reading the roles once."""
+    key = getattr(user, "acting_api_key", None)
+    if key is not None:
+        capabilities &= key.capabilities
+    if not capabilities:
+        return False
+    roles = get_user_roles(user)
+    return any(roles & CAPABILITY_ROLES.get(name, frozenset()) for name in capabilities)
 
 
 class CapabilityPermission(BasePermission):
@@ -173,16 +190,24 @@ def capability_permission(capability: str) -> type[CapabilityPermission]:
 def user_may_assign_role(user: User | AnonymousUser | None, role: str) -> bool:
     """Whether ``user`` may add or remove ``role`` on a staff account.
 
-    The escalation guard: roles in ``ROLE_GRANT_CAPABILITY`` need their own
-    capability, so an Admin can never promote above its tier. The superuser
-    bypass is preserved.
+    The escalation guard, in two steps: roles in ``ROLE_GRANT_CAPABILITY`` need
+    their own capability, so an Admin can never promote above its tier; and a
+    caller may only move a role whose every capability it already holds
+    (``CAPABILITY_ROLES``), so the superadmin tier cannot hand out operational
+    authority it lacks. The superuser bypass is preserved.
     """
-    required = ROLE_GRANT_CAPABILITY.get(role)
-    if required is None:
-        return True
-    if user is None:
+    if not (user and user.is_authenticated):
         return False
-    return user.is_superuser or user_has_capability(user, required)
+    if user.is_superuser:
+        return True
+    required = ROLE_GRANT_CAPABILITY.get(role)
+    if required is not None and not user_has_capability(user, required):
+        return False
+    return all(
+        user_has_capability(user, capability)
+        for capability, roles in CAPABILITY_ROLES.items()
+        if role in roles
+    )
 
 
 def capability_or_read_only(capability: str) -> type[IsAdminUserOrReadOnly]:
@@ -237,6 +262,15 @@ def is_privileged(user: User | AnonymousUser | None) -> bool:
     return user.is_superuser or user_has_capability(user, "staff.manage")
 
 
+def may_view_audit(user: User | AnonymousUser | None) -> bool:
+    """Who may read the audit ledger, wherever it is embedded."""
+    if not (user and user.is_authenticated):
+        return False
+    return user.is_superuser or (
+        user.is_staff and user_has_capability(user, "staff.manage")
+    )
+
+
 def requires_mfa(user: User | AnonymousUser | None) -> bool:
     """PRISTINE-13a (#52): the accounts mandatory MFA applies to.
 
@@ -256,13 +290,15 @@ def requires_mfa(user: User | AnonymousUser | None) -> bool:
     """
     if not (user and user.is_authenticated):
         return False
-    # A capability is HELD when any of the user's roles appears in its
-    # ``CAPABILITY_ROLES`` row; intersecting the role names with the
-    # capability names would compare two different namespaces.
-    return is_privileged(user) or any(
-        user_has_capability(user, capability)
-        for capability in MFA_REQUIRED_CAPABILITIES
+    # ``is_privileged``'s two arms, joined to the set so roles are read once.
+    return user.is_superuser or user_has_any_capability(
+        user, MFA_REQUIRED_CAPABILITIES | {"staff.manage"}
     )
+
+
+def may_enroll_mfa(user: User | AnonymousUser | None) -> bool:
+    """Who MAY set up a second factor; :func:`requires_mfa` is who MUST."""
+    return requires_mfa(user) or bool(user and user.is_active and user.is_staff)
 
 
 class IsPrivilegedRole(BasePermission):

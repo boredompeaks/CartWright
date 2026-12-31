@@ -10,7 +10,7 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
-SETTINGS_LOGGER = "config.settings"
+settings_logger_name = "config.settings"
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 load_dotenv()
@@ -63,7 +63,7 @@ def _env_positive_int(name, default):
     """
     value = _env_int(name, default)
     if value < 1:
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring non-positive %s value %r; using %s", name, value, default
         )
         return default
@@ -123,7 +123,7 @@ def _env_json_dict(name):
     except ValueError:
         value = None
     if not isinstance(value, dict):
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring unparseable %s value; using {}", name
         )
         return {}
@@ -136,7 +136,7 @@ def _env_float(name, default):
     try:
         return float(raw)
     except ValueError:
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring unparseable %s value %r; using %s", name, raw, default
         )
         return default

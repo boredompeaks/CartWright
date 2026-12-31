@@ -11,7 +11,7 @@ from django.core.exceptions import ImproperlyConfigured
 # the apps are ready.
 from common.money import currency_exponent, is_supported_currency, quantize_money
 
-from .env import SETTINGS_LOGGER, _env_bool, _env_int, _env_positive_int
+from .env import _env_bool, _env_int, _env_positive_int, settings_logger_name
 
 # A product at or below this many units counts as low stock.
 LOW_STOCK_THRESHOLD = _env_int("LOW_STOCK_THRESHOLD", 5)
@@ -99,19 +99,19 @@ def _env_money(name, default=None):
         value = None
 
     if not usable:
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring unparseable or non-finite %s value %r; the rule stays off",
             name,
             raw,
         )
         return default
     if value < Decimal("0.00"):
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring negative %s value %r; the rule stays off", name, raw
         )
         return default
     if value > _MONEY_MAX:
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring %s value %r: above %s, the largest amount this store can "
             "hold, so no order could ever reach it; the rule stays off",
             name,
@@ -161,7 +161,7 @@ def _env_currency(name, default):
             )
         return raw
     if raw:
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring unsupported %s value %r; using %s", name, raw, default
         )
     return default

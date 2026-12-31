@@ -63,6 +63,8 @@ docker compose exec backend python manage.py createsuperuser
 docker compose exec backend python manage.py enroll_superuser_mfa <username>
 ```
 
+It also prints recovery codes. If the phone is lost, run it again with `--reset`.
+
 Checkout needs a shipping method; this creates two, whose amounts you can
 change in the admin:
 
@@ -71,15 +73,16 @@ docker compose exec backend python manage.py seed_shipping_methods
 ```
 
 Sign in at `http://localhost:8000/admin/` with the password and the current
-code. The catalogue starts empty: add a product, then give it stock by selecting
-it in the product list and running "Adjust stock". A product with two or more
+code. The catalogue starts empty: add a product with at least one variant (a name
+and a price), save it, then give it stock by selecting it in the product list and
+running "Adjust stock of selected products…". A product with two or more
 variants is stocked
 [through the API](INTEGRATION.md#staff-roles-and-variant-stock), by an account
 with the `inventory` or `admin` staff role.
 
 After changing `.env`, run `docker compose up -d` again. Other staff accounts
-enrol through `/api/v1/account/mfa/setup/` and `confirm/`
-(`backend/docs/openapi.yaml`).
+need an enrollment token from their user page in the admin: see
+[Staff second factor](INTEGRATION.md#staff-second-factor).
 
 Customer verification and password-reset mails are printed by
 `docker compose logs backend worker`. Their links point at `FRONTEND_URL`, your
@@ -139,6 +142,8 @@ From a source checkout, as a normal user:
 3. Back up (above), with the new version's script. The old containers keep running.
 4. `bash scripts/release.sh` - migrates before the new web code starts.
 5. `curl http://localhost:8000/health/`
+6. Coming from a build older than 1.0.0:
+   `docker compose exec backend python manage.py backfill_variants`
 
 `docker compose up -d --build` skips the migrations. `release.sh` always builds
 from the checkout, even when `CARTWRIGHT_IMAGE` names a published image, so
@@ -148,6 +153,7 @@ with a published image use the CLI (`pip install ./cli`) instead:
 cartwright pull --tag <version>
 cartwright up --tag <version> --migrate
 docker compose exec backend python manage.py backfill_totp_encryption
+docker compose exec backend python manage.py backfill_variants  # from before 1.0.0
 ```
 
 ### Replacing a placeholder secret key

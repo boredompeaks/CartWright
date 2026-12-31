@@ -5,6 +5,7 @@ from django.contrib import admin
 from django.urls import include, path, re_path
 from django.views.static import serve as serve_media
 
+from accounts.key_views import ApiKeyListView, ApiKeyRevokeView
 from common.admin_search import global_search
 from common.onboarding import onboarding
 from common.saved_filters import delete_saved_filter, save_saved_filter
@@ -46,6 +47,8 @@ v1_account_patterns = [
 ]
 
 v1_admin_patterns = [
+    path("keys/", ApiKeyListView.as_view(), name="keys"),
+    path("keys/<int:pk>/revoke/", ApiKeyRevokeView.as_view(), name="keys-revoke"),
     path("dashboard/", dashboard, name="dashboard"),
     path("audit-log/", audit_log, name="audit-log"),
     path("health/", health_detail, name="health"),
@@ -105,6 +108,7 @@ urlpatterns = [
         delete_saved_filter,
         name="admin-saved-filter-delete",
     ),
+    path("admin/", include("backoffice.urls")),
     path("admin/", admin.site.urls),
     path("health/", health, name="health"),
     # Sole kept legacy alias: already-emailed unsubscribe links carry it with a

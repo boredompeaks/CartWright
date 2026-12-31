@@ -1,7 +1,8 @@
 """GST credit notes: stored refund figures, split so that they add back."""
 
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from unittest import mock
 
 from django.contrib.auth.models import User
 from django.core.management import call_command
@@ -10,11 +11,14 @@ from django.urls import reverse
 from django.utils import timezone
 
 from ops.models import InvoiceSettings
+from orders import documents
 from orders.credit_notes import _allocate, _named_lines, issue_credit_notes
 from orders.invoices import InvoiceUnavailable, issue_invoice
 from orders.models import (
     CreditNote,
+    DocumentRefusal,
     Invoice,
+    Order,
     Refund,
     RefundRequest,
     RefundRequestStatus,
@@ -234,6 +238,41 @@ class CreditNoteTests(TaxTestCase):
         self.assertIn(0, _named_lines(self.order_row, f"refund-request-{first.pk}"))
         self.assertEqual(_named_lines(self.order_row, f"refund-request-{later.pk}"), {})
 
+    def test_a_note_is_dated_by_its_event_in_indian_time(self):
+        Order.objects.filter(pk=self.order_row.pk).update(
+            shipped_at=datetime(2026, 3, 1, tzinfo=UTC)
+        )
+        InvoiceSettings.objects.update(issue_from=date(2026, 1, 1))
+        self.order_row.refresh_from_db()
+        row = self.refund("100.00", "15.25")
+        # 00:30 on 1 April in India, still 31 March in UTC.
+        Refund.objects.filter(pk=row.pk).update(
+            updated_at=datetime(2026, 3, 31, 19, tzinfo=UTC)
+        )
+        (note,) = issue_credit_notes(self.order_row)
+        self.assertEqual(
+            (note.issued_on, note.financial_year), (date(2026, 4, 1), "26-27")
+        )
+
+    def test_a_refused_credit_does_not_starve_the_others(self):
+        bad = self.order_row
+        issue_invoice(bad)
+        self.refund("99999.00", "1.00")
+        self.seed_session_cart([(self.product, 1)])
+        self.order_row = self.order()
+        self.order_row.status = "confirmed"
+        self.order_row.payment_status = "captured"
+        self.order_row.save(update_fields=["status", "payment_status"])
+        issue_invoice(self.order_row, early=True)
+        self.refund("100.00", "15.25", ref="rfnd_2")
+        with mock.patch.object(documents, "_BATCH", 1):
+            documents.issue_due_documents()
+            documents.issue_due_documents()
+        self.assertEqual(CreditNote.objects.get().invoice.order, self.order_row)
+        self.assertEqual(
+            DocumentRefusal.objects.get(kind="credit_note").order_id, bad.pk
+        )
+
     def test_another_user_gets_a_404(self):
         self.refund("100.00", "15.25")
         self.make_user("other")
@@ -248,8 +287,12 @@ class CreditNoteTests(TaxTestCase):
         url = reverse("admin:orders_order_credit_note", args=[self.order_row.pk])
         self.assertNotContains(self.client.get(change), url)
         self.refund("100.00", "15.25")
-        self.assertContains(self.client.get(change), url)
+        self.assertContains(self.client.get(change), f'formaction="{url}"')
+        self.client.get(url)
+        self.assertEqual(CreditNote.objects.count(), 0)
+        self.assertEqual(self.client.post(url)["Content-Type"], "application/pdf")
         self.assertEqual(self.client.get(url)["Content-Type"], "application/pdf")
+        self.assertContains(self.client.get(change), f'href="{url}"')
 
     def test_allocation_adds_back_to_the_total(self):
         parts = _allocate(Decimal("0.05"), [Decimal(1)] * 3)

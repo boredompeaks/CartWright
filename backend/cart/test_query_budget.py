@@ -102,7 +102,8 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
     def test_cart_get_stays_within_query_budget(self):
         cart, item_ids = self._seed()
 
-        with self.assertNumQueries(5):
+        # 5 + 1 for the product gallery prefetch (constant per cart).
+        with self.assertNumQueries(6):
             res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -117,7 +118,8 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         self.assertEqual(by_product["First"]["product"]["variant_count"], 2)
         self.assertEqual(by_product["Second"]["product"]["variant_count"], 1)
         self.assertEqual(by_product["Legacy"]["product"]["variant_count"], 0)
-        self.assertEqual(by_product["Legacy"]["product"]["price"], "3.25")
+        # Strict variant authority: no legacy product-column fallback.
+        self.assertIsNone(by_product["Legacy"]["product"]["price"])
         # All variants retired is not the legacy shape: no price at all, not
         # the product column. An active-only prefetch flips this to "7.50".
         self.assertEqual(by_product["Retired"]["product"]["variant_count"], 0)

@@ -84,6 +84,9 @@ NOTIFICATION_DRAIN_INTERVAL_SECONDS = _env_int("NOTIFICATION_DRAIN_INTERVAL_SECO
 if NOTIFICATION_DRAIN_INTERVAL_SECONDS < 1:
     NOTIFICATION_DRAIN_INTERVAL_SECONDS = None
 
+# Reconciliation and purge run on wall-clock crontabs: an interval restarts on
+# every beat recreation, so frequent releases could postpone a daily one forever.
+# Reconciliation is hourly (its 24h window covers a missed tick), the purge daily.
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 
 # Stranded held-capture intents (crash between reserve and enqueue) are
@@ -214,15 +217,11 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
             month_of_year="*",
         ),
     },
+    # Frequent: a lapsed attempt refuses its own retry until this records it.
     "sweep_refund_reservations": {
         "task": "orders.tasks.sweep_refund_reservations",
-        "schedule": crontab(
-            minute="23",
-            hour=CELERY_BEAT_PURGE_HOUR,
-            day_of_week="*",
-            day_of_month="*",
-            month_of_year="*",
-        ),
+        "schedule": _interval_schedule(300),
+        "options": {"expires": 290},
     },
     "purge_payment_events": {
         "task": "orders.tasks.purge_payment_events",

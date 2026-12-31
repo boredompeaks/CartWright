@@ -80,6 +80,7 @@ NOTIFICATION_INTENT_MAX_ATTEMPTS = _env_positive_int(
 
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+STOREFRONT_URL = (os.getenv("STOREFRONT_URL") or "").strip()
 
 # Public API origin for signed email links that must land on the backend
 # (restock unsubscribe, #241); defaults to FRONTEND_URL for single-origin

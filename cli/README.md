@@ -10,9 +10,9 @@ yet: install it from a source checkout, in a virtualenv.
 ```bash
 pip install ./cli   # from the repo root
 
-cartwright image --tag v0.1.0     # print the image reference
-cartwright pull --tag v0.1.0      # docker pull it
-cartwright up --tag v0.1.0        # docker compose up -d with CARTWRIGHT_IMAGE pinned
+cartwright image --tag v1.0.0     # print the image reference
+cartwright pull --tag v1.0.0      # docker pull it
+cartwright up --tag v1.0.0        # docker compose up -d with CARTWRIGHT_IMAGE pinned
 cartwright logs backend          # follow logs
 cartwright down
 ```

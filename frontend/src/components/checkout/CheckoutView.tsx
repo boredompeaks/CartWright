@@ -43,6 +43,7 @@ import AddressForm from "./AddressForm";
 import CouponForm from "../cart/CouponForm";
 import GuestOrderRecovery from "../orders/GuestOrderRecovery";
 import PaymentLauncher from "./PaymentLauncher";
+import { linePrice, sizeLabel } from "@/lib/variant";
 
 type Step = "details" | "review" | "pay";
 
@@ -330,7 +331,7 @@ export default function CheckoutView() {
 
   // In hundredths, so the sums below are exact.
   const subtotalHundredths = cart.items.reduce(
-    (sum, item) => sum + toHundredths(item.product.price) * item.quantity,
+    (sum, item) => sum + toHundredths(linePrice(item) ?? "0") * item.quantity,
     0,
   );
   const clientSubtotal = subtotalHundredths / 100;
@@ -685,7 +686,7 @@ export default function CheckoutView() {
                     </span>
                   </span>
                   <span className="text-money tabular-nums">
-                    {formatINR(Number(item.product.price) * item.quantity)}
+                    {formatINR(Number(linePrice(item)) * item.quantity)}
                   </span>
                 </li>
               ))}
@@ -1010,11 +1011,16 @@ export default function CheckoutView() {
                       {item.product.name}
                     </p>
                     <p className="text-small text-ink-secondary">
-                      {item.product.size} ml · Qty {item.quantity}
+                      {[
+                        sizeLabel(item.product, item.variant),
+                        `Qty ${item.quantity}`,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
                     </p>
                   </div>
                   <span className="text-money tabular-nums">
-                    {money(Number(item.product.price) * item.quantity)}
+                    {money(Number(linePrice(item)) * item.quantity)}
                   </span>
                 </div>
               ))}

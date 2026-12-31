@@ -4,11 +4,11 @@ import logging
 import os
 
 from .env import (
-    SETTINGS_LOGGER,
     _env_bool,
     _env_dotted_path_list,
     _env_json_dict,
     _env_positive_int,
+    settings_logger_name,
 )
 
 # Shiprocket (F2, mock-first): default OFF. Credentials are env-only API-user
@@ -99,7 +99,7 @@ def _env_dimensions_cm(name, default):
         if len(values) != 3 or any(value <= 0 for value in values):
             raise ValueError
     except ValueError:
-        logging.getLogger(SETTINGS_LOGGER).warning(
+        logging.getLogger(settings_logger_name).warning(
             "Ignoring %s value %r; using %s", name, raw, default
         )
         return default

@@ -12,7 +12,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 from .accounts import ACCOUNT_CHALLENGE_SECRET
 from .core import _WEAK_SECRETS_ALLOWED, DEBUG, SECRET_KEY, _is_published
-from .env import SETTINGS_LOGGER, _is_test_run
+from .env import _is_test_run, settings_logger_name
 from .payments import RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET
 from .shipping import DELHIVERY_WEBHOOK_TOKEN, SHIPROCKET_WEBHOOK_TOKEN
 
@@ -79,7 +79,7 @@ def _totp_encryption_key(raw, secret_key, debug, test_run):
             "booting with encryption silently off is the defect this refuses. "
             "Set a Fernet key (see backend/.env.example)."
         )
-    logging.getLogger(SETTINGS_LOGGER).warning(
+    logging.getLogger(settings_logger_name).warning(
         "TOTP_ENCRYPTION_KEY is unset; deriving a development key from "
         "DJANGO_SECRET_KEY. Rows written this way cannot be read by a "
         "deployment with a different SECRET_KEY or a real TOTP_ENCRYPTION_KEY."
