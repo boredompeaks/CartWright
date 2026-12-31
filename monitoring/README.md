@@ -127,7 +127,7 @@ ssh -L 19999:127.0.0.1:19999 -L 3001:127.0.0.1:3001 -L 3000:127.0.0.1:3000 user@
 | Layer | Source | Covered by |
 |---|---|---|
 | Host cpu/mem incl. NUMA `node_memory_numa_MemFree`/`MemTotal` (no `_bytes` suffix and no MemAvailable in meminfo_numa -- verified v1.8.2), disk, load, vmstat OOM kills | node-exporter (meminfo_numa collector on; single-node box just gets `node="0"`) | Prometheus job `node`, Netdata job |
-| Containers cpu/mem/net/oom-events/restarts | cadvisor (`--docker_only`, no host systemd noise) | job `cadvisor` |
+| Containers cpu/mem/net/oom-events/restarts | cadvisor (`--docker_only`, no host systemd noise) | job `cadvisor`; needs Docker Engine 25.0 or newer (upgrade Docker before enabling `full`) |
 | Postgres connections/locks/cache-hits/deadlocks/txn rates | postgres-exporter | job `postgres` |
 | Redis memory/evictions/hit-ratio/latency | redis-exporter | job `redis` |
 | App reachability | blackbox probes: `backend:8000/health/`, public storefront, TCP `db:5432`/`redis:6379` (SMTP job commented out by default -- uncomment its target in `prometheus.yml` to enable) | jobs `blackbox-http/tcp` (+`smtp` when enabled) |
@@ -168,7 +168,7 @@ the watchers. Internal names resolve because Kuma is on the app network:
 | Availability | TargetDown, NetdataUnreachable, ProbeFailing, SlowProbe, ScrapeSlow | `docker ps`/logs for the named target; separate exporter-down from service-down before restarting anything |
 | Host | HostMemoryLow (<10% avail), HostMemoryPressure (<20%), HostSwapPressure (>25% swap), HostDiskHigh (>=85%), HostDiskCritical (>=95%), HostDiskFillForecast (empty <24h at fill rate), HostLoadHigh (>2x cores), HostOOMKill | cadvisor panel / `docker stats` to find the consumer; prune images/build cache for disk -- never the postgres volume |
 | App load (`cartwright-load`) | page: MoneyRequestsShed, DbConnectionsNearLimit, MoneyRetryExhausted, BacklogTooOld; warn: BreakerOpen, RequestShedRate, DbTimeoutRate, VariantAggregateDrift, LoadCollectStale, DriftCollectStale | "Server is choking" in `backend/docs/runbook-incident-recovery.md` |
-| Services | PostgresDown, ConnectionsHigh, LongTransaction, Deadlocks, CacheHitLow; RedisDown, MemoryHigh, Evictions, HitRatioLow, LatencyHigh; ContainerOOM, ContainerVanished | DB/Redis: check the service container first; container OOM/vanished (crash-loop) on an app service is a deploy_guard rollback candidate. Note `ContainerVanished` uses cadvisor `container_last_seen` staleness -- `container_start_time_seconds` is Docker's Created time and cannot see restart-policy loops |
+| Services | PostgresDown, ConnectionsHigh, LongTransaction, Deadlocks, CacheHitLow; RedisDown, MemoryHigh, Evictions, HitRatioLow, LatencyHigh; ContainerOOM, ContainerVanished | DB/Redis: check the service container first; container OOM/vanished (crash-loop) on an app service is a deploy_guard rollback candidate. Note `ContainerVanished` uses cadvisor `container_last_seen` staleness |
 
 ## Rollback: deploy_guard.sh trigger chain
 
