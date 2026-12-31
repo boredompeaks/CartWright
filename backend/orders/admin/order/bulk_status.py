@@ -3,6 +3,8 @@
 from django.contrib import admin, messages
 from django.db import transaction
 
+from shipping import lifecycle as shipping_lifecycle
+
 # The per-transition side-effect contract, shared with the JSON seam.
 from ...events import notify_transition
 
@@ -38,7 +40,12 @@ class BulkStatusMixin(LockedOrdersMixin):
                 # out-of-set row can never be written, only counted as skipped.
                 # Per-row saves also append one audit event each and fire
                 # auto_now.
-                for order in self._locked_orders(queryset, matched_pks):
+                orders = list(self._locked_orders(queryset, matched_pks))
+                if new_status == "delivered":
+                    shipping_lifecycle.lock_for_cod_delivery(
+                        [order for order in orders if order.status in allowed_from]
+                    )
+                for order in orders:
                     if order.status not in allowed_from:
                         continue
                     # The precondition check under the row lock: a row that
@@ -62,6 +69,8 @@ class BulkStatusMixin(LockedOrdersMixin):
                     order.save(
                         update_fields=["status", "fulfilment_status", "updated_at"]
                     )
+                    if new_status == "delivered":
+                        self._collect_cod(request, order)
                     # The side-effect hook rides the same atomic block; skips
                     # never reach it.
                     notify_transition(order, previous_status, new_status)
@@ -103,6 +112,8 @@ class BulkStatusMixin(LockedOrdersMixin):
     def mark_shipped(self, request, queryset):
         self._bulk_set_status(request, queryset, "shipped")
 
-    @admin.action(description="Mark selected as delivered")
+    @admin.action(
+        description="Mark selected as delivered (COD: records the cash as received)"
+    )
     def mark_delivered(self, request, queryset):
         self._bulk_set_status(request, queryset, "delivered")

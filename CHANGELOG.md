@@ -77,6 +77,8 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Changed
 
+- cAdvisor is updated to v0.62.0; the `full` monitoring profile now needs Docker
+  Engine 25.0 or newer.
 - Performance: `/health/` runs only the checks it publishes and each web process
   reuses the answer for about 10 seconds. The body and status codes are unchanged.
 
@@ -96,6 +98,13 @@ All notable changes to Cartwright are recorded here. The format follows
   order can ship.
 - `reconcile_refund_attempts --refund ID --no-money-moved` also closes a pending
   refund whose id the gateway says it does not know.
+- Marking a cash-on-delivery order delivered by hand now records the cash as
+  collected and takes the stock, and an order whose cash is recorded can no
+  longer be cancelled.
+- A courier scan on a cash-on-delivery order that was not yet confirmed or
+  shipped now takes those steps, so the order no longer stays pending with its
+  cash collected.
+- A parcel returned undelivered can no longer be marked delivered by hand.
 - A refund whose gateway outcome is unknown can be finished within about 15
   minutes by resending the same request. Before, it answered 409 until a daily
   sweep. The sweep now runs every five minutes, and mails `ALERT_RECIPIENTS`

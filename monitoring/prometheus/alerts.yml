@@ -211,7 +211,7 @@ groups:
 
       # Charge-hit pressure, NOT kills: on cgroup v1 failcnt increments
       # when a charge crosses the cap, before reclaim retries -- reclaim
-      # usually succeeds. On cgroup v2 the pinned runc collector never
+      # usually succeeds. On cgroup v2 cadvisor never
       # populates failcnt, so this series stays 0 there (no-op by design).
       - alert: ContainerMemoryLimitHits
         expr: increase(container_memory_failcnt[10m]) > 0
@@ -220,10 +220,18 @@ groups:
           summary: "Container {{ $labels.id }} hit its memory cap in the last 10m (pressure, not necessarily a kill)"
           action: "cgroup v1 hosts only (v2 series stays 0). Persistent hits mean the cap is too tight for the workload -- check the container's memory panel before raising it."
 
-      # NOTE: container_start_time_seconds is Docker's Created timestamp --
-      # restart-policy restarts do not change it, so changes() on it can
-      # never see a crash loop. container_last_seen staleness is the real
-      # signal: a container that vanishes stops being scraped.
+      # cadvisor stays healthy when it cannot reach Docker, and the container
+      # alerts then have no series to fire on.
+      - alert: ContainerMetricsMissing
+        expr: up{job="cadvisor"} == 1 unless on(job, instance) container_last_seen{job="cadvisor", name!=""}
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "cadvisor at {{ $labels.instance }} reports no containers"
+          action: "Check that Docker Engine is 25.0 or newer and read the cadvisor logs for Docker errors; container OOM and vanished alerts are blind until this clears."
+
+      # container_last_seen staleness: a container that vanishes stops being
+      # scraped.
       - alert: ContainerVanished
         expr: (time() - max_over_time(container_last_seen{id!=""}[10m])) > 300
         for: 0m

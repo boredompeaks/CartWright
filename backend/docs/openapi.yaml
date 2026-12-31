@@ -1927,7 +1927,8 @@ paths:
       operationId: admin_orders_fulfill_create
       description: 'Moves an order one step: confirmed, shipped, delivered. Name the
         step in `to_status` so a repeat is refused instead of advancing again; API
-        keys must send it and an Idempotency-Key. API key scope: `orders.fulfill`.'
+        keys must send it and an Idempotency-Key. Delivering a cash-on-delivery order
+        records its cash as received and takes the stock. API key scope: `orders.fulfill`.'
       summary: Advance an order's fulfilment
       parameters:
       - in: header
@@ -5521,7 +5522,8 @@ components:
             type: string
           description: 'Any of: inventory.adjust, orders.cancel, orders.fulfill, orders.read,
             products.write, refunds.create, reports.read. orders.read includes each
-            customer''s name, email, phone and address.'
+            customer''s name, email, phone and address. orders.fulfill records cash
+            as collected when it delivers a cash-on-delivery order.'
           maxItems: 7
         refund_limit:
           type: string

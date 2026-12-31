@@ -1,5 +1,7 @@
 """OrderAdmin: the grid, the change form and its guarded save."""
 
+from functools import partial
+
 from django.contrib import admin, messages
 from django.db import transaction
 from django.urls import path
@@ -21,6 +23,7 @@ from ...models import Order
 from ...state import (
     ALLOWED_TRANSITIONS,
     CAPTURED_MONEY_PAYMENT_STATUSES,
+    COD_COLLECTED_ADVICE,
     TRIGGER_ADMIN_CHANGE_FORM,
     fulfilment_for_status,
     precondition_failures,
@@ -29,6 +32,7 @@ from ...state import (
 from ...views.invoice import credit_note_download, invoice_download
 from .bulk_status import BulkStatusMixin
 from .cancellation import CancellationMixin
+from .cod_delivery import CodDeliveryMixin
 from .documents import GstDocumentsMixin
 from .export import CsvExportMixin
 from .inlines import OrderItemInline
@@ -44,6 +48,7 @@ SHORT_ADDRESS_MAX_LENGTH = 40
 
 @admin.register(Order)
 class OrderAdmin(
+    CodDeliveryMixin,
     PackingViewMixin,
     BulkStatusMixin,
     CancellationMixin,
@@ -276,6 +281,18 @@ class OrderAdmin(
                 messages.ERROR,
             )
             return True
+        if (
+            old != "cancelled"
+            and obj.status == "cancelled"
+            and obj.payment_status == "cod_collected"
+        ):
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot cancel — cash on delivery is already "
+                f"recorded for it. {COD_COLLECTED_ADVICE}",
+                messages.ERROR,
+            )
+            return True
         if not transition_allowed(old, obj.status):
             allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
             self.message_user(
@@ -358,13 +375,19 @@ class OrderAdmin(
                     obj.stock_reservations.filter(
                         status=StockReservation.Status.ACTIVE
                     ).update(status=StockReservation.Status.RELEASED)
+                if obj.status == "delivered":
+                    self._collect_cod(
+                        request, Order.objects.select_for_update().get(pk=obj.pk)
+                    )
                 # The side-effect hook rides the same atomic block, after the
                 # transition and its audit row.
                 notify_transition(obj, old, obj.status)
-        # F2: after the cancel transaction commits, tell each parcel's
-        # carrier (best-effort inside the helper: a carrier outage is
-        # logged, never a rollback of the cancellation just committed).
-        # PR215-delta1: only the transition fires carrier cancel, not re-saves.
+        # The admin views are atomic, and a grid save may hold stock locks for
+        # another row, so carriers are called only once it all commits. Only
+        # the transition fires, not re-saves.
         if change and old != obj.status and obj.status == "cancelled":
             for shipment in obj.shipments.all():
-                shipping_lifecycle.cancel_shipment_booking(shipment)
+                transaction.on_commit(
+                    partial(shipping_lifecycle.cancel_shipment_booking, shipment),
+                    robust=True,
+                )

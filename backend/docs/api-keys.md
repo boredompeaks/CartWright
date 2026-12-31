@@ -76,6 +76,8 @@ and no scope exists for customers, staff, settings or platform configuration.
 `orders.read` still returns personal data: each order carries the customer's name,
 phone and address, and a guest's email. Give it only to a tool that may hold that.
 Changing a variant's stock through a product edit needs `inventory.adjust` too.
+`orders.fulfill` can record money: fulfilling a cash-on-delivery order to
+`delivered` records its cash as collected.
 
 ### Finding orders
 

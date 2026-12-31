@@ -5,13 +5,24 @@ needs ``shipments.read``/``shipments.write``; neither admin declares
 ``scoped_view_capability``, so the packing operator gets no second door.
 """
 
+from django import forms
 from django.contrib import admin, messages
 from django.db import transaction
 from django.db.models import Count
 
 from common.admin import RoleAwareModelAdmin
 
-from .lifecycle import sync_order_status
+from .lifecycle import (
+    COD_DELIVERY_NOTE,
+    ORDER_DELIVERED,
+    cod_delivery_refusal,
+    cod_parcel_was_parked,
+    cod_stock_warning,
+    collect_cod_for_delivered_order,
+    collect_cod_for_parcel,
+    returned_parcel_refusal,
+    sync_order_status,
+)
 from .models import (
     Shipment,
     ShipmentEvent,
@@ -85,6 +96,29 @@ class ShippingRateAdmin(RoleAwareModelAdmin):
     ordering = ("method__code", "amount")
 
 
+class ShipmentAdminForm(forms.ModelForm):
+    def clean(self):
+        cleaned = super().clean()
+        if (
+            cleaned.get("status") != Shipment.Status.DELIVERED
+            or "status" not in self.changed_data
+        ):
+            return cleaned
+        # ``order`` is a form field on the add form only.
+        if self.instance.pk is None:
+            order = cleaned.get("order")
+            refusal = cod_delivery_refusal(order) if order else None
+        else:
+            # Held to commit (the admin view is atomic), ahead of the save.
+            parcel = Shipment.objects.select_for_update().get(pk=self.instance.pk)
+            refusal = returned_parcel_refusal(parcel) or cod_delivery_refusal(
+                self.instance.order
+            )
+        if refusal:
+            self.add_error("status", refusal)
+        return cleaned
+
+
 @admin.register(Shipment)
 class ShipmentAdmin(RoleAwareModelAdmin):
     """The ``/admin/shipments`` surface.
@@ -96,6 +130,7 @@ class ShipmentAdmin(RoleAwareModelAdmin):
     """
 
     capability_map = SHIPMENT_CAPABILITY_MAP
+    form = ShipmentAdminForm
     list_select_related = ("order__user", "provider")
     list_display = (
         "order",
@@ -136,6 +171,11 @@ class ShipmentAdmin(RoleAwareModelAdmin):
         if obj is not None:
             readonly += ("order",)
         return readonly
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if db_field.name == "status":
+            kwargs["help_text"] = COD_DELIVERY_NOTE
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         if db_field.name == "order":
@@ -181,7 +221,31 @@ class ShipmentAdmin(RoleAwareModelAdmin):
                     to_status=obj.status,
                     actor=request.user,
                 )
+            delivering = old != obj.status and obj.status == Shipment.Status.DELIVERED
+            short = (
+                collect_cod_for_parcel(obj, actor=request.user) if delivering else []
+            )
             result = sync_order_status(obj, actor=request.user)
+            if delivering and result.moved_to == ORDER_DELIVERED:
+                # The last parcel of an order delivers the order itself.
+                short += collect_cod_for_delivered_order(
+                    obj.order_id, actor=request.user
+                )
+            if delivering and cod_parcel_was_parked(obj):
+                self.message_user(
+                    request,
+                    f"Order #{obj.order_id}: cash not recorded, because the order "
+                    "has more than one cash-on-delivery parcel. Once it is all "
+                    "paid, mark the order itself delivered; if it already is, "
+                    "account for the cash outside the store.",
+                    level=messages.WARNING,
+                )
+            if short:
+                self.message_user(
+                    request,
+                    cod_stock_warning(obj.order_id, short),
+                    level=messages.WARNING,
+                )
             if result.refusal:
                 self.message_user(
                     request,

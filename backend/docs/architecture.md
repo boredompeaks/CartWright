@@ -120,7 +120,7 @@ expiry, capture drains and other scheduled sweeps.
 
 ## Settings and database
 
-- Env-driven via python-dotenv (`config/settings.py`).
+- Env-driven via python-dotenv (`config/settings/`).
 - PostgreSQL is the authoritative engine. SQLite is a development fallback
   only; outside development an invalid or missing database URL fails closed.
 - `SECRET_KEY` boot-guarded: startup fails if `DJANGO_DEBUG=false` and no key.
