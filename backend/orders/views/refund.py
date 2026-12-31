@@ -189,8 +189,8 @@ def admin_order_refund(request, order_id):
     except RefundGatewayFailed:
         return Response(
             {
-                "error": "The payment gateway failed this refund and no money was "
-                "paid. If it is still owed, issue a new refund with a new "
+                "error": "The payment gateway failed this refund and no money "
+                "moved. If it is still owed, issue a new refund with a new "
                 "Idempotency-Key."
             },
             status=status.HTTP_409_CONFLICT,

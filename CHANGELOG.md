@@ -88,9 +88,14 @@ All notable changes to Cartwright are recorded here. The format follows
   fails, the amount is free again and `ALERT_RECIPIENTS` are told.
   `POST admin/orders/{id}/refund/` answers **202** for such a refund, with
   `refund.status` `pending`. Return and refund-request approvals go through
-  while the refund is on its way. Subscribe your Razorpay webhook to
-  `refund.failed`. Custom gateway adapters: `create_refund` returns a
+  while the refund is on its way. **Subscribe your Razorpay webhook to
+  `refund.failed`.** Custom gateway adapters: `create_refund` returns a
   `RefundRecord` (INTEGRATION.md).
+- Nothing ships, and no courier pickup is booked, for an order whose full amount
+  is refunded or waiting at the gateway. If the gateway fails the refund, the
+  order can ship.
+- `reconcile_refund_attempts --refund ID --no-money-moved` also closes a pending
+  refund whose id the gateway says it does not know.
 - A refund whose gateway outcome is unknown can be finished within about 15
   minutes by resending the same request. Before, it answered 409 until a daily
   sweep. The sweep now runs every five minutes, and mails `ALERT_RECIPIENTS`
@@ -131,6 +136,13 @@ All notable changes to Cartwright are recorded here. The format follows
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the
   cancellation has committed, also when the call carries an `Idempotency-Key`.
+
+### Upgrading
+
+- With refunds pending, do not roll back to an older version: older code counts
+  them as paid.
+- During a deploy, let every web and worker process finish switching to the new
+  version before you issue refunds.
 
 ## [1.0.0] - 2026-12-29
 

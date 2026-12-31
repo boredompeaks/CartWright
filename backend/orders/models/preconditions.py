@@ -10,6 +10,7 @@ from ..state import (
     PAYMENT_METHOD_COD,
     register_transition_preconditions,
 )
+from .refund import Refund
 
 # The machine stays dependency-free, so the ORM-backed precondition callables
 # live here and register into its extension hook at import; each returns a list
@@ -100,6 +101,11 @@ def _require_captured_payment(order):
     ):
         return [
             "payment is held for refund: captured but no sale committed for this order"
+        ]
+    if Refund.covers_total(order):
+        return [
+            "a refund of the full order amount is paid or with the payment gateway, "
+            "so nothing may ship; if the gateway fails the refund, try again"
         ]
     return []
 

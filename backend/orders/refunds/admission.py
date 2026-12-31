@@ -89,7 +89,7 @@ _RELEASED_REFUSAL = (
 
 
 _GATEWAY_FAILED_REFUSAL = (
-    "The gateway failed this refund and no money was paid. If it is still owed, "
+    "The gateway failed this refund and no money moved. If it is still owed, "
     "issue a new refund with a new Idempotency-Key; for a return or a refund "
     "request, reject it and refund from the order."
 )

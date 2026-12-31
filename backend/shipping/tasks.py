@@ -15,6 +15,8 @@ from celery.exceptions import MaxRetriesExceededError
 from django.db.models import F
 from django.utils import timezone
 
+from orders.models import Refund
+
 from .lifecycle import (
     BOOKING_IN_PROGRESS_PREFIX,
     BOOKING_NEEDS_ATTENTION_PREFIX,
@@ -71,11 +73,13 @@ def book_shipment_task(self, shipment_pk):
         return None
     if not is_booking_intent(shipment):
         return shipment.pk
-    # A cancelled order -- or one fully refunded before the worker ran
-    # (refund settlement leaves the order confirmed) -- must not produce
-    # a carrier pickup for goods nobody will pay for again.
-    if shipment.order.status == "cancelled" or (
-        shipment.order.payment_status == "refunded"
+    # A cancelled order -- or one whose full amount is refunded or on its way
+    # back (a refund leaves the order confirmed) -- must not produce a carrier
+    # pickup. The stuck-intent heal asks again, so a failed refund books later.
+    if (
+        shipment.order.status == "cancelled"
+        or shipment.order.payment_status == "refunded"
+        or Refund.covers_total(shipment.order)
     ):
         logger.warning(
             "Booking task stands down for shipment %s: order %s is %s/%s",

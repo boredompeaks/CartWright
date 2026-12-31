@@ -221,6 +221,16 @@ class Refund(models.Model):
         ).aggregate(total=Sum("amount"))["total"]
         return quantize_money(total if total is not None else Decimal("0.00"))
 
+    @classmethod
+    def covers_total(cls, order):
+        """True when the refunds paid or held by the gateway add up to the order."""
+        total = cls.objects.filter(
+            Q(status=cls.Status.PROCESSED)
+            | Q(status=cls.Status.PENDING, gateway_refund_id__isnull=False),
+            order=order,
+        ).aggregate(total=Sum("amount"))["total"]
+        return total is not None and total >= quantize_money(order.total_amount)
+
     @property
     def awaits_gateway(self):
         """True while the gateway holds this refund and has not decided it."""

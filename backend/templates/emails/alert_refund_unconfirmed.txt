@@ -8,3 +8,5 @@ again. The store asks again every five minutes.
 Check that the gateway is reachable and that the payment adapter's fetch_refund
 returns the refund's status: backend/docs/held-payments.md, "A refund that is
 pending".
+If the gateway says it has no refund with that id, the same section says how to
+close the attempt.

@@ -69,7 +69,8 @@ def recover_and_settle(
     """Drop a verified echo and apply the gateway's ``status`` to the attempt,
     in one transaction.
 
-    The caller has proven the echo is this attempt's money.
+    The caller has proven the echo is this attempt's money. An echo is booked
+    money, so only a ``processed`` answer may replace it.
 
     One transaction, so a crash cannot delete the echo and lose the only ledger
     row for moved money. Order lock first. A vanished echo raises
@@ -84,6 +85,11 @@ def recover_and_settle(
                 echoes = Refund.objects.select_for_update().filter(pk=echo_pk)
                 if echoes.first() is None:
                     raise EchoNotAdoptable("the echo row vanished")
+                if status != "processed":
+                    raise EchoNotAdoptable(
+                        f"gateway refund {gateway_refund_id} is {status!r} but "
+                        "already booked; operator review"
+                    )
                 logger.info(
                     "Refund %s recovery coalescing webhook echo %s "
                     "(gateway %s) onto the expired attempt.",
@@ -227,7 +233,7 @@ def _settle_verified(
             status=status,
         )
     except (ExpiredRowChanged, EchoNotAdoptable) as exc:
-        detail = f"the rows changed concurrently during verification ({exc!r})"
+        detail = f"verification could not be applied ({exc!r})"
         record_reopen_blocked(request, expired, order, detail, source)
         raise RefundGatewayError(detail) from None
 

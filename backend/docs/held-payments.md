@@ -74,7 +74,8 @@ has not decided. Do not refund again. Its amount is reserved, nothing sends it
 again, and the `refund.processed` / `refund.failed` webhooks or the five-minute
 sweep settle it. Until then the order does not show as refunded and no credit
 note or refund mail goes out. A return or refund request can be approved
-meanwhile.
+meanwhile. If the pending and processed refunds cover the whole order, nothing
+ships and no courier pickup is booked unless the refund fails.
 
 If it fails the row reads `failed` / `gateway_failed`, `ALERT_RECIPIENTS` are
 told, and the amount can be refunded again: repeat step 3. An approved return or
@@ -84,6 +85,18 @@ cannot use it, so reject it and refund from the order.
 A "the gateway has not confirmed" mail means the store cannot read the status.
 Check the gateway is reachable and that your adapter's `fetch_refund` returns
 `processed`, `failed` or `pending`; the next sweep then settles it.
+
+If the gateway says it has no refund with that id, and its dashboard shows no
+money paid for it, close the attempt (`ID` is the refund row's number, in the
+mail):
+
+```sh
+docker compose exec backend python manage.py reconcile_refund_attempts --refund ID --no-money-moved
+```
+
+Its amount can then be refunded again with a new refund. The command refuses on
+an error or a timeout (run it again later) and for a refund the gateway still
+knows (the sweep settles that one).
 
 ### The refund did not go through
 

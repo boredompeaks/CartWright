@@ -3,6 +3,8 @@
 ``--refund ID --done GATEWAY_REFUND_ID`` and ``--refund ID --no-money-moved``
 record what an operator read on the gateway dashboard, for an attempt the listing
 cannot decide. ``--no-money-moved`` closes the attempt: it is never sent again.
+It also closes a PENDING row whose gateway refund id the gateway says it does not
+know; an error or a timeout refuses.
 
 Resolve FAILED ``reconcile_required`` refund rows against the provider. Such a
 row means: a gateway request may have moved money, no gateway id is bound, and
@@ -36,12 +38,14 @@ from types import SimpleNamespace
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from common.models import AuditEvent
 from common.money import quantize_money, to_minor_units
 from orders.models import Order, Refund
 from orders.provider import (
+    ProviderRefundNotFound,
     get_provider_adapter,
     list_refunds_for_payment,
 )
@@ -158,8 +162,8 @@ def _proof_still_applies(fresh, listed, now):
         # (marker moved, lapsed, swept back) may have moved money the snapshot never
         # saw, so proving absence would clear its block. The grace is re-checked on
         # the FRESH marker for the same reason.
-        fresh.status == Refund.Status.FAILED
-        and fresh.failure_code == Refund.FailureCode.RECONCILE_REQUIRED
+        fresh.status == listed.status
+        and fresh.failure_code == listed.failure_code
         and fresh.reconciled_absent_at is None
         and fresh.gateway_attempted_at == listed.gateway_attempted_at
         and fresh.gateway_refund_id == listed.gateway_refund_id
@@ -203,7 +207,8 @@ class Command(BaseCommand):
             "--no-money-moved",
             action="store_true",
             help="Close this attempt for good: the gateway dashboard shows no money "
-            "paid for it. It is never sent again.",
+            "paid for it. It is never sent again. Also for a pending refund whose "
+            "id the gateway says it does not know.",
         )
 
     def handle(self, *args, **options):
@@ -318,20 +323,25 @@ class Command(BaseCommand):
         return self._record_absence(row, label, now=now, dry_run=dry_run)
 
     def _record_by_hand(self, refund_pk, *, done, dry_run):
-        row = (
-            Refund.objects.filter(
-                pk=refund_pk,
-                status=Refund.Status.FAILED,
-                failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
-                reconciled_absent_at__isnull=True,
+        open_to_hand = Q(
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+            reconciled_absent_at__isnull=True,
+        )
+        if not done:
+            open_to_hand |= Q(
+                status=Refund.Status.PENDING, gateway_refund_id__isnull=False
             )
+        row = (
+            Refund.objects.filter(open_to_hand, pk=refund_pk)
             .select_related("order")
             .first()
         )
         if row is None:
             raise CommandError(
                 f"refund {refund_pk} is not an unresolved attempt. If it is still "
-                "pending, run sweep_refund_reservations once its hold has lapsed."
+                "pending, run sweep_refund_reservations: it settles a refund the "
+                "gateway holds, and marks a lapsed one that has no refund id."
             )
         label = f"refund {row.pk} (order {row.order_id}, {row.amount})"
         adapter = get_provider_adapter()
@@ -370,7 +380,7 @@ class Command(BaseCommand):
         or has not failed it yet, cannot turn it into a second refund.
         """
         if row.gateway_refund_id:
-            self._require_failed(row, adapter, label)
+            self._require_nothing_paid(row, adapter, label)
         if callable(getattr(adapter, "list_refunds_for_payment", None)):
             try:
                 records = list_refunds_for_payment(
@@ -380,7 +390,11 @@ class Command(BaseCommand):
                 raise CommandError(
                     f"{label}: the gateway listing failed, try again: {exc}"
                 ) from exc
-            named = [r for r in records if record_is_owned_by(r, row)]
+            named = [
+                r
+                for r in records
+                if record_is_owned_by(r, row) or r.id == row.gateway_refund_id
+            ]
             paid = [f"{r.id} ({r.status})" for r in named if r.status != "failed"]
             if paid:
                 raise CommandError(
@@ -397,21 +411,35 @@ class Command(BaseCommand):
             done="closed as no money moved; it is never sent again. If money is "
             "still owed, issue a new refund",
             failure_code=Refund.FailureCode.RELEASED,
+            reserved_until=None,
+            claim_token=None,
         ):
             raise CommandError(f"{label}: not recorded")
 
-    def _require_failed(self, row, adapter, label):
-        """Refuse unless the gateway says the refund this row holds failed."""
+    def _require_nothing_paid(self, row, adapter, label):
+        """Refuse unless the gateway says the refund this row holds paid nothing.
+
+        "No refund with that id" is that answer; no answer is not. A pending row
+        it does know is left to the sweep.
+        """
         gateway_refund_id = row.gateway_refund_id
         try:
             record = adapter.fetch_refund(
                 row.order.razorpay_payment_id, gateway_refund_id
             )
+        except ProviderRefundNotFound:
+            return
         except Exception as exc:
             raise CommandError(
                 f"{label}: the gateway did not return {gateway_refund_id}, try "
                 f"again: {exc!r}"
             ) from exc
+        if row.status == Refund.Status.PENDING:
+            raise CommandError(
+                f"{label}: the gateway knows {gateway_refund_id} "
+                f"({record.status!r}); sweep_refund_reservations settles it once "
+                "it is processed or failed."
+            )
         if (record.id, record.status) != (gateway_refund_id, "failed"):
             raise CommandError(
                 f"{label}: the gateway shows {gateway_refund_id} as "
@@ -428,10 +456,16 @@ class Command(BaseCommand):
                 f"{record.status!r}; operator review"
             )
             return "ambiguous"
+        echo = _echoes_of(row).filter(gateway_refund_id=record.id).first()
+        if echo is not None and record.status != "processed":
+            self.stdout.write(
+                f"{label}: gateway refund {record.id} is {record.status!r} but "
+                "already booked; operator review"
+            )
+            return "ambiguous"
         if dry_run:
             self.stdout.write(f"{label}: would adopt gateway refund {record.id}")
             return "adopted"
-        echo = _echoes_of(row).filter(gateway_refund_id=record.id).first()
         try:
             receipt = recover_and_settle(
                 expired=row,
@@ -523,7 +557,7 @@ class Command(BaseCommand):
                 updated = transition_refund(
                     fresh,
                     Refund.Status.FAILED,
-                    expected_from=Refund.Status.FAILED,
+                    expected_from=fresh.status,
                     attestation="reconcile_verified_absent",
                     reconciled_absent_at=proof_now,
                     # echo_candidate reads updated_at as its window close; a
