@@ -24,6 +24,7 @@ from orders.tests_cod_hand_delivery import (
 )
 from orders.tests_cod_holds import _Shop
 from products.models import Product, StockMovement
+from shipping import lifecycle
 from shipping.fake import FakeShippingAdapter
 from shipping.models import Shipment, ShipmentEvent, ShippingProvider
 
@@ -87,6 +88,26 @@ class CodUnshippedParcelTests(_Shop, ApiTestCase):
         self.assertEqual(_state(order), before)
         self.assertFalse(Shipment.objects.exists())
 
+    def test_a_cancelled_orders_parcel_may_still_be_marked_delivered(self):
+        order = self._unshipped("cancelled")
+        parcel = _parcel(order)
+        _parcel_form(self.client, order, parcel=parcel)
+        parcel.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(
+            (parcel.status, order.status, order.payment_status),
+            ("delivered", "cancelled", "cod_pending"),
+        )
+
+    def test_a_delivered_parcel_on_an_unshipped_order_can_still_be_edited(self):
+        order = self._unshipped("confirmed")
+        parcel = _parcel(order, status="delivered")
+        parcel.internal_note = "Signed by the neighbour"
+        response = _parcel_form(self.client, order, parcel=parcel)
+        self.assertNotContains(response, REFUSAL)
+        parcel.refresh_from_db()
+        self.assertEqual(parcel.internal_note, "Signed by the neighbour")
+
     def test_the_parcel_can_still_be_dispatched_and_then_delivered(self):
         order = self._unshipped("confirmed")
         parcel = _parcel(order, status="label_created")
@@ -96,6 +117,33 @@ class CodUnshippedParcelTests(_Shop, ApiTestCase):
         self.assertEqual(
             (order.status, order.payment_status), ("delivered", "cod_collected")
         )
+
+
+@tag("orders")
+@override_settings(COD_ENABLED=True)
+class CodStaffCancelTests(_Shop, ApiTestCase):
+    def test_a_carrier_crash_neither_fails_the_save_nor_skips_a_parcel(self):
+        self._stock_product(stock=5)
+        self.client.force_login(
+            User.objects.create_superuser("root", "root@example.com", "pw")
+        )
+        order = self._cod_order()
+        models.QuerySet(Order).filter(pk=order.pk).update(status="pending")
+        for tracking in ("X-1", "X-2"):
+            Shipment.objects.create(
+                order=order, tracking_number=tracking, carrier="Own rider"
+            )
+        with (
+            patch.object(
+                lifecycle,
+                "cancel_shipment_booking",
+                side_effect=RuntimeError("carrier down"),
+            ) as cancel,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = _change_form(self.client, order, status="cancelled")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(cancel.call_count, 2)
 
 
 @tag("orders")

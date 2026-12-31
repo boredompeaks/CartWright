@@ -11,8 +11,7 @@
 #
 # PREREQUISITE: manage.py backup_db shells out to pg_dump. The backend image
 # ships the PostgreSQL 18 client tools (backend/Dockerfile); a command run
-# outside the image needs the same client on PATH. Version matching and the
-# no-image fallback are in backend/docs/deploy-runbook.md ("Backups").
+# outside the image needs the same client on PATH.
 #
 # The one-shot container joins the release topology through the selector it
 # shares with restore-drill.sh (scripts/lib/release-topology.sh):
@@ -44,7 +43,7 @@ case "$BACKUP_DIR" in
 *) fail "BACKUP_DIR must be an absolute host path (got '$BACKUP_DIR'); a relative path depends on the working directory of whatever runs the scheduler." ;;
 esac
 
-mkdir -p "$BACKUP_DIR"
+(umask 077 && mkdir -p "$BACKUP_DIR")
 [ -d "$BACKUP_DIR" ] || fail "BACKUP_DIR '$BACKUP_DIR' is not a directory."
 
 # Same selector as restore-drill.sh: on UAT the release database is standalone
@@ -54,6 +53,7 @@ mkdir -p "$BACKUP_DIR"
 # shellcheck source=lib/release-topology.sh
 . scripts/lib/release-topology.sh
 select_release_topology BACKUP_TOPOLOGY "${BACKUP_TOPOLOGY:-auto}"
+run_as_owner_of "$BACKUP_DIR"
 
 compose() { docker compose "${COMPOSE_FILES[@]}" "$@"; }
 

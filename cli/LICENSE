@@ -12,33 +12,34 @@ Copyright:          Copyright (c) 2026 Uzair Malkani. All Rights Reserved.
 
 Additional Use Grant:
 
-  You may make non-production use of the Licensed Work (including local
-  development, testing, security evaluation, and internal proof-of-concept
-  deployments) without a Commercial License.
+  You may use the Licensed Work without a Commercial License for the following:
 
-  You may make limited Production Use of the Licensed Work at no charge
-  ONLY if ALL of the following conditions are met:
-    (a) You are an individual or single-brand merchant operating at most one (1)
-        live storefront instance solely for selling your own physical or digital
-        goods; AND
-    (b) Your gross merchandise volume (GMV) processed through the Licensed Work
-        does not exceed INR 2,00,000 (or USD 2,500) per calendar month, and
-        does not exceed 100 completed orders per calendar month.
+    1. Evaluation and demos. You may install, modify and show the Licensed Work
+       for development, testing, evaluation and demonstrations. This includes
+       proofs of concept, and an agency, studio or freelancer building and
+       showing a demo store to a client or prospective client. A demo must not
+       take real payments or accept real customer orders.
 
-  For clarity, this Additional Use Grant does NOT permit any of the following
-  without a separate Commercial License from the Licensor:
-    (i)   Agency, Studio, or Client Deployment: Using, modifying, white-labeling,
-          or deploying the Licensed Work on behalf of, or transferring a forked
-          instance to, any third-party client or customer;
-    (ii)  Hosted / Managed SaaS Offering: Operating the Licensed Work as a
-          multi-tenant platform, hosted storefront builder, or managed commerce
-          service made available to third parties; or
-    (iii) Commercial Production Above Threshold: Any Production Use exceeding
-          the single-instance or monthly volume limits in (a)-(b) above.
+    2. Your own store. You may make Production Use of one live store that sells
+       your own goods or services, as long as it completes no more than 500
+       orders in a calendar month. If you pass this limit, you have 60 days to
+       obtain a Commercial License or return below it, and your store may keep
+       running during that time. This 60-day period is available once in any 12
+       months. If you pass the limit again within those 12 months, you need a
+       Commercial License to keep running above it.
 
-  "Production Use" means any deployment of the Licensed Work (in whole or in
-  part) that processes live customer traffic, real payment transactions, or
-  live order/inventory operations.
+  This grant does not cover the following. Each needs a Commercial License from
+  the Licensor before it goes live:
+
+    (a) Client stores: Production Use for, or handed over to, a client or any
+        other third party, whether paid or unpaid.
+    (b) Hosted services: offering the Licensed Work to third parties as a
+        hosted, managed or multi-tenant commerce service.
+    (c) Larger or additional stores: Production Use beyond what point 2 allows,
+        including its 60-day period.
+
+  "Production Use" means running the Licensed Work, in whole or in part, to take
+  real orders or real payments or to serve real customers.
 
 Change Date:        Four (4) years from the date each specific version of the
                     Licensed Work is first made publicly available under this
@@ -47,8 +48,8 @@ Change Date:        Four (4) years from the date each specific version of the
 Change License:     Apache License, Version 2.0 (Apache-2.0).
 
 Commercial Licensing:
-  For Single-Brand Commercial Licenses, Agency/Studio Unlimited-Client Licenses,
-  or Design Partner agreements, contact Uzair Malkani at biochem1981@gmail.com.
+  For a Commercial License (single store, five stores or unlimited stores),
+  contact Uzair Malkani at biochem1981@gmail.com.
 
 Terms
 

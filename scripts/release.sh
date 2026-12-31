@@ -72,9 +72,16 @@ compose pull --quiet "$REDIS_SERVICE"
 log 'database and broker: start and wait until both accept connections'
 compose up -d --wait --wait-timeout "$DB_WAIT_SECONDS" "$DB_SERVICE" "$REDIS_SERVICE"
 
+# Checked on its own: makemigrations runs the same checks, and their failure
+# must not be reported as a missing migration.
+log 'review: Django settings and system checks'
+if ! manage check; then
+  fail 'Django settings or system checks failed (see the errors above): fix the named keys in .env and re-run. Nothing was migrated.'
+fi
+
 log 'review: refuse to release when model changes are missing their migration'
 if ! manage makemigrations --check --dry-run; then
-  fail 'model changes without committed migrations: run `manage.py makemigrations`, commit the generated files under backend/*/migrations/, and re-run. R-22.11 requires migrations to be reviewed and present before release.'
+  fail 'migration review failed (see the output above). For model changes without committed migrations: run `manage.py makemigrations`, commit the generated files under backend/*/migrations/, and re-run. R-22.11 requires migrations to be reviewed and present before release.'
 fi
 
 log 'migrate: apply migrations'

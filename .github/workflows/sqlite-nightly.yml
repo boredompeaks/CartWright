@@ -45,6 +45,7 @@ jobs:
       # Hermetic, as in backend-tests.yml: no real .env, and dummy Razorpay
       # values so the suite never needs live credentials.
       DJANGO_DEBUG: "true"
+      DJANGO_ENV: ci
       RAZORPAY_KEY_ID: rzp_test_CI_DUMMY
       RAZORPAY_KEY_SECRET: ci-dummy-secret
       REDIS_URL: redis://localhost:6379/0

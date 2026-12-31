@@ -4,7 +4,7 @@ Cartwright uses [Semantic Versioning](https://semver.org/) and tags releases
 `vMAJOR.MINOR.PATCH` (annotated tags, on the promoted commit).
 
 Distribution is two layers: the **container image** is the product, and
-**`cartwright-cli`** (PyPI) is the thin launcher that pulls and runs it. There
+**`cartwright-cli`** (`cli/`, not yet on PyPI) is the thin launcher that pulls and runs it. There
 is no SDK yet; see `INTEGRATION.md`.
 
 ## Version sources of truth
@@ -42,17 +42,7 @@ generated copy until it is regenerated.
 
 ## SemVer policy
 
-Releases are `MAJOR.MINOR.PATCH`. Until `v1.0.0` ships the 0.x rules apply:
-
-- **PATCH (`0.y.Z`)** - bug fixes, security fixes, docs, internal changes that do
-  not change the public API or the meaning of the data model.
-- **MINOR (`0.Y.z`)** - a feature train, and (before 1.0) breaking changes.
-  SemVer allows that; the changelog must call each break out under **Changed**
-  or **Removed**.
-- **MAJOR (`X.0.0`)** - reserved. `1.0.0` means the `/api/v1` contract and the
-  order/payment model are stable and the first commercial release ships on it.
-
-From `v1.0.0` on, a level means:
+Releases are `MAJOR.MINOR.PATCH`. A level means:
 
 | Level | Meaning |
 |---|---|
@@ -111,7 +101,7 @@ Compose reads `CARTWRIGHT_IMAGE`:
 docker compose up -d --build
 
 # release: pin the published image
-CARTWRIGHT_IMAGE=ghcr.io/<owner>/<repo>-backend:v0.1.0 docker compose up -d
+CARTWRIGHT_IMAGE=ghcr.io/<owner>/<repo>-backend:v1.0.0 docker compose up -d
 ```
 
 ## Release checklist
@@ -133,16 +123,12 @@ CARTWRIGHT_IMAGE=ghcr.io/<owner>/<repo>-backend:v0.1.0 docker compose up -d
 9. Verify `/health/` and the staff `api/v1/admin/health/`.
 10. Never call a BSL release "open source".
 
-## Current recommendation
+## Released versions
 
-No release tag has been pushed yet. The current HEAD is a coherent baseline:
-
-- **`v0.1.0`** - the baseline version in `VERSION`.
-- **`0.1.x`** - fixes only.
-- **`0.2.0`** - next minor, reserved for the breaking rename train
-  (`razorpay_*` fields/env to provider-neutral names, repository and
-  infrastructure rename, remaining payment-provider genericization).
-- **`1.0.0`** - when the v1 contract is frozen and a commercial release is ready.
+| Version | Notes |
+|---|---|
+| `v1.0.0` | first tagged release; the `/api/v1` contract and the order and payment model are stable from here |
+| `0.1.0` | untagged source baseline; no image or release page was published |
 
 ## Branch mapping
 

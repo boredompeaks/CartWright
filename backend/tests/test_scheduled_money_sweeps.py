@@ -36,6 +36,7 @@ EXPECTED_BASE_KEYS = {
     "expire_reservations",
     "drain_notification_outbox",
     "purge_notification_outbox",
+    "issue_gst_documents",
 }
 EXPECTED_EXTRA_KEYS = {
     "drain_recorded_captures",
@@ -105,9 +106,14 @@ class ExtraScheduleShapeTests(SimpleTestCase):
         reconcile = extra["reconcile_payments"]["schedule"]
         self.assertEqual(reconcile.minute, {11})
         self.assertEqual(reconcile.hour, set(range(24)))
-        sweep = extra["sweep_refund_reservations"]["schedule"]
-        self.assertEqual(sweep.minute, {23})
-        self.assertEqual(sweep.hour, {3})
+        self.assertEqual(
+            extra["sweep_refund_reservations"]["schedule"].run_every,
+            timedelta(minutes=5),
+        )
+        # A tick a down worker never ran expires instead of piling up.
+        self.assertEqual(
+            extra["sweep_refund_reservations"]["options"], {"expires": 290}
+        )
         purge = extra["purge_payment_events"]["schedule"]
         self.assertEqual(purge.minute, {37})
         self.assertEqual(purge.hour, {3})
@@ -135,7 +141,6 @@ class ExtraScheduleShapeTests(SimpleTestCase):
         when = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
         expected = {
             "reconcile_payments": (6, 1, 10, 11),
-            "sweep_refund_reservations": (6, 2, 3, 23),
             "purge_payment_events": (6, 2, 3, 37),
         }
         for key, want in expected.items():
@@ -171,7 +176,6 @@ class ExtraScheduleEnvOverrideTests(SimpleTestCase):
         "print('RETENTION', s.PAYMENT_EVENT_RETENTION_DAYS); "
         "print('BACKLOG', s.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS); "
         "print('RECONCILE_MIN', sorted(s.CELERY_BEAT_EXTRA_SCHEDULE['reconcile_payments']['schedule'].minute)); "
-        "print('SWEEP_HOUR', sorted(s.CELERY_BEAT_EXTRA_SCHEDULE['sweep_refund_reservations']['schedule'].hour)); "
         "print('PURGE_HOUR_SET', sorted(s.CELERY_BEAT_EXTRA_SCHEDULE['purge_payment_events']['schedule'].hour))"
     )
 
@@ -192,7 +196,6 @@ class ExtraScheduleEnvOverrideTests(SimpleTestCase):
         self.assertIn("RETENTION 7", res.stdout)
         self.assertIn("BACKLOG 123", res.stdout)
         self.assertIn("RECONCILE_MIN [11]", res.stdout)
-        self.assertIn("SWEEP_HOUR [5]", res.stdout)
         self.assertIn("PURGE_HOUR_SET [5]", res.stdout)
 
     def test_defaults_without_env(self):
@@ -204,7 +207,6 @@ class ExtraScheduleEnvOverrideTests(SimpleTestCase):
         self.assertIn("RETENTION 30", res.stdout)
         self.assertIn("BACKLOG 900", res.stdout)
         self.assertIn("RECONCILE_MIN [11]", res.stdout)
-        self.assertIn("SWEEP_HOUR [3]", res.stdout)
         self.assertIn("PURGE_HOUR_SET [3]", res.stdout)
 
 

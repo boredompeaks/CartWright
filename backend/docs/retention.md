@@ -27,6 +27,7 @@ why:
 | `User.email` | Order correspondence, email verification, password reset, username reminder. The single contact channel; no marketing mail exists. | Life of account. | Replaced with a non-routable unique tombstone (`erased-<pk>@invalid`) by the same service (below). |
 | `User.password` | Authentication (PBKDF2 hash only; plaintext never stored or logged). | Life of account; rotated by every password reset. | Set unusable by the tombstone; only the hash ever existed. |
 | `TOTPDevice.secret` | Staff MFA second factor (SPEC-17-05, R-17.9). Staff-only; returned once at enrollment, never logged. | Life of enrollment; re-enrollment overwrites. | **Deleted by the self-service erasure route.** `POST /api/accounts/account/erase/` deletes the caller's `TOTPDevice` row inside the same transaction as the tombstone, so the credential secret does not outlive the erased identity. `accounts.services.erase_account` itself never deletes the account row (and is shared with staff tooling), so a direct service call that bypasses the route leaves the device row; a tombstoned account cannot authenticate (inactive + unusable password) and the row's `CASCADE` would run only on a final account-row deletion. |
+| `RecoveryCode.digest`, `MFAEnrollmentToken.digest` | Staff MFA recovery and enrollment; hashes only. | Until used, replaced or reset; a token is unusable after 24 hours. | Deleted by the erasure route with the device. |
 
 Not collected: legal name, date of birth, gender, profile photo,
 third-party identifiers, marketing preferences (no marketing surface
@@ -56,6 +57,9 @@ financial record.
 | `Order.user` (FK) | Ownership: whose order is this (IDOR scoping). | Life of account + legal window. | Retained; the FK keeps pointing at the tombstoned account row, which erasure never deletes (see erasure path below). |
 | `Order.razorpay_order_id` / `.razorpay_payment_id` | Gateway reconciliation, refunds, dispute evidence. Gateway identifiers only — **no card data, CVV, or card numbers are ever stored** (the gateway holds them; the spec's "avoid storing unnecessary payment information" is met by design). | Same as the order row. | Retained with the order; this service does not change it. |
 | `Order.email`? | **Not collected** — correspondence rides the account email. Guest checkout (SPEC-3-02) MUST add its contact email here and to this register. |
+
+`Invoice.data` copies the name, address, phone and any customer GSTIN as
+printed, and `CreditNote.data` copies it again; both are retained like the order and erasure does not change it.
 
 ### cart (`Cart`, `CartItem`)
 

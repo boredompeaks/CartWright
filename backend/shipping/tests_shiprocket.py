@@ -1162,7 +1162,7 @@ class CheckoutHybridTests(CacheCleanTestCase):
         ]
 
     def _price(self, transport=None, **overrides):
-        from orders.views.checkout import _price_delivery
+        from orders.checkout.pricing import _price_delivery
 
         settings_kwargs = dict(overrides)
         if transport is not None:
@@ -1195,10 +1195,10 @@ class CheckoutHybridTests(CacheCleanTestCase):
     def test_client_sent_cod_selects_cod_pricing_via_validated_method(self):
         # Checkout mints COD orders, and the adapter quote's cod flag is
         # derived server-side from the VALIDATED payment_method
-        # (_requested_payment_method in _resolve_adapter_amount), never a
+        # (requested_payment_method in resolve_adapter_amount), never a
         # raw client flag. The COD snapshot must price off the cod-capable
         # courier (82.50, wire cod=1), and the final total snapshots it.
-        from orders.views.checkout import _price_delivery
+        from orders.checkout.pricing import _price_delivery
 
         transport = FakeTransport([LOGIN_OK, SERVICEABLE])
         with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
@@ -1220,7 +1220,7 @@ class CheckoutHybridTests(CacheCleanTestCase):
     def test_resolved_variant_weight_is_the_quoted_weight(self):
         # Legacy product-only cart row: checkout resolves the variant for
         # the order snapshot; the quote must price THAT variant's weight.
-        from orders.views.checkout import _price_delivery
+        from orders.checkout.pricing import _price_delivery
 
         transport = FakeTransport([LOGIN_OK, SERVICEABLE])
         item = SimpleNamespace(
@@ -1245,7 +1245,7 @@ class CheckoutHybridTests(CacheCleanTestCase):
     def test_variant_fallback_when_line_unresolved(self):
         # line_variants without this line's id: the cart item's own
         # variant is the weight source (the .get default).
-        from orders.views.checkout import _price_delivery
+        from orders.checkout.pricing import _price_delivery
 
         transport = FakeTransport([LOGIN_OK, SERVICEABLE])
         item = SimpleNamespace(
@@ -2327,7 +2327,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
         from django.db import connection
 
         from cart.models import Cart, CartItem
-        from orders.views.checkout import _place_order
+        from orders.checkout.placement import place_order
         from products.models import Product
 
         if connection.vendor != "postgresql":
@@ -2352,6 +2352,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             category="attar",
             stock=10,
         )
+        product.variants.create(name="Default", price=Decimal("500.00"), stock=10)
         cart = Cart.objects.create(user=buyer)
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         payload = {
@@ -2369,7 +2370,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             from django.db import connections
 
             try:
-                outcome["response"] = _place_order(request, None)
+                outcome["response"] = place_order(request, None)
             except Exception as exc:  # surfaced by the assertions below
                 outcome["error"] = exc
             finally:

@@ -16,8 +16,9 @@ from django.utils import timezone
 from accounts.models import TOTPDevice
 from common import totp
 from orders.management.commands import seed_e2e
-from orders.models import Coupon, Order, OrderItem
+from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
 from products.models import Product
+from products.serializers import ProductSerializer
 from shipping.lifecycle import sync_order_status
 from shipping.models import (
     Shipment,
@@ -114,16 +115,16 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
 
         marj = Product.objects.get(slug="marj")
         self.assertEqual(marj.name, "Marj")
-        self.assertEqual(marj.price, Decimal("2499.00"))
-        self.assertEqual(marj.size, 50)
-        self.assertEqual(marj.stock, 50)
+        shown = ProductSerializer(marj).data
+        self.assertEqual((shown["price"], shown["stock"]), ("2499.00", 50))
+        self.assertEqual(marj.variants.get().size_value, Decimal("50"))
         self.assertEqual(marj.category, "floral")
         self.assertTrue(marj.is_active)
         oud = Product.objects.get(slug="oud-noir")
         self.assertEqual(oud.name, "Oud Noir")
-        self.assertEqual(oud.price, Decimal("4999.00"))
-        self.assertEqual(oud.size, 100)
-        self.assertEqual(oud.stock, 20)
+        shown = ProductSerializer(oud).data
+        self.assertEqual((shown["price"], shown["stock"]), ("4999.00", 20))
+        self.assertEqual(oud.variants.get().size_value, Decimal("100"))
         self.assertEqual(oud.category, "woody")
         self.assertTrue(oud.is_active)
 
@@ -382,7 +383,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         )
         with mock.patch.object(
             seed_e2e,
-            "_generate_order_number",
+            "generate_order_number",
             side_effect=[
                 taken,
                 "ORD-2026-BBBBBBBB",
@@ -396,7 +397,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
 
         _run("--cleanup")
         Order.objects.filter(order_number=taken).delete()
-        with mock.patch.object(seed_e2e, "_generate_order_number", return_value=taken):
+        with mock.patch.object(seed_e2e, "generate_order_number", return_value=taken):
             Order.objects.create(
                 user=holder,
                 full_name="Holder",
@@ -487,6 +488,31 @@ class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
         self.assertTrue(Order.objects.filter(pk=foreign_order.pk).exists())
         self.assertTrue(Shipment.objects.filter(pk=foreign_shipment.pk).exists())
         self.assertTrue(ShippingProvider.objects.filter(pk=provider.pk).exists())
+
+    def test_cleanup_removes_an_invoiced_seeded_order(self):
+        _run()
+        for number, order in enumerate(Order.objects.all(), start=1):
+            Invoice.objects.create(
+                order=order,
+                financial_year="26-27",
+                sequence=number,
+                number=f"INV/26-27/{number:06d}",
+                issued_on=timezone.localdate(),
+                data={},
+            )
+            CreditNote.objects.create(
+                invoice=order.invoice,
+                source_key=f"refund:rfnd_{number}",
+                financial_year="26-27",
+                sequence=number,
+                number=f"CN/26-27/{number:06d}",
+                issued_on=timezone.localdate(),
+                data={},
+            )
+        self.assertTrue(Invoice.objects.exists())
+        _run("--cleanup")
+        self.assertFalse(Invoice.objects.exists())
+        self.assertFalse(Order.objects.exists())
 
     def test_cleanup_keeps_the_customer_account_when_it_owns_an_order(self):
         _run()

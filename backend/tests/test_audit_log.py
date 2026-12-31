@@ -39,13 +39,16 @@ def make_role_user(role, username):
 
 
 def write_payload(name):
+    # Variant authority: price/stock/size live on the variant, never on the
+    # product. The variant name matches the fixture's "Default" row so a PUT
+    # reconciles it in place at an unchanged stock (no inventory.adjust gate).
     return {
         "name": name,
         "description": "Created through the gated API.",
-        "price": "10.00",
-        "size": 30,
-        "stock": 3,
         "category": "Floral",
+        "variants": [
+            {"name": "Default", "price": "10.00", "stock": 10},
+        ],
     }
 
 
@@ -72,7 +75,9 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
     def test_patch_and_put_each_log_a_change(self):
         product = self.make_product(name="Edit Rose")
         res = self.client.patch(
-            f"/api/v1/store/products/{product.slug}/", {"price": "11.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/",
+            {"variants": [{"name": "Default", "price": "11.00"}]},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         res = self.client.put(
@@ -295,7 +300,7 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         self.assertContains(page, "Created Rose")
         self.assertNotContains(page, "Paid Rose")
 
-    def test_date_filter_narrows_to_created_day_and_ignores_garbage(self):
+    def test_date_filter_narrows_to_created_day(self):
         yesterday = (timezone.now() - timedelta(days=1)).replace(
             hour=12, minute=0, second=0, microsecond=0
         )
@@ -310,13 +315,40 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         self.assertEqual(today_pks, [today_event.pk])
         _, yesterday_pks = self._page_pks(f"?date={yesterday.date().isoformat()}")
         self.assertEqual(yesterday_pks, [old_event.pk])
-        # An unparseable date is ignored (unfiltered), never a 500.
-        _, garbage_pks = self._page_pks("?date=not-a-date")
-        self.assertEqual(garbage_pks, [today_event.pk, old_event.pk])
-        # An impossible date (Feb 30) parses through the regex but raises in
-        # parse_date; it is ignored exactly like the malformed one.
-        _, impossible_pks = self._page_pks("?date=2026-02-30")
-        self.assertEqual(impossible_pks, [today_event.pk, old_event.pk])
+
+    def test_an_unusable_query_lists_nothing_and_says_why(self):
+        AuditEvent.record(
+            AuditEvent.EventType.CATALOGUE_CREATED,
+            actor=self.admin_user,
+            detail={"object_repr": "Hidden Rose"},
+        )
+        cases = (
+            ("date=not-a-date", "not-a-date", "YYYY-MM-DD"),
+            ("date=2026-02-30", "2026-02-30", "YYYY-MM-DD"),
+            ("date=%3Cb%3Ex", "&lt;b&gt;x", "YYYY-MM-DD"),
+            ("dat=2026-01-01", "dat", "is not a filter"),
+            ("type=catalogue.created&user=bob", "user", "is not a filter"),
+            ("actor=a%00b", "actor", "NUL byte"),
+            ("type=%00", "type", "NUL byte"),
+        )
+        for query, named, hint in cases:
+            with self.subTest(query=query):
+                page = self.client.get(f"/admin/audit-log/?{query}")
+                self.assertContains(page, named, status_code=400)
+                self.assertContains(page, hint, status_code=400)
+                self.assertContains(page, "No entries are shown", status_code=400)
+                self.assertNotContains(page, "Hidden Rose", status_code=400)
+                self.assertNotContains(page, "<b>x", status_code=400)
+                self.assertEqual(list(page.context["entries"]), [])
+
+    def test_a_filter_matching_nothing_is_not_reported_as_an_empty_log(self):
+        AuditEvent.record(AuditEvent.EventType.CATALOGUE_CREATED, actor=self.admin_user)
+        for query in ("?actor=nobody", "?type=no.such.event"):
+            with self.subTest(query=query):
+                page, pks = self._page_pks(query)
+                self.assertEqual(pks, [])
+                self.assertContains(page, "No entries match these filters.")
+                self.assertNotContains(page, "No audit entries yet.")
 
     def test_ordering_is_newest_first_with_id_tiebreak(self):
         when = timezone.now().replace(hour=12, minute=0, second=0, microsecond=0)
@@ -480,7 +512,8 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         self.assertNotIn("detail-marker", cells[3])
 
     def test_detail_key_named_items_renders(self):
-        # PR177-delta1: a detail key "items" must not shadow dict.items().
+        # PR177-delta1: a detail key "items" must not shadow dict.items();
+        # the formatter hides the internal "items" key and humanizes the rest.
         self.client.raise_request_exception = False
         AuditEvent.record(
             AuditEvent.EventType.CATALOGUE_CREATED,
@@ -489,5 +522,5 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         )
         page = self.client.get("/admin/audit-log/")
         self.assertEqual(page.status_code, 200)
-        self.assertContains(page, "items: x")
-        self.assertContains(page, "other: 1")
+        self.assertNotContains(page, "items: x")
+        self.assertContains(page, "Other: 1")

@@ -3,8 +3,15 @@ const formatter = new Intl.NumberFormat("en-IN", {
   currency: "INR",
 });
 
+/** A decimal string of at most two places, as an integer of hundredths. */
+export function toHundredths(value: string): number {
+  const [whole, fraction = ""] = value.split(".");
+  return Number(whole) * 100 + Number(fraction.padEnd(2, "0").slice(0, 2));
+}
+
 /** Display-only: server-provided money strings, never arithmetic. */
-export function formatINR(value: string | number): string {
+export function formatINR(value: string | number | null): string {
+  if (value === null) return "Price unavailable";
   const n = typeof value === "string" ? Number(value) : value;
   if (Number.isNaN(n)) return String(value);
   return formatter.format(n);

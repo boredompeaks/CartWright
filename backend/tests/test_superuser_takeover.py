@@ -19,7 +19,7 @@ from django.utils import timezone
 from accounts.models import TOTPDevice
 from common import totp
 from common.roles import ROLE_ADMIN, ROLE_SUPERADMIN
-from common.testing import TEST_TOTP_SECRET, ApiTestCase
+from common.testing import TEST_TOTP_SECRET, ApiTestCase, allow_enrollment
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 NEW_PASSWORD = "N3w-Attacker-Passphrase!"
@@ -411,7 +411,11 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         admin_user = make_role_user(ROLE_ADMIN, "bootstrap-admin")
         res = self.client.post(
             "/api/v1/account/mfa/setup/",
-            {"username": admin_user.username, "password": TEST_PASSWORD},
+            {
+                "username": admin_user.username,
+                "password": TEST_PASSWORD,
+                "enrollment_token": allow_enrollment(admin_user.username),
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)

@@ -1,207 +1,131 @@
 # Cartwright
 
-Cartwright is a headless commerce core: a monorepo with two deployables that
-ship independently through their own CI paths — a Django/DRF commerce API
-(accounts, catalog, session cart, orders, coupons, payments through a
-swappable provider, shipping, returns, audit) and a Next.js storefront on
-Cloudflare. The core is meant to be extended, not forked: storefronts and
-integrations sit on top of the API. Configuration is environment-driven
-(`.env` at runtime; the `.env.example` files and `backend/.env.reference` document
-the keys); no secret or
-deployment URL lives in code.
+Cartwright is a headless commerce core for one store: a REST API, a staff admin,
+background workers and a PostgreSQL database, built on Django. **The core is what
+you deploy.** The Next.js storefront in `frontend/` is a reference client to
+read, copy or replace; the core runs without it.
 
-- **`backend/`** — Django 6.1 / Django REST Framework commerce API: JWT
-  accounts, session cart, orders and coupons, the payment-provider seam
-  (Razorpay adapter by default), inventory reservations, shipping, returns,
-  Celery async sweeps, ops `/health/`. Start at `backend/README.md` (API map,
-  layout) and `backend/docs/architecture.md` (how the pieces fit together).
-  API docs: the committed OpenAPI schema at `backend/docs/openapi.yaml`
-  (staff-only live UI at `/api/v1/schema/swagger-ui/`); CI fails when the
-  file no longer matches the generator output.
-- **`frontend/`** — Next.js 16 storefront deployed to Cloudflare. Start at
-  `frontend/PLAN.md` (route map, API surface, money rules).
-- **`backend/docs/`** — the documentation ledger set (see
-  [Documentation gates & ledgers](#documentation-gates--ledgers)).
-- **`BACKEND_REQUESTS.md`** — cross-repo gaps the frontend team logged.
+Version: `1.0.0` ([`VERSION`](VERSION)).
 
-> Deployment identifiers (container image, compose network, Cloudflare worker,
-> backup filenames, database users) still carry the historical project name
-> until the infrastructure rename lands; the product is Cartwright.
+## Measured facts
 
-## Stack
-
-| Piece | Choice | Where it is pinned |
+| Fact | Figure | Source and conditions |
 |---|---|---|
-| API server | Gunicorn serving Django 6.1 + DRF | `backend/Dockerfile` CMD, `Procfile` |
-| Database | PostgreSQL 17 — the authoritative engine (SQLite is a development fallback only) | `docker-compose.yml`, `.github/workflows/backend-tests.yml` |
-| Async | Celery 5.6.3 worker + beat on Redis; client pinned redis 8.1.0 | `backend/requirements.lock`, `backend/config/celery.py` |
-| Cache/throttle | LocMem by default; Redis when `REDIS_URL` is declared (one knob: broker, result backend, DRF throttle cache) | `backend/.env.example`, `backend/config/settings.py` |
-| Static files | whitenoise, collected into the image at build time | `backend/Dockerfile` |
-| Storefront | Next.js 16 + OpenNext → Cloudflare Worker (`test.boredompeaks.me`) | `frontend/wrangler.jsonc` |
+| Backend tests on PostgreSQL 17 | 6,521 ran; passed, with 1 skipped and 2 expected failures | [CI run 52547094985](https://github.com/boredompeaks/CartWright/actions/runs/52547094985), commit `4a3873e3` on `main`, 29 December 2026; the payment gateway is faked |
+| Backend coverage, statements and branches | 97.38% (CI fails under 90%) | same run |
+| API surface | 66 paths, 82 operations | [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml); CI fails when it differs from the code |
+| Two buyers, one unit left | one checkout answers 201 and the other 409; of two payment verifications, one captures and one is refused | [`backend/tests/test_e2e_concurrency.py`](backend/tests/test_e2e_concurrency.py), in the same run; two concurrent requests, not a load test |
 
-## Local development
+No throughput, latency or memory figures are published here.
 
-### Backend in a venv
+## What is included
 
-```powershell
-# from backend/
-python -m venv venv
-venv\Scripts\pip install -r requirements.lock   # pinned + hash-checked; CI installs the same file
-copy .env.example .env                          # app keys; settings loads .env through dotenv
-# PostgreSQL is authoritative. Point DATABASE_URL at a reachable PG 17 -
-# for a host run that is your own container/instance with a published port
-# (the compose `db` service is reachable only on the compose network).
-# Unset, settings falls back to SQLite for a quick smoke run; CI certifies
-# PostgreSQL only and asserts the engine before it runs the suite.
-venv\Scripts\python manage.py migrate
-venv\Scripts\python manage.py runserver
-```
+- **API** (`/api/v1/`): catalogue with variants, session cart, guest and account
+  checkout, coupons, stock reservations, payments, shipping rates and shipments,
+  returns, refunds, customer accounts.
+- **Admin** (`/admin/`): catalogue, stock, orders, refunds, staff roles, audit
+  log. Staff sign in with a second factor.
+- **GST documents**: PDF invoices and credit notes for orders taxed under GST.
+- **Workers**: a Celery worker and scheduler for email, reservation expiry and
+  payment recovery, on Redis.
+- **Integrations**: a Razorpay payment adapter (others plug into the same
+  interface) and courier adapters. See [`INTEGRATION.md`](INTEGRATION.md).
+- **Operations**: Docker Compose stack, release script with migrations,
+  `/health/`, backup and restore-drill scripts.
 
-### Whole stack with compose
-
-```powershell
-# from the repo root: create a root .env from the ENV CONTRACT comment at the
-# top of docker-compose.yml (placeholders only - it is git-ignored, never
-# commit it; scripts/release.sh refuses to run without it)
-docker compose up -d --build
-curl http://localhost:8000/health/
-docker compose ps
-```
-
-### Storefront
-
-```powershell
-# from frontend/
-npm install
-npm run dev
-```
-
-## Tests
-
-```powershell
-# Backend, from backend/ - PostgreSQL engine via DATABASE_URL, then coverage:
-venv\Scripts\python -m coverage run manage.py test
-venv\Scripts\python -m coverage report           # gate: fail_under = 90 (backend/.coveragerc)
-venv\Scripts\python manage.py makemigrations --check --dry-run   # zero migration drift
-```
-
-CI runs exactly these on PostgreSQL 17 and judges failures as a set against
-`scripts/pg_baseline.json`, alongside ruff, pre-commit, mypy and the doc
-gates (`.github/workflows/backend-tests.yml`). The storefront's own gates
-run in `frontend/`:
-
-```powershell
-npm run test          # vitest unit tests
-npm run test:e2e      # playwright e2e
-npm run build         # next build
-```
-
-## Celery: worker, beat, Redis
-
-The background sweeps — reservation expiry, notification-outbox drain and
-purge — are Celery tasks scheduled by beat (`CELERY_BEAT_*` cadences in
-`backend/.env.reference`; the tasks in `backend/common/tasks.py` call the same
-management commands a manual run uses). Compose ships the whole substrate:
-
-| service | image | command |
-|---|---|---|
-| `redis`  | `redis:8-alpine` | image default (broker; throttle cache when `REDIS_URL` is declared) |
-| `worker` | `cartwright-backend:latest` | `celery -A config worker -l info` |
-| `beat`   | `cartwright-backend:latest` | `celery -A config beat -l info -s /tmp/celerybeat-schedule` |
-
-`docker compose up -d --build` brings all of it up together; without beat
-nothing ever schedules the sweeps, which is why beat is a service and not an
-afterthought.
-
-## Deploys
-
-**Backend** — `.github/workflows/deploy.yml`, gated on a green `backend-tests`
-run and a green `secret-scan` on the same commit, opt-in via the
-`DEPLOY_ENABLED` repository variable. One ssh call executes the repo's release
-script on the deploy host: `scripts/release-uat.sh` (the UAT flow over the
-`cartwright-net` network; tracked executable, selected by deploy.yml's `-x`
-test) when present, `scripts/release.sh` otherwise. `scripts/release.sh` is
-also the manual/local release path, and its sequence is: build the image →
-start db and redis (health-gated) → migration review (fail-closed
-`makemigrations --check`) → migrate → collectstatic → recreate the backend
-and wait for `/health/` → recreate worker and beat on the released image.
-
-**Storefront** — `.github/workflows/frontend-deploy.yml` after a successful
-`frontend-tests` push run on `spec-comp`/`integration` or `main` that touches
-`frontend/**` or the workflow file itself: OpenNext build, then
-`wrangler deploy` to the Cloudflare worker. It is not part of
-`docker-compose.yml`; the backend compose stack never serves the storefront.
-
-## Documentation gates & ledgers
-
-- `python scripts/doc_claims.py` — scans the documentation a change touched
-  (scope: `backend/docs/`) and fails on mechanically decidable claims that
-  do not resolve: a quoted test name with no definition, a cited module that
-  does not exist, a line reference past end of file. Undecidable prose is
-  reported, never guessed at.
-- `python scripts/changelog_figures.py check --base <sha>` — refuses any
-  changelog floor figure that has no measured artifact behind it
-  (`scripts/figures/`); the printer side is the `floor` subcommand, which
-  runs the suite and prints the bullet instead of letting a number be typed.
-
-The claim scan runs in CI (`backend-tests.yml`) and nightly over the whole
-corpus (`doc-claims-nightly.yml`); the figure gate runs in CI
-(`backend-tests.yml`). The ledgers live in `backend/docs/`:
-`spec-run-state.md` (status and certified-floor index), `run/` (per-section
-evidence files), `changes.md` (append-only changelog, one row per task) and
-`conventions.md` (the coding rules every change is held to).
-
-## Branch model
-
-- `lane/a`, `lane/b` — builder lanes; each task commits on a lane branch and
-  is merged into integration.
-- `spec-comp`/`integration` — integration branch (dual names until the
-  branch cutover; `integration` is the future name): pushes to either run
-  the full backend gates.
-- `feat/add-frontend`/`main` — promotion target (dual names until the
-  cutover; `main` is the future name): PRs from the integration branch land
-  here.
-- `master` — frozen legacy: `deploy.yml` never treats it as a release branch
-  (the default release branches are `spec-comp`, `feat/add-frontend` and
-  `main`, with `integration` the future name for `spec-comp`) and promotions
-  do not target it.
-
-## Versioning & releases
-
-The core is versioned with SemVer. `VERSION` is canonical and is mirrored in
-`backend/VERSION`, both `pyproject.toml` files, the CLI `__version__`,
-`frontend/package.json` and the root versions in `frontend/package-lock.json`
-by `scripts/bump_version.py` (`check`/`apply`, guarded in CI); `CHANGELOG.md`
-records releases and `RELEASING.md` is the process,
-including the `:latest` policy.
-Pushing an annotated `vX.Y.Z` tag runs `.github/workflows/release.yml`, which
-publishes the image and creates the GitHub Release.
-
-The container is the product. `cartwright-cli` (PyPI `cartwright-cli`, command
-`cartwright`) is the thin launcher that pulls and runs a pinned image:
+## Quick start
 
 ```bash
-pip install cartwright-cli
-cartwright up --tag v0.1.0
+git clone https://github.com/boredompeaks/CartWright.git && cd CartWright
+./scripts/init.sh
 ```
 
-## Integrating
+The script creates a local-trial `.env`, builds and starts the store, waits for
+the health check, seeds shipping methods, and offers to create the admin.
 
-`INTEGRATION.md` maps the features, the API contract, how to plug in a payment
-provider or lifecycle hook, and how to extend the core.
+Needs Docker with Compose, `openssl`, `curl` and bash (Git Bash on Windows).
 
-## License
+Safe to run again: it never changes an existing `.env`.
 
-Source-available under the **Business Source License 1.1** (BSL 1.1), with
-**Apache 2.0** as the Change License. Non-production use is free; a single
-storefront for an individual/single-brand merchant is free within the GMV and
-order limits; agency/client deployment, hosted or multi-tenant SaaS, and
-production above those limits need a commercial license.
+Then follow [`QUICKSTART.md`](QUICKSTART.md) for the first test order and the
+checklist before real orders.
 
-- Terms: [`LICENSE`](LICENSE)
-- Plain-language summary: [`LICENSING.md`](LICENSING.md)
-- Commercial licensing: Uzair Malkani, biochem1981@gmail.com
+## Install the core
 
-This is not OSI open source until the Change Date (four years after each
-version's first public availability under BSL), when that version converts to
-Apache 2.0.
+[`INSTALL.md`](INSTALL.md), "Install the core".
+
+## Upgrading
+
+[`INSTALL.md`](INSTALL.md), "Upgrading". Read it before updating a running
+install: `docker compose up` does not migrate the database.
+
+## Limits
+
+- **Tax is off** until you set `TAX_POLICY_ENABLED` and enter your own rates
+  ([`backend/docs/tax.md`](backend/docs/tax.md)).
+- **Automatic refunds are off.** When money is captured for an order the store
+  cannot fulfil, staff refund it
+  ([held payments](backend/docs/held-payments.md)).
+- **Cash on delivery is off.** `COD_ENABLED=true` turns it on; read
+  [the operator guide](backend/docs/deploy-runbook.md#cash-on-delivery) first.
+- **One store per deployment**: one catalogue, one set of store settings and one
+  currency (`DEFAULT_CURRENCY`, `INR` unless set). There is no multi-tenancy.
+- **Without a storefront**, the admin cannot stock a product that has two or
+  more variants, and staff who are not superusers cannot enrol their second
+  factor in a browser. Both are done
+  [through the API](INTEGRATION.md#using-the-api-without-a-storefront).
+- **No payment page.** A client of yours collects the payment with the gateway's
+  checkout; the core creates the payment and verifies it.
+
+## Licence
+
+[`LICENSE`](LICENSE) is the **Business Source License 1.1**. It is
+source-available, not an OSI open-source licence.
+
+- Evaluation and demos (development, testing, proofs of concept, showing a demo
+  store to a client) need no commercial licence, as long as no real payments or
+  customer orders are taken.
+- One live store selling your own goods or services is free up to 500 completed
+  orders per calendar month, with no sales limit. Over that, you have 60 days to
+  get a commercial licence or return below it. That period is available once in
+  any 12 months; pass the limit again within them and you need a commercial
+  licence to keep running above it.
+- **A client store, paid or unpaid, needs a commercial licence.** So does hosting
+  it as a service for third parties, or a larger or additional store.
+- Each version changes to Apache 2.0 four years after it is first made publicly
+  available under this licence.
+
+[`LICENSING.md`](LICENSING.md) is a plain-language summary; `LICENSE` governs.
+Commercial licensing: Uzair Malkani, biochem1981@gmail.com.
+
+## Documentation
+
+| Document | For |
+|---|---|
+| [`QUICKSTART.md`](QUICKSTART.md) | first paid test order |
+| [`INSTALL.md`](INSTALL.md) | install, deployment settings, backup, upgrade |
+| [`INTEGRATION.md`](INTEGRATION.md) | API use without a storefront, payment webhook, extension points |
+| [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml) | API schema (staff-only live UI at `/api/v1/schema/swagger-ui/`) |
+| [`backend/docs/api-contract.md`](backend/docs/api-contract.md) | permissions and idempotency, which the schema does not show |
+| [`backend/docs/api-keys.md`](backend/docs/api-keys.md) | staff API keys for scripts and integrations |
+| [`backend/docs/architecture.md`](backend/docs/architecture.md) | how the pieces fit |
+| [`backend/docs/deploy-runbook.md`](backend/docs/deploy-runbook.md) | operating a deployment |
+| [`backend/docs/runbook-incident-recovery.md`](backend/docs/runbook-incident-recovery.md) | incidents |
+| [`monitoring/README.md`](monitoring/README.md) | optional monitoring stack |
+| [`cli/README.md`](cli/README.md) | launcher for published images |
+| [`backend/docs/README.md`](backend/docs/README.md) | every other backend doc, by task |
+| [`SECURITY.md`](SECURITY.md) | reporting a vulnerability |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md), [`RELEASING.md`](RELEASING.md) | working on Cartwright |
+
+## Reference storefront
+
+Optional. With the core running, and Node 22:
+
+```bash
+# from frontend/
+npm install
+npm run dev        # http://localhost:3000
+```
+
+> Some deployment identifiers (image, compose network, backup filenames,
+> database users) still carry an earlier project name.

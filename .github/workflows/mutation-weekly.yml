@@ -45,6 +45,7 @@ jobs:
     env:
       # Same dummy Razorpay values as backend-tests.yml: no real .env is read.
       DJANGO_DEBUG: "true"
+      DJANGO_ENV: ci
       RAZORPAY_KEY_ID: rzp_test_CI_DUMMY
       RAZORPAY_KEY_SECRET: ci-dummy-secret
       # mutmut decodes subprocess output as UTF-8 and dies on an undecodable

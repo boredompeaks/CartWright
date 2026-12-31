@@ -95,9 +95,10 @@ class CatalogueQueryShapeTests(ApiTestCase):
             if "products_productvariant" in query["sql"]
         ]
 
-    def test_list_is_a_constant_three_queries_with_one_variant_query(self):
+    def test_list_is_a_constant_four_queries_with_one_variant_query(self):
         captured, _response = self._capture()
-        self.assertEqual(len(captured.captured_queries), 3)
+        # Count, page, and one prefetch each for variants and gallery images.
+        self.assertEqual(len(captured.captured_queries), 4)
         # Only the page's prefetch touches variants; count and page read the
         # Product columns. On the base shape both of those join variants.
         self.assertEqual(len(self._variant_queries(captured)), 1)
@@ -106,7 +107,7 @@ class CatalogueQueryShapeTests(ApiTestCase):
     def test_search_is_a_constant_query_count_without_a_variant_group_by(self):
         captured, _response = self._capture({"search": "catalogue rose"})
         # PostgreSQL first checks whether to fall back to the word match.
-        expected = 4 if connection.vendor == "postgresql" else 3
+        expected = 5 if connection.vendor == "postgresql" else 4
         self.assertEqual(len(captured.captured_queries), expected)
         # SKU search legitimately probes variants; the MIN/join aggregate that
         # blew the page up must not come back.
@@ -127,9 +128,7 @@ class CatalogueAggregateInvariantTests(ApiTestCase):
             _expected_aggregates(product),
         )
         row = _catalogue_queryset().filter(pk=product.pk).values("from_price").first()
-        expected_price = (
-            product.price if not product.has_variants else product.variant_min_price
-        )
+        expected_price = product.variant_min_price
         if row is not None:
             self.assertEqual(row["from_price"], expected_price)
 
@@ -165,8 +164,8 @@ class CatalogueAggregateInvariantTests(ApiTestCase):
                 rng.choice(variants).delete()
             self._assert_exact(product)
 
-        # Draining to zero is the legacy boundary: has_variants must fall back
-        # to the product column, not stay true from a stale row.
+        # Draining to zero: has_variants must fall back to false, not stay
+        # true from a stale row.
         for variant in list(product.variants.all()):
             variant.delete()
             self._assert_exact(product)
@@ -185,13 +184,14 @@ class CatalogueAggregateInvariantTests(ApiTestCase):
             return
         self.assertIsNotNone(row)
         if not expected["has_variants"]:
-            self.assertEqual(row["price"], f"{product.price:f}")
+            # Variant-only authority: a variant-less row has no price.
+            self.assertIsNone(row["price"])
         elif expected["variant_min_price"] is None:
             self.assertIsNone(row["price"])
         else:
             self.assertEqual(row["price"], f"{expected['variant_min_price']:f}")
 
-    def test_legacy_product_without_variants_still_lists_at_its_own_price(self):
+    def test_variantless_product_still_lists_with_no_price(self):
         product = Product.objects.create(
             name="Legacy Musk",
             description="No variant rows.",
@@ -205,7 +205,7 @@ class CatalogueAggregateInvariantTests(ApiTestCase):
         row = next(
             item for item in response.data["results"] if item["id"] == product.pk
         )
-        self.assertEqual(row["price"], "12.34")
+        self.assertIsNone(row["price"])
 
 
 @tag("products", "e2e")
@@ -555,7 +555,7 @@ class QuerysetMaintenanceTests(ApiTestCase):
         ]
         self.assertEqual(len(inserts), 2)
 
-    def test_queryset_delete_restores_the_legacy_fallback(self):
+    def test_queryset_delete_clears_variants_and_from_price(self):
         product = self.make_product(name="Drained Rose", price="12.34")
         product.variants.all().delete()
 
@@ -564,7 +564,7 @@ class QuerysetMaintenanceTests(ApiTestCase):
         self.assertFalse(product.has_active_variants)
         self.assertIsNone(product.variant_min_price)
         row = _catalogue_queryset().filter(pk=product.pk).values("from_price").first()
-        self.assertEqual(row["from_price"], Decimal("12.34"))
+        self.assertIsNone(row["from_price"])
 
     def test_reparenting_a_variant_refreshes_both_products(self):
         source = Product.objects.create(

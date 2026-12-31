@@ -22,8 +22,9 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from config.openapi import ERROR_ENVELOPE_REF
+from orders.checkout.pricing import quote_cod_total
 from orders.serializers import money_string
-from orders.views.checkout import quote_cod_total
+from shipping import api_docs
 
 from .lifecycle import append_carrier_scan
 from .models import Shipment
@@ -45,20 +46,17 @@ class TrackingRateThrottle(ScopedRateThrottle):
 
 
 class ShippingEstimateView(APIView):
-    """Delivery options for a destination, priced server-side.
-
-    Both fields are required rather than wildcarded so the answer matches what
-    checkout will charge; resolving with only one could call a serviceable
-    destination unserviceable.
-    """
+    # Both fields are required so the quote matches what checkout charges.
 
     permission_classes = [AllowAny]
 
     @property
     def throttle_scope(self):
         # Only the COD quote prices a cart; the plain estimate stays unthrottled.
-        return "cart" if "cod" in self.request.query_params else None
+        quoting = "cod" in self.request.query_params and settings.COD_ENABLED
+        return "cart" if quoting else None
 
+    @api_docs.estimate
     @extend_schema(
         auth=[],
         parameters=[
@@ -146,14 +144,16 @@ class ShippingEstimateView(APIView):
         if "cod" not in request.query_params:
             return Response(body)
 
-        total = quote_cod_total(
-            request,
-            {
-                "state": region,
-                "pincode": postal_code,
-                "shipping_method": request.query_params.get("shipping_method"),
-            },
-        )
+        total = None
+        if settings.COD_ENABLED:  # off: no cart pricing and no carrier call
+            total = quote_cod_total(
+                request,
+                {
+                    "state": region,
+                    "pincode": postal_code,
+                    "shipping_method": request.query_params.get("shipping_method"),
+                },
+            )
         body["cod"] = None if total is None else {"total": money_string(total)}
         response = Response(body)
         response["Cache-Control"] = "private, no-store"
@@ -205,13 +205,8 @@ def _trackable_shipments(request, order_number):
 
 
 class ShipmentTrackingView(APIView):
-    """GET /api/v1/store/shipping/track/<order_number>/ - your parcels.
-
-    ``AllowAny`` is not unguarded: ``_trackable_shipments`` returns only
-    parcels of an order the caller owns, and the dedicated throttle bounds
-    order-number enumeration. The body is a list because an order may have
-    split shipments.
-    """
+    # AllowAny is not unguarded: only parcels of an order the caller owns are
+    # returned, and the throttle bounds order-number enumeration.
 
     permission_classes = [AllowAny]
     throttle_classes = [TrackingRateThrottle]
@@ -229,6 +224,7 @@ class ShipmentTrackingView(APIView):
         patch_vary_headers(response, (GUEST_ORDER_TOKEN_HEADER,))
         return response
 
+    @api_docs.tracking
     @extend_schema(
         parameters=[
             OpenApiParameter(
@@ -263,22 +259,15 @@ class ShipmentTrackingView(APIView):
 
 
 class ShiprocketWebhookView(APIView):
-    """POST /shipping/webhooks/shiprocket/ - carrier tracking callbacks.
-
-    Anonymous by necessity (the carrier holds no store credential): the
-    adapter's signature check inside ``post`` is the only credential, and
-    ``authentication_classes`` stays empty so no session/CSRF machinery
-    stands in front of it. Answers are bare status codes -- 403 for a bad
-    signature (no writes), 404 for an AWB we never booked (no create, so a
-    spoofed callback cannot mint parcels), 400 for an unreadable event,
-    200 once the scan is recorded or recognised as a replay.
-    """
+    # The signature check in post is the only credential, so authentication_classes
+    # stays empty. An unknown AWB never creates, so a spoof cannot mint parcels.
 
     permission_classes = [AllowAny]
     authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "webhook"
 
+    @api_docs.shiprocket_webhook
     @extend_schema(
         request=OpenApiTypes.OBJECT,
         auth=[],
@@ -318,20 +307,14 @@ class ShiprocketWebhookView(APIView):
 
 
 class DelhiveryWebhookView(APIView):
-    """POST /shipping/webhooks/delhivery/ - carrier tracking callbacks (F4).
-
-    Mirrors ShiprocketWebhookView exactly: anonymous by necessity, the
-    adapter's token check inside ``post`` is the only credential, answers
-    are bare status codes (403 bad token/no writes, 404 unknown AWB/no
-    create, 400 unreadable event, 200 recorded-or-replay), and the scan
-    lands through ``append_carrier_scan`` (stepwise webhook-only guard).
-    """
+    # Mirrors ShiprocketWebhookView.
 
     permission_classes = [AllowAny]
     authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "webhook"
 
+    @api_docs.delhivery_webhook
     @extend_schema(
         request=OpenApiTypes.OBJECT,
         auth=[],

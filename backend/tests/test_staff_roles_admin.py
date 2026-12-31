@@ -101,14 +101,14 @@ class StaffRoleSurfaceUITests(StaffRoleChangeMixin, ApiTestCase):
             set(field.initial.values_list("name", flat=True)), {ROLE_SUPPORT}
         )
 
-    def test_roles_field_lists_every_role_for_the_top_tier(self):
+    def test_roles_field_lists_the_top_tier_only_the_roles_it_holds(self):
         self.staff_target.groups.add(Group.objects.get(name=ROLE_SUPPORT))
         self.client.force_login(make_role_user(ROLE_SUPERADMIN, "tier-root"))
         res = self.client.get(f"/admin/auth/user/{self.staff_target.id}/change/")
         self.assertEqual(res.status_code, 200)
         field = res.context["adminform"].form.fields["staff_roles"]
         self.assertEqual(
-            set(field.queryset.values_list("name", flat=True)), set(STAFF_ROLES)
+            set(field.queryset.values_list("name", flat=True)), {ROLE_SUPERADMIN}
         )
 
     def test_support_role_sees_no_roles_field(self):

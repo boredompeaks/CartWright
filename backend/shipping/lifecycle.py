@@ -408,6 +408,16 @@ def _rto_terminal(shipment):
     ).exists()
 
 
+def _sole_variant_id(product_id):
+    """The variant ``adjust_stock`` picks when none is named, else None."""
+    ids = list(
+        ProductVariant.objects.filter(product_id=product_id).values_list(
+            "pk", flat=True
+        )[:2]
+    )
+    return ids[0] if len(ids) == 1 else None
+
+
 def _decrement_cod_sale_stock(
     order,
     shipment,
@@ -442,19 +452,23 @@ def _decrement_cod_sale_stock(
                 reference,
             )
             continue
-        key = (item.product_id, item.variant_id)
+        # Keyed on the variant the movement will record, so lines that land on
+        # one variant merge and a replay recognises its own movement.
+        variant_id = item.variant_id or _sole_variant_id(item.product_id)
+        key = (item.product_id, variant_id)
         groups[key] = groups.get(key, 0) + item.quantity
         names[key] = item.product_name
     # A short group is skipped on its own; later groups still decrement.
     for (product_id, variant_id), quantity in sorted(
         groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
     ):
+        # An unkeyed movement predates the product's variant row, or lost it.
         if StockMovement.objects.filter(
+            Q(variant_id=variant_id) | Q(variant_id__isnull=True),
             order=order,
             reason=reason,
             note=note,
             product_id=product_id,
-            variant_id=variant_id,
         ).exists():
             continue
         variant = (

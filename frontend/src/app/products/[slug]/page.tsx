@@ -12,6 +12,7 @@ import { mediaUrl } from "@/lib/config";
 import { toJsonLdScriptContent } from "@/lib/json-ld";
 import { cspNonce } from "@/lib/nonce";
 import { formatINR } from "@/lib/money";
+import { sizeLabel } from "@/lib/variant";
 import { fetchProduct, toOlfactoryTiers } from "@/lib/products-api";
 import { getReturnWindow, shippingPolicy } from "@/lib/policies";
 import { site } from "@/lib/site";
@@ -29,7 +30,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     const product = await fetchProduct(slug);
     const image = mediaUrl(product.image);
     return {
-      title: `${product.name} — Eau de Parfum ${product.size} ml`,
+      title: `${product.name} — Eau de Parfum ${sizeLabel(product)}`.trim(),
       description: product.description.slice(0, 155),
       alternates: { canonical: `/products/${product.slug}` },
       openGraph: {
@@ -57,7 +58,8 @@ export default async function ProductPage({ params }: Props) {
 
   const nonce = await cspNonce();
   const image = mediaUrl(product.image);
-  const inStock = product.stock > 0;
+  const inStock = product.stock > 0 && product.price !== null;
+  const size = sizeLabel(product);
   // When sold out, the restock form replaces the add-to-cart row entirely.
   const showRestockForm =
     !inStock && templateConfig.featureFlags.restockNotifications;
@@ -77,16 +79,19 @@ export default async function ProductPage({ params }: Props) {
     description: product.description,
     ...(image ? { image } : {}),
     brand: { "@type": "Brand", name: site.name },
-    offers: {
-      "@type": "Offer",
-      price: product.price,
-      priceCurrency: "INR",
-      availability: inStock
-        ? "https://schema.org/InStock"
-        : "https://schema.org/OutOfStock",
-      itemCondition: "https://schema.org/NewCondition",
-      url: `${site.url}/products/${product.slug}`,
-    },
+    // An offer without a price is not one.
+    ...(product.price !== null && {
+      offers: {
+        "@type": "Offer",
+        price: product.price,
+        priceCurrency: "INR",
+        availability: inStock
+          ? "https://schema.org/InStock"
+          : "https://schema.org/OutOfStock",
+        itemCondition: "https://schema.org/NewCondition",
+        url: `${site.url}/products/${product.slug}`,
+      },
+    }),
   };
 
   const breadcrumbJsonLd = {
@@ -181,20 +186,21 @@ export default async function ProductPage({ params }: Props) {
             {formatINR(product.price)}
           </p>
 
-          {/* One SKU per product, so the single real volume renders as the
-              selected option; no other size is fabricated. */}
-          <div className="mt-6">
-            <p className="text-eyebrow uppercase text-ink-secondary">
-              Volume
-            </p>
-            <div
-              role="group"
-              aria-label="Volume"
-              className="mt-3 flex items-center justify-between border border-ink px-4 py-3.5"
-            >
-              <span className="text-label text-ink">{product.size} ml</span>
+          {/* Only the sizes the variants carry render; none is fabricated. */}
+          {size && (
+            <div className="mt-6">
+              <p className="text-eyebrow uppercase text-ink-secondary">
+                Volume
+              </p>
+              <div
+                role="group"
+                aria-label="Volume"
+                className="mt-3 flex items-center justify-between border border-ink px-4 py-3.5"
+              >
+                <span className="text-label text-ink">{size}</span>
+              </div>
             </div>
-          </div>
+          )}
 
           {inStock ? (
             <p className="mt-6 flex items-center gap-2 text-sm text-success">
@@ -273,7 +279,7 @@ export default async function ProductPage({ params }: Props) {
               />
             </div>
             <p className="mt-4 text-small text-ink-secondary">
-              {product.name} · {product.size} ml
+              {[product.name, size].filter(Boolean).join(" · ")}
             </p>
           </div>
         </section>

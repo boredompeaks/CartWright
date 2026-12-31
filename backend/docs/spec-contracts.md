@@ -70,7 +70,7 @@ replayed through verify and webhook yields one refund; an expired order with no
 capture yields no refund; refund-requested never equals refund-completed.
 
 **Implementation anchors:** `backend/orders/webhooks.py`,
-`backend/orders/refunds.py`, `backend/orders/tests.py`,
+`backend/orders/refunds/`, `backend/orders/tests.py`,
 `backend/tests/test_e2e_concurrency.py`,
 `backend/ops/management/commands/reconcile_payments.py`.
 
@@ -132,7 +132,7 @@ one order, and cumulative credit cannot exceed it; captured amount equals order
 total for every currency.
 
 **Implementation anchors:** `backend/common/money.py`,
-`backend/orders/models.py`, `backend/orders/views/checkout.py`,
+`backend/orders/models/`, `backend/orders/views/checkout.py`,
 `backend/orders/tests_returns.py`, `backend/orders/tests_refunds.py`.
 
 ## SC-3 — Idempotency-key semantics
@@ -188,7 +188,7 @@ reused for a different amount.
 
 **Implementation anchors:** `backend/orders/test_idempotency.py`,
 `backend/orders/tests_guest.py`, `backend/orders/tests_refunds.py`,
-`backend/orders/views/checkout.py`, `backend/orders/refunds.py`.
+`backend/orders/views/checkout.py`, `backend/orders/refunds/`.
 
 ## SC-4 — Progressive-delivery controls
 
@@ -298,7 +298,7 @@ capture-before-refund deliveries converge; duplicate provider refund ids create
 one row.
 
 **Implementation anchors:** `backend/orders/state.py`,
-`backend/orders/refunds.py`, `backend/orders/webhooks.py`,
+`backend/orders/refunds/`, `backend/orders/webhooks.py`,
 `backend/orders/tests_refunds.py`, `backend/orders/tests_returns.py`.
 
 ## SC-6 — Operational privacy
@@ -361,5 +361,5 @@ reconcilable and removes account PII as before.
 
 **Implementation anchors:** `backend/docs/retention.md`,
 `backend/common/fields.py`, `backend/orders/webhooks.py`,
-`backend/orders/models.py`, `backend/accounts/services.py`,
+`backend/orders/models/`, `backend/accounts/services.py`,
 `backend/docs/deploy-runbook.md`.

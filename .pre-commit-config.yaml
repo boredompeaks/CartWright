@@ -69,5 +69,12 @@ repos:
       # Catch committed conflict markers before review.
       - id: check-merge-conflict
 
-      # Fast local half of secret scanning; gitleaks is the gate.
+      # Also catches a truncated key that gitleaks' private-key rule skips.
       - id: detect-private-key
+
+  # Staged changes, under the same .gitleaks.toml and version as CI.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # v8.30.1
+    hooks:
+      - id: gitleaks
+        args: [--ignore-gitleaks-allow]

@@ -5,6 +5,7 @@ import { useAuth } from "@/lib/auth";
 import { cartCount } from "@/lib/cart-api";
 import { useCart } from "@/lib/use-cart";
 import { formatINR } from "@/lib/money";
+import { linePrice } from "@/lib/variant";
 import { templateConfig } from "@/lib/template.config";
 import CartLineItem from "./CartLineItem";
 import CouponForm from "./CouponForm";
@@ -67,7 +68,7 @@ export default function CartView() {
   const unitCount = cart ? cartCount(cart) : 0;
   const subtotal = cart
     ? cart.items.reduce(
-        (sum, item) => sum + Number(item.product.price) * item.quantity,
+        (sum, item) => sum + Number(linePrice(item)) * item.quantity,
         0,
       )
     : 0;
@@ -180,15 +181,7 @@ export default function CartView() {
               ) : status === "anonymous" ? (
                 guestCheckout ? (
                   <>
-                    {/* §5.3 CTA by auth state (CHANGE-11). D2 (U-W10-T2) renames
-                        this button: /checkout now replaces an anonymous visitor
-                        with /register?next=/checkout, so the old guest wording
-                        would promise an outcome the route no longer offers. Same
-                        position, same primary-ink block, same target — the cart
-                        still promises the door, not the outcome (CheckoutView
-                        owns the redirect; it surfaces the backend's own refusal
-                        verbatim when an anonymous order is refused —
-                        BACKEND_REQUESTS P1, TIER1-GUEST-DEADEND). */}
+                    {/* §5.3 CTA by auth state (CHANGE-11). */}
                     <Link
                       href="/checkout"
                       className="block bg-ink px-6 py-3 text-center text-sm text-paper transition-colors hover:bg-bronze"

@@ -3,7 +3,7 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
-from django.contrib.auth import authenticate
+from django.contrib.auth import SESSION_KEY, authenticate
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
@@ -15,7 +15,12 @@ from django.db.models import Prefetch, Q, prefetch_related_objects
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
-from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import (
     api_view,
@@ -37,26 +42,31 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.settings import api_settings as jwt_api_settings
 from rest_framework_simplejwt.token_blacklist.models import (
-    BlacklistedToken,
     OutstandingToken,
 )
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from accounts import api_docs
 from cart.services import merge_session_cart_into_user_cart
 from common import notifications, qr, totp
 from common.models import AuditEvent
-from common.permissions import requires_mfa
+from common.permissions import may_enroll_mfa
 from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
-from products.models import Product, ProductVariant
+from orders.locking import lock_user
+from products.models import Product, ProductImage, ProductVariant
 
-from . import mfa_trust
+from . import mfa_enrollment, mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
+from .mfa_messages import MFA_APP_CODE_NEEDED, MFA_RESET_REQUIRED
 from .models import (
     MFA_CODE_INVALID,
     MFA_ENROLLMENT_REQUIRED,
     Address,
+    FactorGeneration,
+    MFAEnrollmentToken,
+    RecoveryCode,
     TOTPDevice,
     WishlistItem,
 )
@@ -73,10 +83,15 @@ from .services import (
     UnsafeErasureReason,
     erase_account,
 )
+from .sessions import (
+    GENERATION_SESSION_KEY,
+    blacklist_user_refresh_tokens,
+)
 from .tokens import (
     email_verification_token_generator,
     password_reset_token_generator,
 )
+from .verification import activate_by_link, awaiting_verification
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +102,19 @@ _MESSAGE_RESPONSE = inline_serializer(
 _ENABLED_RESPONSE = inline_serializer(
     name="MfaEnabledResponse",
     fields={"enabled": serializers.BooleanField()},
+)
+_STATUS_RESPONSE = inline_serializer(
+    name="MfaStatusResponse",
+    fields={
+        "enabled": serializers.BooleanField(
+            help_text="An authenticator device is on; some roles "
+            "cannot sign in without one."
+        ),
+        "replacement_unfinished": serializers.BooleanField(
+            help_text="A new device was set up and never confirmed. Finish setup, "
+            "or ask an administrator to reset two-factor."
+        ),
+    },
 )
 _EMAIL_REQUEST = inline_serializer(
     name="AccountEmailRequest",
@@ -116,13 +144,17 @@ def _lock_user_addresses(user):
     return Address.objects.select_for_update().filter(user=user, is_default=True)
 
 
+@extend_schema_view(
+    list=api_docs.address_list,
+    create=api_docs.address_create,
+    retrieve=api_docs.address_retrieve,
+    update=api_docs.address_update,
+    partial_update=api_docs.address_partial_update,
+    destroy=api_docs.address_destroy,
+)
 class AddressViewSet(viewsets.ModelViewSet):
-    """CRUD for the caller's saved addresses.
-
-    The queryset is the authorization boundary: filtering by ``request.user``
-    turns a foreign id into the repo's uniform 404 rather than a 403, so the
-    endpoint reveals nothing about addresses the caller does not own.
-    """
+    # The queryset is the authorization boundary: a foreign id is the uniform 404,
+    # not a 403 that would reveal the address exists.
 
     serializer_class = AddressSerializer
     permission_classes = [IsAuthenticated]
@@ -158,24 +190,23 @@ def _wishlist_queryset():
         Prefetch(
             "product__variants",
             queryset=ProductVariant.objects.order_by("position", "id"),
-        )
+        ),
+        Prefetch(
+            "product__images",
+            queryset=ProductImage.objects.order_by("position", "id"),
+        ),
     )
 
 
+@extend_schema_view(
+    list=api_docs.wishlist_list,
+    create=api_docs.wishlist_create,
+    destroy=api_docs.wishlist_destroy,
+)
 class WishlistViewSet(viewsets.ModelViewSet):
-    """The caller's wishlist (F8, auth-only v1): add, paginated list, remove.
-
-    Product-scoped (see ``WishlistItem``). Guests get 401 — there is no guest
-    wishlist and no merge-on-login. The queryset is always scoped to
-    ``request.user``, so a foreign or absent entry is a uniform 404. Pins:
-    first add 201, duplicate add idempotent 200 with the same entry, removing
-    an absent entry 404. A delisted product's row is retained but excluded
-    from the list; its owner can still remove it. Unknown and delisted
-    products both answer the uniform ``NotFound`` on add. Visibility mirrors
-    the catalogue: a product whose variants are all inactive is not shown
-    to shoppers there, so it is neither addable nor listed here (a legacy
-    variant-less product stays visible, as in the catalogue).
-    """
+    # Unknown and delisted products answer the same 404. Visibility mirrors the
+    # catalogue (all variants inactive means hidden; variant-less stays visible),
+    # and a delisted row is kept so its owner can still remove it.
 
     serializer_class = WishlistItemSerializer
     permission_classes = [IsAuthenticated]
@@ -275,23 +306,11 @@ class _SelfServiceAccountView(APIView):
 
 
 class AccountEraseView(_SelfServiceAccountView):
-    """POST /api/v1/account/account/erase/ — tombstone the CALLER in place.
+    # The subject is only ever request.user. The TOTP row goes in the same
+    # transaction (a secret must not outlive the identity); the service is shared
+    # with staff tooling, so this surface owns that extra delete.
 
-    ``IsAuthenticated`` plus ``request.user`` is the whole authorization
-    boundary: ``user``/``id`` fields in the body are ignored, and no query
-    parameter can redirect the operation. ``auth``-throttled at the project
-    default of 10/min (``THROTTLE_AUTH_RATE``), like the other account routes.
-
-    Responses: 200 when erased; 409 when the caller is already erased; 400 when
-    the service refuses the reason as identity-bearing. Both refusals carry the
-    same constant, non-identifying body.
-
-    The device row is deleted inside the same transaction as the service call:
-    a TOTP secret is a credential and must not outlive the erased identity. The
-    service is shared with staff tooling and is intentionally unchanged, so the
-    request surface owns this extra deletion.
-    """
-
+    @api_docs.erase
     @extend_schema(
         request=inline_serializer(
             name="AccountEraseRequest",
@@ -320,6 +339,7 @@ class AccountEraseView(_SelfServiceAccountView):
                     reason=_erasure_reason(request),
                 )
                 TOTPDevice.objects.filter(user_id=request.user.pk).delete()
+                RecoveryCode.objects.filter(user_id=request.user.pk).delete()
         except AccountAlreadyErased:
             return Response(
                 {"error": _ERASURE_REFUSED}, status=status.HTTP_409_CONFLICT
@@ -399,16 +419,10 @@ def _export_order(order):
 
 
 class AccountExportView(_SelfServiceAccountView):
-    """GET /api/v1/account/account/export/ — the CALLER's own data only.
+    # Orders are read through the reverse relation so accounts gains no import of
+    # orders. The projection carries no secrets, staff flags or other users' rows.
 
-    ``request.user`` scopes every query (profile, addresses, orders); no path
-    or query value can select another account's rows. The projection carries
-    no password hash, TOTP secret, token, staff flag or group membership, and
-    no other user's rows. ``auth``-throttled at 10/min like the rest of the
-    account API. Orders are read through the reverse relation, so this module
-    gains no accounts-to-orders import edge.
-    """
-
+    @api_docs.export
     @extend_schema(
         responses={
             200: {
@@ -581,14 +595,8 @@ class AccountExportView(_SelfServiceAccountView):
         )
 
 
+@extend_schema_view(post=api_docs.login)
 class LoginView(TokenObtainPairView):
-    """JWT login behind the 'auth' throttle scope — the STAFF door.
-
-    Uses the MFA-aware serializer, keeps the refresh token out of the JSON body
-    and in an HttpOnly cookie, and audits both successful and rejected attempts;
-    throttling bounds credential stuffing.
-    """
-
     # Public: a login door cannot require the credential it issues.
     permission_classes = [AllowAny]
     throttle_scope = "auth"
@@ -605,35 +613,35 @@ class LoginView(TokenObtainPairView):
         try:
             response = super().post(request, *args, **kwargs)
         except (AuthenticationFailed, DRFValidationError, PermissionDenied) as exc:
-            # Enrollment follows a proven password; only genuine failures feed
-            # the backoff bucket. The refusal is still audited below.
-            details = exc.detail if isinstance(exc, DRFValidationError) else {}
-            if not (
-                isinstance(details, dict)
-                and details.get("totp") == [MFA_ENROLLMENT_REQUIRED]
+            # These follow a proven password; only genuine failures feed the
+            # backoff bucket. The refusal is still audited below.
+            details = getattr(exc, "detail", None)
+            if isinstance(details, dict):
+                details = details.get("totp")
+            if details not in (
+                [MFA_ENROLLMENT_REQUIRED],
+                [MFA_RESET_REQUIRED],
+                MFA_RESET_REQUIRED,
             ):
                 backoff.record_failure(username)
             self._record_login(request, succeeded=False)
             raise
         backoff.record_success(username)
-        self._record_login(request, succeeded=True)
+        user = self._serializer.user
+        self._record_login(request, succeeded=True, user=user)
         # The guest basket follows the signed-in account; none mints nothing.
-        user = self._logged_in_user(request)
-        if user is not None:
-            cart = merge_session_cart_into_user_cart(request, user)
-            if cart is not None:
-                response.data["cart_id"] = cart.pk
+        cart = merge_session_cart_into_user_cart(request, user)
+        if cart is not None:
+            response.data["cart_id"] = cart.pk
         return _set_refresh_cookie(response)
 
-    @staticmethod
-    def _logged_in_user(request):
-        # The username lookup is safe: the serializer already validated that exact name.
-        payload = request.data if isinstance(request.data, dict) else {}
-        username = str(payload.get("username", "") or "")
-        return User.objects.filter(username=username).first()
+    def get_serializer(self, *args, **kwargs):
+        # Kept for the user it authenticated.
+        self._serializer = super().get_serializer(*args, **kwargs)
+        return self._serializer
 
     @staticmethod
-    def _record_login(request, succeeded):
+    def _record_login(request, succeeded, user=None):
         # request.data may be a non-dict JSON body.
         payload = request.data if isinstance(request.data, dict) else {}
         username = str(payload.get("username", "") or "")
@@ -641,19 +649,15 @@ class LoginView(TokenObtainPairView):
             AuditEvent.EventType.AUTH_LOGIN
             if succeeded
             else AuditEvent.EventType.AUTH_LOGIN_FAILED,
-            actor=User.objects.filter(username=username).first(),
+            actor=user or User.objects.filter(username=username).first(),
             detail={"username": username},
         )
 
 
+@extend_schema_view(post=api_docs.storefront_login)
 class StorefrontLoginView(LoginView):
-    """POST /api/v1/account/storefront/login/ — the CUSTOMER door.
-
-    Inherited wholesale from LoginView, so the throttle, audit trail and HttpOnly
-    refresh cookie are the same code; only the serializer differs — no ``totp``
-    field, and privileged accounts are refused rather than authenticated without
-    the factor.
-    """
+    # Same throttle, audit and cookie code as LoginView; only the serializer
+    # differs.
 
     # Public: same credential-free customer door.
     permission_classes = [AllowAny]
@@ -783,14 +787,10 @@ def _record_throttled_refusal(request, view):
         logger.exception("Throttled auth refusal audit write failed")
 
 
+@extend_schema_view(post=api_docs.refresh)
 class RefreshView(TokenRefreshView):
-    """JWT refresh behind the 'auth' throttle scope.
-
-    The refresh token is read from the HttpOnly cookie (a body token still works
-    while the dual-accept window is open), rotation runs in one transaction under
-    the presented token's row lock, and a rejected refresh sweeps the cookie so a
-    dead token cannot pin the browser into retrying it.
-    """
+    # Rotation runs under the presented token's row lock, and a rejected refresh
+    # sweeps the cookie so a dead token cannot pin the browser into retrying it.
 
     # Public: a caller whose access token expired has no credential to present.
     permission_classes = [AllowAny]
@@ -824,17 +824,10 @@ class RefreshView(TokenRefreshView):
 
 
 class LogoutView(APIView):
-    """Secure logout: blacklist the presented refresh token.
-
-    POST /api/v1/account/logout/ with a valid access token blacklists the refresh
-    token and clears its HttpOnly cookie, so a stolen token can no longer mint
-    access tokens. The cookie is the browser source; an explicit body token works
-    for non-browser clients. Authentication is required and 'auth'-throttled.
-    """
-
     permission_classes = [IsAuthenticated]
     throttle_scope = "auth"
 
+    @api_docs.logout
     @extend_schema(
         request=inline_serializer(
             name="LogoutRequest",
@@ -881,14 +874,6 @@ class LogoutView(APIView):
             )
         token.blacklist()
         return _clear_refresh_cookie(Response({"message": "Logged out."}))
-
-
-def _blacklist_user_refresh_tokens(user):
-    """Blacklist all outstanding refresh tokens for user so pre-change sessions
-    cannot mint access tokens. Caller runs this in the same transaction.
-    """
-    for outstanding in OutstandingToken.objects.filter(user=user):
-        BlacklistedToken.objects.get_or_create(token=outstanding)
 
 
 def _encoded_user_id(user):
@@ -993,6 +978,7 @@ class _UsernameProbeHardThrottle(SimpleRateThrottle):
         }
 
 
+@api_docs.register
 @extend_schema(
     request=RegisterSerializer,
     responses={
@@ -1023,12 +1009,7 @@ class _UsernameProbeHardThrottle(SimpleRateThrottle):
 @permission_classes([AllowAny])
 @throttle_scope("register")
 def register(request):
-    """POST /api/v1/account/register/ — the access gate.
-
-    Throttled on its own ``register`` scope and gated by the signed-challenge
-    hook when configured. The response carries no numeric ``user.id``: an
-    auto-incrementing id in an anonymous response leaks sign-up ordering.
-    """
+    # No numeric user id in the response: it would leak sign-up ordering.
     _enforce_access_challenge(request)
 
     serializer = RegisterSerializer(data=request.data)
@@ -1071,6 +1052,7 @@ def register(request):
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@api_docs.username_available
 @extend_schema(
     parameters=[
         OpenApiParameter(
@@ -1105,15 +1087,8 @@ def register(request):
 @throttle_scope("username-probe")
 @throttle_classes([ScopedRateThrottle, _UsernameProbeHardThrottle])
 def username_available(request):
-    """The username probe behind a server-issued challenge. task: T-20261119-008
-
-    The route stays public because the caller has no account yet, but only a
-    fresh, unspent token earns the truthful boolean. The message and keys stay
-    constant on both outcomes, so the body differs in that value only. A
-    missing, foreign, stale or replayed token is refused identically, and an
-    unset secret fails closed. The 'username-probe' scope (5/min) plus a hard
-    3/min layer bound volume while issuance lives outside this service.
-    """
+    # Public because the caller has no account yet, so only a fresh, unspent
+    # challenge earns an answer; unset secret fails closed. Refusals are identical.
     _enforce_probe_challenge(request)
     username = request.query_params.get("username", "").strip()
 
@@ -1128,6 +1103,7 @@ def username_available(request):
 
 
 # Token-carrying account mutations use the 'auth' budget; token entropy bounds them.
+@api_docs.verify_email
 @extend_schema(
     request=_UID_TOKEN_REQUEST,
     responses={200: _MESSAGE_RESPONSE, 400: ERROR_ENVELOPE_REF},
@@ -1140,28 +1116,17 @@ def verify_email(request):
     # Non-object JSON bodies route to the invalid-link 400, never a 500.
     payload = request.data if isinstance(request.data, dict) else {}
     user = _get_user(payload.get("uid"))
-    token = payload.get("token", "")
-    if user is None or not email_verification_token_generator.check_token(user, token):
+    if user is None or not activate_by_link(user, payload.get("token", "")):
         return Response(
             {"error": "This verification link is invalid or expired."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if not user.is_active:
-        # Activation and audit row commit together; re-verifying an active
-        # account is a no-op.
-        with transaction.atomic():
-            user.is_active = True
-            user.save(update_fields=["is_active"])
-            AuditEvent.record(
-                AuditEvent.EventType.AUTH_EMAIL_VERIFIED,
-                actor=user,
-                detail={"username": user.username},
-            )
     return Response({"message": "Email verified. You can now log in."})
 
 
 # Recovery endpoints send mail, so the tighter 'recovery' scope bounds mail-bomb volume.
+@api_docs.resend_verification
 @extend_schema(
     request=_EMAIL_REQUEST,
     responses={
@@ -1176,7 +1141,7 @@ def verify_email(request):
 def resend_verification(request):
     payload = request.data if isinstance(request.data, dict) else {}
     email = payload.get("email", "").strip()
-    user = User.objects.filter(email__iexact=email, is_active=False).first()
+    user = awaiting_verification().filter(email__iexact=email).first()
     if user:
         try:
             _send_verification_email(user)
@@ -1192,6 +1157,7 @@ def resend_verification(request):
     )
 
 
+@api_docs.forgot_username
 @extend_schema(
     request=_EMAIL_REQUEST,
     responses={
@@ -1225,6 +1191,7 @@ def forgot_username(request):
     )
 
 
+@api_docs.request_password_reset
 @extend_schema(
     request=_EMAIL_REQUEST,
     responses={
@@ -1268,6 +1235,7 @@ def request_password_reset(request):
     )
 
 
+@api_docs.reset_password
 @extend_schema(
     request=inline_serializer(
         name="ResetPasswordRequest",
@@ -1288,7 +1256,11 @@ def reset_password(request):
     user = _get_user(payload.get("uid"))
     token = payload.get("token", "")
     password = payload.get("password", "")
-    if user is None or not password_reset_token_generator.check_token(user, token):
+    if (
+        user is None
+        or not user.is_active
+        or not password_reset_token_generator.check_token(user, token)
+    ):
         return Response(
             {"error": "This password-reset link is invalid or expired."},
             status=status.HTTP_400_BAD_REQUEST,
@@ -1305,7 +1277,7 @@ def reset_password(request):
         user.save(update_fields=["password"])
         # Blacklist all sessions in the same transaction so old sessions cannot
         # outlive new credentials.
-        _blacklist_user_refresh_tokens(user)
+        blacklist_user_refresh_tokens(user)
         AuditEvent.record(
             AuditEvent.EventType.AUTH_PASSWORD_RESET,
             actor=user,
@@ -1319,19 +1291,22 @@ def reset_password(request):
     return Response({"message": "Password reset successfully. You can now log in."})
 
 
-# TOTP enrollment for MFA-required roles: routes are gated and 'auth'-throttled;
+# TOTP enrollment and self-service: routes are gated and 'auth'-throttled;
 # secrets leave the server only in the setup response and are never logged.
 
 
-class IsMfaRequired(BasePermission):
-    """Enrollment gate using the same requires_mfa predicate as the login doors.
+class CanManageMfa(BasePermission):
+    """Staff, plus anyone who still holds a device and so is asked for it.
     Denials raise PermissionDenied so guests get uniform 403, not 401.
     """
 
-    message = "Multi-factor authentication management requires a role subject to MFA."
+    message = "Multi-factor authentication is for staff accounts."
 
     def has_permission(self, request, view):
-        if requires_mfa(request.user):
+        user = request.user
+        if may_enroll_mfa(user) or (
+            user.is_authenticated and TOTPDevice.is_on_for(user)
+        ):
             return True
         raise PermissionDenied(self.message)
 
@@ -1343,15 +1318,15 @@ def _body_value(request, key):
 
 
 # A staff admin who can reset that account's password could otherwise attach a
-# device they control (#109); an authenticated superuser session keeps the normal path.
+# device they control; an authenticated superuser session keeps the normal path.
 MFA_SUPERUSER_BOOTSTRAP_REFUSED = (
     "Superuser accounts cannot be enrolled with a password alone."
 )
 
 
 def _authorize_enrollment(request):
-    """Shared setup/confirm gate: MFA-required JWT caller, or credential
-    bootstrap while no device is active. Returns (user, error_response)."""
+    """Shared setup/confirm gate: eligible JWT caller, or username and
+    password while no device is active. Returns (user, error_response)."""
     user = request.user
     if not user.is_authenticated:
         payload = request.data if isinstance(request.data, dict) else {}
@@ -1379,13 +1354,7 @@ def _authorize_enrollment(request):
         # that also bounds TOTP guessing.
         if TOTPDevice.active_for(user) is not None:
             # Credentials alone must never reach an account with an active device.
-            return None, Response(
-                {
-                    "error": "A device is already enrolled. Sign in and use "
-                    "the authenticated setup path."
-                },
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            return None, _refusal(mfa_enrollment.ALREADY_ENROLLED)
         if user.is_superuser:
             # Gate before any device row is touched: no secret or pending device
             # for the trust anchor.
@@ -1393,68 +1362,109 @@ def _authorize_enrollment(request):
                 {"error": MFA_SUPERUSER_BOOTSTRAP_REFUSED},
                 status=status.HTTP_403_FORBIDDEN,
             )
-    if not requires_mfa(user):
+    if not may_enroll_mfa(user):
         return None, Response(
-            {"error": IsMfaRequired.message},
+            {"error": CanManageMfa.message},
             status=status.HTTP_403_FORBIDDEN,
         )
     return user, None
 
 
-def _consume_code(device, code):
-    """Verify code against device and persist the replay watermark; return the
-    matched counter, or None when wrong/expired/replayed (nothing written).
-    """
-    counter = totp.verify_code(
-        device.secret,
-        code,
-        at_time=totp.now(),
-        last_used_counter=device.last_used_counter,
-    )
-    if counter is None or not device.advance_watermark(counter):
+def _refusal(message):
+    return Response({"error": message}, status=status.HTTP_403_FORBIDDEN)
+
+
+def _enrollment_refusal(refused):
+    # Fixed text per type: nothing read off an exception reaches the client.
+    if isinstance(refused, mfa_enrollment.CodeRefused):
+        return Response(
+            {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+        )
+    if isinstance(refused, mfa_enrollment.TokenRefused):
+        return _refusal(mfa_enrollment.TOKEN_REFUSED)
+    return _refusal(mfa_enrollment.ALREADY_ENROLLED)
+
+
+def _session_generation(request):
+    # Set only on tokens issued after this session passed the factor.
+    claims = request.auth if request.user.is_authenticated else None
+    return claims.get("mfa_generation") if hasattr(claims, "get") else None
+
+
+def _app_code_refusal(code):
+    """A recovery code is not a guess at the app code, so it must not count."""
+    if code is None or not RecoveryCode.looks_like(code):
         return None
-    return counter
+    return Response({"code": [MFA_APP_CODE_NEEDED]}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _keep_signed_in(request, user):
+    """Call before the factor changes, and the result on the response after it.
+
+    The change ends every sign-in; this carries the caller's own one over.
+    Both calls belong in the transaction that makes the change.
+    """
+    # A password reset either committed before the checks below or waits for us.
+    lock_user(user)
+    own_session = request.session.get(SESSION_KEY) == str(user.pk)
+    try:
+        raw = request.COOKIES.get(settings.JWT_REFRESH_COOKIE_NAME)
+        claimed = RefreshToken(raw)[jwt_api_settings.USER_ID_CLAIM] if raw else None
+    except (TokenError, KeyError):
+        claimed = None
+    own_refresh = str(claimed) == str(user.pk)
+
+    def carry(response):
+        if own_session:
+            request.session[GENERATION_SESSION_KEY] = FactorGeneration.of(user)
+        if own_refresh:
+            token = MFATokenObtainPairSerializer.get_token(user)
+            response.data["refresh"] = str(token)
+            _set_refresh_cookie(response)
+        return response
+
+    return carry
+
+
+def _no_active_device(user):
+    """The refusal for an action that needs a working authenticator."""
+    message = "Multi-factor authentication is not enabled."
+    if TOTPDevice.is_on_for(user):
+        way = (
+            "Finish setup, or ask an administrator to reset it."
+            if may_enroll_mfa(user)
+            else "Ask an administrator to reset it."
+        )
+        message = f"Two-factor is still on: a replacement is unfinished. {way}"
+    return Response({"code": [message]}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class MFAStatusView(APIView):
-    """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
+    # Never returns the secret.
 
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     # URLConf wiring guard requires a scope; 'auth' matches sibling MFA endpoints.
     throttle_scope = "auth"
 
-    @extend_schema(responses={200: _ENABLED_RESPONSE, 403: ERROR_ENVELOPE_REF})
+    @api_docs.mfa_status
+    @extend_schema(responses={200: _STATUS_RESPONSE, 403: ERROR_ENVELOPE_REF})
     def get(self, request):
-        return Response({"enabled": TOTPDevice.active_for(request.user) is not None})
+        device = TOTPDevice.objects.filter(user=request.user).first()
+        on = device is not None and device.is_on
+        return Response(
+            {"enabled": on, "replacement_unfinished": on and not device.is_active}
+        )
 
 
 class MFASetupView(APIView):
-    """Mint a fresh secret, otpauth URI and scannable QR in one response.
+    """Start enrolling an authenticator. The secret is returned only here.
 
-    Returns the base32 secret, the otpauth:// URI for the user's
-    authenticator app, and (SPEC-20-9) a scannable QR of that same URI so
-    nobody has to transcribe a secret by hand. All three ride ONE response:
-    the secret leaves the server exactly once, so a separate QR endpoint
-    would have to re-disclose it. The QR is presentation only — every
-    decision about the factor still reads the secret and the URI, never the
-    picture. Two deliberate trust paths:
+    Send username, password and the enrollment token an administrator issued,
+    or a signed-in session with a current `code` to replace a device.
 
-    - JWT session (MFA-required account): steady-state path. Re-enrolling
-      while a device is enabled must also re-prove the second factor with
-      ``code`` — a session thief who could re-enroll freely would own the new
-      secret.
-    - Credential bootstrap (anonymous): the rollout path that keeps
-      blocked-at-login enforcement reachable. An MFA-required account with
-      no active device can never obtain a JWT (login demands the factor it
-      does not have yet), so setup additionally accepts username+password
-      — exactly the first-factor-enrollment window every mainstream
-      authenticator flow grants a password-proven identity. Once a device
-      is active this path closes: credentials alone never touch an
-      enrolled account (that is the whole point of the factor), and the
-      'auth' throttle bounds the credential attempts.
-
-    The fresh row starts unconfirmed and disabled; nothing changes until a
-    valid confirm.
+    Replacing turns the old device off and ends other refresh tokens at once. A
+    refresh cookie sent with the request is replaced: to get the secret again,
+    call token/refresh, then this endpoint without a `code`.
     """
 
     # Public: unconfirmed device holds no JWT; _authorize_enrollment is the
@@ -1462,20 +1472,21 @@ class MFASetupView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @api_docs.mfa_setup
     @extend_schema(
         request=inline_serializer(
             name="MfaSetupRequest",
             fields={
                 "username": serializers.CharField(
-                    required=False,
-                    help_text="Credential-bootstrap path only (anonymous, no "
-                    "active device).",
+                    required=False, help_text="Only when not signed in."
                 ),
                 "password": serializers.CharField(required=False),
+                "enrollment_token": serializers.CharField(
+                    required=False, help_text="Required to enroll a first device."
+                ),
                 "code": serializers.CharField(
                     required=False,
-                    help_text="TOTP code, required only to re-enroll while a "
-                    "device is already enabled.",
+                    help_text="TOTP or recovery code, to replace an enabled device.",
                 ),
             },
         ),
@@ -1483,7 +1494,10 @@ class MFASetupView(APIView):
             200: inline_serializer(
                 name="MfaSetupResponse",
                 fields={
-                    "secret": serializers.CharField(),
+                    "secret": serializers.CharField(
+                        help_text="New on every call. If the reply sets a new "
+                        "refresh cookie, keep it: the old one stops working."
+                    ),
                     "otpauth_uri": serializers.CharField(),
                     "qr_data_uri": serializers.CharField(),
                 },
@@ -1501,46 +1515,39 @@ class MFASetupView(APIView):
         if (
             current is not None
             and current.enabled
-            and _consume_code(current, _body_value(request, "code")) is None
+            and current.consume_code(_body_value(request, "code"), allow_recovery=True)
+            is None
         ):
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        with transaction.atomic():
-            # get_or_create retries IntegrityError; setup always mints a fresh secret.
-            device, _ = TOTPDevice.objects.get_or_create(user=user)
-            device.secret = totp.generate_secret()
-            device.enabled = False
-            device.confirmed_at = None
-            device.last_used_counter = None
-            # A rotated secret is a new factor, so prior trust lapses.
-            device.trusted_until = None
-            device.save(
-                update_fields=[
-                    "secret",
-                    "enabled",
-                    "confirmed_at",
-                    "last_used_counter",
-                    "trusted_until",
-                ]
-            )
-        uri = totp.otpauth_uri(device.secret, user.username)
-        return Response(
-            {
-                "secret": device.secret,
-                "otpauth_uri": uri,
-                "qr_data_uri": qr.qr_data_uri(uri),
-            }
-        )
+        replacing = current is not None and current.enabled
+        try:
+            with transaction.atomic():
+                carry = _keep_signed_in(request, user) if replacing else None
+                device = mfa_enrollment.begin_enrollment(
+                    user,
+                    current,
+                    _body_value(request, "enrollment_token"),
+                    _session_generation(request),
+                )
+                uri = totp.otpauth_uri(device.secret, user.username)
+                response = Response(
+                    {
+                        "secret": device.secret,
+                        "otpauth_uri": uri,
+                        "qr_data_uri": qr.qr_data_uri(uri),
+                    }
+                )
+                return carry(response) if carry else response
+        except mfa_enrollment.Refused as refused:
+            return _enrollment_refusal(refused)
 
 
 class MFAConfirmView(APIView):
-    """POST /api/v1/account/mfa/confirm/ {code} — verify and enable the device.
+    """Finish enrolling with a code from the new device.
 
-    Shares the setup view's dual trust path: a bootstrapped user still holds no
-    JWT, so confirm accepts the same credential proof while no device is active.
-    Only a pending device can be confirmed, so the code flips enabled for exactly
-    the secret just enrolled.
+    Returns recovery codes, shown only here; each replaces one TOTP code.
     """
 
     # Public: a pending device cannot hold a JWT yet, so enrollment proof is
@@ -1548,21 +1555,40 @@ class MFAConfirmView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @api_docs.mfa_confirm
     @extend_schema(
         request=inline_serializer(
             name="MfaConfirmRequest",
             fields={
                 "username": serializers.CharField(
-                    required=False,
-                    help_text="Credential-bootstrap path only (anonymous, no "
-                    "active device).",
+                    required=False, help_text="Only when not signed in."
                 ),
                 "password": serializers.CharField(required=False),
-                "code": serializers.CharField(),
+                "enrollment_token": serializers.CharField(
+                    required=False, help_text="Required when not signed in."
+                ),
+                "code": serializers.CharField(
+                    help_text="From the new authenticator. After 5 wrong codes "
+                    "in a row, every code is refused for 15 minutes. After a "
+                    "409, wait for a new code."
+                ),
             },
         ),
         responses={
-            200: _ENABLED_RESPONSE,
+            200: inline_serializer(
+                name="MfaConfirmResponse",
+                fields={
+                    "enabled": serializers.BooleanField(
+                        help_text="If the reply sets a new refresh cookie, keep it."
+                    ),
+                    "recovery_codes": serializers.ListField(
+                        child=serializers.CharField(),
+                        help_text="Shown only here; each works once. From signed "
+                        "out, replacing a lost phone takes two: one to sign in, one "
+                        "for setup.",
+                    ),
+                },
+            ),
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
@@ -1572,6 +1598,11 @@ class MFAConfirmView(APIView):
         user, error = _authorize_enrollment(request)
         if error is not None:
             return error
+        token_required = not request.user.is_authenticated
+        token = _body_value(request, "enrollment_token")
+        # Checked before the code, so a caller without it cannot spend attempts.
+        if token_required and not MFAEnrollmentToken.is_live(user, token):
+            return _refusal(mfa_enrollment.TOKEN_REFUSED)
         device = TOTPDevice.objects.filter(
             user=user, enabled=False, confirmed_at__isnull=True
         ).first()
@@ -1580,42 +1611,43 @@ class MFAConfirmView(APIView):
                 {"code": ["No pending MFA enrollment. Request a setup first."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        counter = totp.verify_code(
-            device.secret,
-            _body_value(request, "code"),
-            at_time=totp.now(),
-            last_used_counter=device.last_used_counter,
-        )
-        if counter is None:
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        with transaction.atomic():
-            if not device.advance_watermark(counter):
-                return Response(
-                    {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+        try:
+            # One transaction: a reset cannot slip between the change and the
+            # reissued sign-in, and be outlived by it.
+            with transaction.atomic():
+                carry = _keep_signed_in(request, user)
+                codes = mfa_enrollment.finish_enrollment(
+                    user, device, token, token_required
                 )
-            device.confirmed_at = timezone.now()
-            device.enabled = True
-            device.save(update_fields=["confirmed_at", "enabled", "last_used_counter"])
-        return Response({"enabled": True})
+                return carry(Response({"enabled": True, "recovery_codes": codes}))
+        except mfa_enrollment.Refused as refused:
+            return _enrollment_refusal(refused)
 
 
 class MFADisableView(APIView):
-    """POST /api/v1/account/mfa/disable/ {code} — turn MFA off.
+    # A code is required so a stolen session or password cannot strip the factor.
+    # The row survives as enrollment history.
 
-    Disabling requires a valid code from the enabled device, so a stolen session
-    or password alone cannot strip the factor. The row survives (enrollment
-    history) but the secret is dead for verification; re-enrollment mints a new one.
-    """
-
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
+    @api_docs.mfa_disable
     @extend_schema(
         request=inline_serializer(
             name="MfaCodeRequest",
-            fields={"code": serializers.CharField()},
+            fields={
+                "code": serializers.CharField(
+                    help_text="A current code from the authenticator app. After "
+                    "a 409, retry with a new code."
+                )
+            },
         ),
         responses={
             200: _ENABLED_RESPONSE,
@@ -1628,41 +1660,77 @@ class MFADisableView(APIView):
             user=request.user, enabled=True, confirmed_at__isnull=False
         ).first()
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        if _consume_code(device, _body_value(request, "code")) is None:
+            return _no_active_device(request.user)
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        with transaction.atomic():
-            device.enabled = False
-            # Disabled factor has nothing to trust, so clear the trusted TTL.
-            device.trusted_until = None
-            device.save(update_fields=["enabled", "trusted_until"])
-        return Response({"enabled": False})
+        try:
+            with transaction.atomic():
+                carry = _keep_signed_in(request, request.user)
+                mfa_enrollment.disable_device(request.user, device)
+                return carry(Response({"enabled": False}))
+        except mfa_enrollment.Refused as refused:
+            return _enrollment_refusal(refused)
+
+
+class MFARecoveryCodesView(APIView):
+    """Replace your recovery codes; the old ones stop working.
+
+    Needs a current TOTP code. The new codes are returned only here.
+    """
+
+    permission_classes = [CanManageMfa]
+    throttle_scope = "auth"
+
+    @api_docs.mfa_recovery_codes
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaRecoveryCodesRequest",
+            fields={"code": serializers.CharField()},
+        ),
+        responses={
+            200: inline_serializer(
+                name="MfaRecoveryCodesResponse",
+                fields={
+                    "recovery_codes": serializers.ListField(
+                        child=serializers.CharField()
+                    )
+                },
+            ),
+            400: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
+    def post(self, request):
+        device = TOTPDevice.active_for(request.user)
+        if device is None:
+            return _no_active_device(request.user)
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
+            return Response(
+                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+            )
+        try:
+            codes = mfa_enrollment.regenerate_recovery_codes(request.user, device)
+        except mfa_enrollment.Refused as refused:
+            return _enrollment_refusal(refused)
+        return Response({"recovery_codes": codes})
 
 
 class MFATrustDeviceView(APIView):
-    """POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
+    # A fresh code is required so a stolen session cannot convert itself into days
+    # of challenge-free logins.
 
-    SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
-    never reached implicitly — the MFA-required user asks for it, from a
-    session that already holds a JWT (which itself required the factor), and
-    this call re-proves the factor with a FRESH code. That second proof is
-    deliberate: a stolen session must not be able to convert itself into
-    thirty days of challenge-free logins, and the fresh code goes through
-    the same replay-guarded ``_consume_code`` as every other code, so
-    granting trust spends a one-time code exactly once.
-
-    Gated and throttled exactly like its siblings (IsMfaRequired, 'auth'),
-    and it can only ever write to the caller's own device row.
-    """
-
-    permission_classes = [IsMfaRequired]
+    permission_classes = [CanManageMfa]
     throttle_scope = "auth"
 
+    @api_docs.mfa_trust
     @extend_schema(
         request=inline_serializer(
             name="MfaTrustRequest",
@@ -1682,18 +1750,23 @@ class MFATrustDeviceView(APIView):
         },
     )
     def post(self, request):
+        generation = FactorGeneration.of(request.user)
         device = TOTPDevice.active_for(request.user)
         if device is None:
-            return Response(
-                {"code": ["Multi-factor authentication is not enabled."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        if _consume_code(device, _body_value(request, "code")) is None:
+            return _no_active_device(request.user)
+        code = _body_value(request, "code")
+        if refusal := _app_code_refusal(code):
+            return refusal
+        if device.consume_code(code) is None:
             return Response(
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
-        with transaction.atomic():
-            deadline = mfa_trust.grant_trust(device)
+        try:
+            with transaction.atomic():
+                _, live = mfa_enrollment.lock_live_device(request.user, device)
+                deadline = mfa_trust.grant_trust(live)
+        except mfa_enrollment.Refused as refused:
+            return _enrollment_refusal(refused)
         response = Response(
             {
                 "trusted": True,
@@ -1701,4 +1774,4 @@ class MFATrustDeviceView(APIView):
                 "trust_days": settings.MFA_TRUST_DAYS,
             }
         )
-        return mfa_trust.bind_trust_cookie(response, request.user, device)
+        return mfa_trust.bind_trust_cookie(response, request.user, live, generation)

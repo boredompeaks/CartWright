@@ -13,7 +13,10 @@ from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from accounts.api_key_auth import accepts_api_key
+from accounts.models import ApiKey
 from common.audit import log_api_action
+from common.idempotency import IDEMPOTENCY_PARAMETER, idempotent_write
 from common.models import AuditEvent
 from common.permissions import (
     HasOrdersCancel,
@@ -22,6 +25,7 @@ from common.permissions import (
     user_has_capability,
 )
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from orders import api_docs
 
 # A cancelled checkout releases its holds in the same transaction.
 from products.models import StockReservation
@@ -51,6 +55,7 @@ from ..state import (
 
 # Same page-number envelope and page-size cap as the customer history.
 from .order import HISTORY_PAGE_SIZE_QUERY_PARAM, _history_page_size
+from .order_filters import OrderFilters, filter_orders, refuse_unknown
 
 _ORDER_PAGE = inline_serializer(
     name="AdminOrderPage",
@@ -71,6 +76,16 @@ _ORDER_TRANSITION = inline_serializer(
         "status": enum_ref_field("OrderStatusEnum"),
     },
 )
+_FULFIL_REQUEST = inline_serializer(
+    name="AdminOrderFulfillRequest",
+    fields={
+        "to_status": enum_ref_field(
+            "OrderStatusEnum",
+            required=False,
+            help_text=api_docs.TO_STATUS_HELP,
+        )
+    },
+)
 _PAGE_PARAMS = [
     OpenApiParameter(
         name="page", type=int, location=OpenApiParameter.QUERY, required=False
@@ -85,16 +100,25 @@ _PAGE_PARAMS = [
 ]
 
 
+@api_docs.admin_order_list
 @extend_schema(
-    parameters=_PAGE_PARAMS,
-    responses={200: _ORDER_PAGE, 401: ERROR_ENVELOPE_REF, 403: ERROR_ENVELOPE_REF},
+    parameters=[OrderFilters, *_PAGE_PARAMS],
+    responses={
+        200: _ORDER_PAGE,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+    },
 )
 @api_view(["GET"])
+@accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
-    """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
-    is the gate, so the queryset is unscoped unlike the customer list."""
-    orders = with_order_read_relations(Order.objects).order_by("-created_at", "-id")
+    refuse_unknown(request.query_params, "page", HISTORY_PAGE_SIZE_QUERY_PARAM)
+    # Unscoped on purpose: orders.read is the gate.
+    orders = filter_orders(
+        with_order_read_relations(Order.objects), request.query_params
+    ).order_by("-created_at", "-id")
 
     paginator = Paginator(
         orders,
@@ -115,6 +139,7 @@ def admin_order_list(request):
     )
 
 
+@api_docs.admin_order_detail
 @extend_schema(
     responses={
         200: OrderSerializer,
@@ -124,17 +149,20 @@ def admin_order_list(request):
     },
 )
 @api_view(["GET"])
+@accepts_api_key("orders.read")
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
-    """GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
-    customer detail there is no ownership scoping, so an unknown id is a
-    plain uniform 404."""
     try:
         order = with_order_read_relations(Order.objects).get(id=order_id)
     except Order.DoesNotExist:
         return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
 
     return Response(OrderSerializer(order).data)
+
+
+def _cancel_bookings(order):
+    for shipment in order.shipments.all():
+        shipping_lifecycle.cancel_shipment_booking(shipment)
 
 
 def _may_fulfil(user, order):
@@ -148,10 +176,27 @@ def _may_fulfil(user, order):
     )
 
 
+def _requested_status(request):
+    """``(to_status, error)``; None when a caller that may omit it did."""
+    body = request.data if isinstance(request.data, dict) else {}
+    if "to_status" not in body:
+        if isinstance(request.auth, ApiKey):
+            return None, "to_status is required"
+        return None, None
+    to_status = body["to_status"]
+    # An explicit null is refused, not read as "advance anyway".
+    if not isinstance(to_status, str) or not to_status:
+        return None, "to_status must be an order status"
+    return to_status, None
+
+
+@api_docs.admin_fulfil
 @extend_schema(
-    request=None,
+    request=_FULFIL_REQUEST,
+    parameters=[IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
+        400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
         404: ERROR_ENVELOPE_REF,
@@ -159,12 +204,17 @@ def _may_fulfil(user, order):
     },
 )
 @api_view(["POST"])
+@accepts_api_key("orders.fulfill")
 @permission_classes([HasOrdersFulfill])
+@idempotent_write
 def admin_order_fulfill(request, order_id):
-    """POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
-    lock, so concurrent calls cannot skip a step; deliberately not idempotent.
-    Callers holding only ``orders.fulfill`` are scoped to the fulfilment
-    queue, and an out-of-queue order gets the same 404 as an unknown id."""
+    # to_status is checked under the row lock, so a repeat is refused instead of
+    # taking the next step. A caller holding only orders.fulfill gets the unknown
+    # id's 404 for an order outside the fulfilment queue.
+    to_status, invalid = _requested_status(request)
+    if invalid:
+        return Response({"error": invalid}, status=status.HTTP_400_BAD_REQUEST)
+
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)
@@ -185,6 +235,17 @@ def admin_order_fulfill(request, order_id):
                 {
                     "error": f"Order cannot be fulfilled from status '{order.status}'",
                     "allowed": allowed,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if to_status is not None and to_status != target:
+            return Response(
+                {
+                    "error": f"Order cannot move to '{to_status}': it is "
+                    f"'{order.status}' and its next step is '{target}'",
+                    "status": order.status,
+                    "next_status": target,
                 },
                 status=status.HTTP_409_CONFLICT,
             )
@@ -258,10 +319,13 @@ def admin_order_fulfill(request, order_id):
     )
 
 
+@api_docs.admin_cancel
 @extend_schema(
     request=None,
+    parameters=[IDEMPOTENCY_PARAMETER],
     responses={
         200: _ORDER_TRANSITION,
+        400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
         404: ERROR_ENVELOPE_REF,
@@ -269,12 +333,12 @@ def admin_order_fulfill(request, order_id):
     },
 )
 @api_view(["POST"])
+@accepts_api_key("orders.cancel")
 @permission_classes([HasOrdersCancel])
+@idempotent_write
 def admin_order_cancel(request, order_id):
-    """POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only
-    ``pending`` carries a cancel edge, so a paid order's money returns through
-    the refund seam instead. Idempotent: a re-cancel is a no-op 200 with no
-    second audit row, and ``cancelled_at`` is written once."""
+    # Only unpaid orders cancel; paid money returns through the refund seam. A
+    # re-cancel writes no second audit row.
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)
@@ -324,6 +388,16 @@ def admin_order_cancel(request, order_id):
                     f"'{order.payment_status}' is held against order "
                     f"'{order.status}'. Issue a refund instead "
                     f"(POST /api/v1/admin/orders/<id>/refund/).",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if order.payment_status == "cod_collected":
+            return Response(
+                {
+                    "error": "Order cannot be cancelled: cash on delivery is "
+                    "already recorded for it. Keep the order and return any "
+                    "money to the customer directly.",
                 },
                 status=status.HTTP_409_CONFLICT,
             )
@@ -392,12 +466,10 @@ def admin_order_cancel(request, order_id):
         )
 
     if cod_unpaid_confirmed:
-        # Best-effort carrier cancellation after commit (the helper logs
-        # its own failures; a carrier refusal never un-cancels the order).
-        # The COD outcome hook also refuses to settle a cancelled order,
-        # so a parcel that still delivers cannot collect.
-        for shipment in order.shipments.all():
-            shipping_lifecycle.cancel_shipment_booking(shipment)
+        # Best-effort: a carrier refusal never un-cancels, and a cancelled COD
+        # order cannot collect. Runs after the outermost commit, which for a
+        # keyed call is the idempotency transaction, so no lock waits on it.
+        transaction.on_commit(lambda: _cancel_bookings(order), robust=True)
 
     return Response(
         {

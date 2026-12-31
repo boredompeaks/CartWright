@@ -284,8 +284,17 @@ class VariantBackfillMigrationTests(TransactionTestCase):
     # Live-model reads while the DB sits at a historical state must defer
     # weight_grams (added by products/0023, after the backfill state),
     # restock_cycle (products/0024, #241), the catalogue aggregates
-    # (products/0026, #354) and the tax keys (products/0029): a plain get()
-    # would SELECT a column the historical schema does not have.
+    # (products/0026, #354), the tax keys (products/0029) and the cutover
+    # image columns (products/0030/0032): a plain get() would SELECT a column
+    # the historical schema does not have.
+    _LIVE_VARIANT_DEFER = (
+        "weight_grams",
+        "tax_code",
+        "hsn_code",
+        "image",
+        "legacy_image",
+    )
+
     def _live_product(self, **lookup):
         from django.db.models import Prefetch
 
@@ -302,17 +311,27 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             .prefetch_related(
                 Prefetch(
                     "variants",
-                    queryset=LiveVariant.objects.defer(
-                        "weight_grams", "tax_code", "hsn_code"
-                    ),
+                    queryset=LiveVariant.objects.defer(*self._LIVE_VARIANT_DEFER),
                 )
             )
             .get(**lookup)
         )
 
+    @staticmethod
+    def _legacy_display(target, slug):
+        apps = MigrationExecutor(connection).loader.project_state([target]).apps
+        product_model = apps.get_model("products", "products")
+        row = product_model.objects.get(slug=slug)
+        return (f"{row.price:.2f}", row.stock, row.stock > 0)
+
     def _displayed(self, slug):
-        data = ProductSerializer(self._live_product(slug=slug)).data
-        return (data["price"], data["stock"], data["in_stock"])
+        # The getters alone: the full payload reads tables this state lacks.
+        serializer, product = ProductSerializer(), self._live_product(slug=slug)
+        return (
+            serializer.get_price(product),
+            serializer.get_stock(product),
+            serializer.get_in_stock(product),
+        )
 
     def _sole(self, slug):
         variants = list(self._live_product(slug=slug).variants.all())
@@ -333,7 +352,7 @@ class VariantBackfillMigrationTests(TransactionTestCase):
                 LiveVariant.objects.filter(product_id__in=zero_ids).count(), 0
             )
             pre = {
-                slug: self._displayed(slug)
+                slug: self._legacy_display(PRE_BACKFILL, slug)
                 for slug in ("legacy-aura", "dormant-aura", "collision-aura")
             }
             self.assertEqual(pre["legacy-aura"], ("499.00", 7, True))
@@ -409,6 +428,11 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             )
             self.assertEqual(LiveVariant.objects.count(), 11)
 
+            # The live serializer reads the head schema (0032 included), so
+            # migrate to head before reading the displayed payload; the
+            # migration rows created at 0019 stay the same.
+            self._migrate(self._leaves())
+
             # Displayed price (min active variant) / stock (sum) identical.
             post = {
                 slug: self._displayed(slug)
@@ -420,7 +444,6 @@ class VariantBackfillMigrationTests(TransactionTestCase):
 
             # The inactive product gains its variant but stays hidden.
             # The API reads live models, so run it at head schema.
-            self._migrate(self._leaves())
             client = APIClient()
             self.assertEqual(
                 client.get("/api/v1/store/products/legacy-aura/").status_code, 200
@@ -700,9 +723,9 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertEqual(result.get("a"), "ok")
             names = [
                 v.name
-                for v in LiveVariant.objects.defer(
-                    "weight_grams", "tax_code", "hsn_code"
-                ).filter(product_id=ids["legacy"])
+                for v in LiveVariant.objects.defer(*self._LIVE_VARIANT_DEFER).filter(
+                    product_id=ids["legacy"]
+                )
             ]
             self.assertEqual(names, ["Staff"])
             self.assertEqual(self._sole("dormant-aura").name, "Default")
@@ -876,9 +899,9 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertEqual(result.get("m"), "ok")
             for product in (low, high):
                 variants = list(
-                    LiveVariant.objects.defer(
-                        "weight_grams", "tax_code", "hsn_code"
-                    ).filter(product_id=product.pk)
+                    LiveVariant.objects.defer(*self._LIVE_VARIANT_DEFER).filter(
+                        product_id=product.pk
+                    )
                 )
                 self.assertEqual(len(variants), 1, "Default exactly once")
                 self.assertEqual(variants[0].name, "Default")
@@ -987,9 +1010,9 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             # staff commits, the deferred pass sees it, no second Default.
             self.assertEqual(result.get("s"), "ok")
             variants = list(
-                LiveVariant.objects.defer(
-                    "weight_grams", "tax_code", "hsn_code"
-                ).filter(product_id=product.pk)
+                LiveVariant.objects.defer(*self._LIVE_VARIANT_DEFER).filter(
+                    product_id=product.pk
+                )
             )
             self.assertEqual(len(variants), 1, "exactly one variant survives")
             self.assertEqual(variants[0].price, Decimal("9.00"))

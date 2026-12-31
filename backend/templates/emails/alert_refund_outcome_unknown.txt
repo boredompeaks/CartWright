@@ -1,0 +1,15 @@
+The gateway never confirmed {{ count }} refund(s), so the money may or may not
+have moved. Each order refuses other refunds until this is resolved. The store
+settles by itself only an attempt the gateway has since notified it about, and
+these are still unresolved.
+
+{% for row in rows %}- order {{ row.order }}: refund {{ row.refund }}, amount {{ row.amount }}
+{% endfor %}{% if more %}- and {{ more }} more
+{% endif %}
+For an API refund, send the same request again with the same Idempotency-Key.
+Otherwise, or if that cannot be done, run for all of them:
+
+  manage.py reconcile_refund_attempts
+
+What that command cannot decide is recorded by hand: see
+backend/docs/held-payments.md, "Recording a refund by hand".

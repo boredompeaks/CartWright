@@ -57,13 +57,10 @@ from django.utils import timezone
 
 from accounts.models import TOTPDevice
 from common import totp
-from orders.models import Coupon, Order, OrderItem
+from orders.checkout.writer import ORDER_NUMBER_ATTEMPTS, generate_order_number
+from orders.models import Coupon, CreditNote, Invoice, Order, OrderItem
 from orders.state import fulfilment_for_status, payment_for_status
-from orders.views.checkout import (
-    ORDER_NUMBER_ATTEMPTS,
-    _generate_order_number,
-)
-from products.models import Product
+from products.models import Product, ProductVariant
 from shipping.models import (
     Shipment,
     ShippingMethod,
@@ -476,10 +473,18 @@ def _seed_products():
             defaults={
                 "name": row["name"],
                 "description": row["description"],
-                "price": row["price"],
-                "size": row["size"],
-                "stock": row["stock"],
                 "category": row["category"],
+                "is_active": True,
+            },
+        )
+        ProductVariant.objects.update_or_create(
+            product=product,
+            name="Default",
+            defaults={
+                "price": row["price"],
+                "stock": row["stock"],
+                "size_value": row["size"],
+                "size_unit": "ml",
                 "is_active": True,
             },
         )
@@ -549,7 +554,7 @@ def _ensure_order_number(order):
     if order.order_number:
         return
     for _ in range(ORDER_NUMBER_ATTEMPTS):
-        order.order_number = _generate_order_number()
+        order.order_number = generate_order_number()
         try:
             with transaction.atomic():
                 order.save(update_fields=["order_number"])
@@ -565,8 +570,9 @@ def _seed_orders(user, product_by_slug, method_by_code, rows=TEST_ORDERS):
     seeded = {}
     for row in rows:
         product = product_by_slug[row["item_slug"]]
+        variant = product.variants.get(name="Default")
         quantity = row["item_quantity"]
-        merchandise_total = product.price * quantity
+        merchandise_total = variant.price * quantity
         # payment/fulfilment dimensions come from the machine's own mapping, so
         # a "confirmed" order carries the captured payment the shipped
         # precondition requires and a "delivered" one is fulfilled -- a seed row
@@ -597,10 +603,11 @@ def _seed_orders(user, product_by_slug, method_by_code, rows=TEST_ORDERS):
             order=order,
             product=product,
             defaults={
+                "variant": variant,
                 "product_name": product.name,
                 "variant_name": product.name,
                 "sku": "",
-                "price": product.price,
+                "price": variant.price,
                 "quantity": quantity,
                 "subtotal": merchandise_total,
                 "currency": "INR",
@@ -678,10 +685,14 @@ def clean():
         Shipment.objects.filter(
             tracking_number__in=[row["tracking_number"] for row in shipment_rows]
         ).delete()
-        Order.objects.filter(
+        orders = Order.objects.filter(
             user__username=SUPERADMIN_USERNAME,
             idempotency_key__in=[row["idempotency_key"] for row in order_rows],
-        ).delete()
+        )
+        # PROTECT: documents issued during the walk go with their seeded order.
+        CreditNote.objects.filter(invoice__order__in=orders).delete()
+        Invoice.objects.filter(order__in=orders).delete()
+        orders.delete()
         Product.objects.filter(slug__in=[row["slug"] for row in TEST_PRODUCTS]).delete()
         Coupon.objects.filter(code__in=[row["code"] for row in TEST_COUPONS]).delete()
         ShippingRate.objects.filter(
@@ -823,9 +834,11 @@ class Command(BaseCommand):
         )
         write("  products:")
         for product in summary["products"]:
+            variant = product.variants.get(name="Default")
             write(
-                f"    {product.slug}: {product.name}, {product.price} INR, "
-                f"{product.size} ml, stock {product.stock}, {product.category}"
+                f"    {product.slug}: {product.name}, {variant.price} INR, "
+                f"{variant.size_value:.0f} ml, stock {variant.stock}, "
+                f"{product.category}"
             )
         write("  coupons:")
         for coupon in summary["coupons"]:

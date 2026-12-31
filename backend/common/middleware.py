@@ -24,6 +24,7 @@ from common.db_timeouts import (
     sqlstate_of,
     timeouts_for_request,
 )
+from common.redact import redact_api_keys
 
 # Header name read inbound and echoed outbound.
 REQUEST_ID_HEADER = "X-Request-ID"
@@ -57,7 +58,7 @@ def current_request_id(default=""):
 # model label, object_id as str); value = (seen_at, frozenset of normalized
 # covered field names). Deliberately NOT keyed on the request id:
 # X-Request-ID is caller-supplied, so keying dedup on it would let a staff
-# user suppress their own later audit rows by reusing a header (#186/Strix).
+# user suppress their own later audit rows by reusing a header.
 _admin_audit_twins: ContextVar[dict[tuple, tuple] | None] = ContextVar(
     "admin_audit_twins", default=None
 )
@@ -123,7 +124,8 @@ class RequestIDFormatter(logging.Formatter):
 
     def format(self, record):
         record.request_id = current_request_id(default=NO_REQUEST_ID)
-        return super().format(record)
+        # The finished text, so arguments and tracebacks are covered too.
+        return redact_api_keys(super().format(record))
 
 
 class RequestIDMiddleware:

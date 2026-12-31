@@ -1,6 +1,7 @@
 import logging
 import os
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -32,7 +33,9 @@ def validate_image_size(image):
     enforcement point; size is read via seek/tell because upload wrappers do
     not all expose .size.
     """
-    if not image or not image.file:
+    # A stored file passed this when uploaded; reopening it would fail every
+    # later save of a row whose file has gone missing.
+    if not image or getattr(image, "_committed", False) or not image.file:
         return
     handle = image.file
     size = getattr(handle, "size", None)
@@ -140,6 +143,21 @@ def _adjusted_stock(model, label, stock, delta):
     return new_stock
 
 
+def _planned_level(index, product, variant, delta, variants):
+    """``(target, resulting stock)`` of one batch item, or its refusal."""
+    try:
+        _check_ledger_range(product.name, delta)
+        target = _adjustment_target(product.name, variants, variant)
+        if target is None:
+            return None, _adjusted_stock(
+                type(product), product.name, product.stock, delta
+            )
+        label = f"{product.name} ({target.name})"
+        return target, _adjusted_stock(type(target), label, target.stock, delta)
+    except ValueError as error:
+        raise StockAdjustmentRefused(index, str(error)) from None
+
+
 def _stock_crossing(variants, target, stock, delta):
     """1 if the product came back into stock, -1 if it sold out, else 0.
 
@@ -151,7 +169,8 @@ def _stock_crossing(variants, target, stock, delta):
         after = sum(row.stock for row in variants if row.is_active)
         before = after - delta if target.is_active else after
     else:
-        after, before = stock, stock - delta
+        # A variant-less row is not for sale, so it never comes back in stock.
+        return -1 if stock == 0 < stock - delta else 0
     if after > 0 and before <= 0:
         return 1
     if after == 0 and before > 0:
@@ -165,13 +184,17 @@ class Product(models.Model):
     slug = models.SlugField(max_length=100, unique=True, null=True, blank=True)
 
     description = models.TextField()
-    price = models.DecimalField(max_digits=10, decimal_places=2)
-    size = models.PositiveBigIntegerField()
+    # Deprecated frozen columns kept for the order/checkout/inventory
+    # fallback reads. New writes never move them; the stay null/0 defaults.
+    price = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
+    size = models.PositiveBigIntegerField(default=0)
     # Parcel weight (grams); NULL defers to the shipping fallback chain
     # (variant override, then SHIPPING_DEFAULT_WEIGHT_GRAMS).
     weight_grams = models.PositiveIntegerField(null=True, blank=True)
     stock = models.PositiveBigIntegerField(default=0)
-    # Back-in-stock episode counter (#241): bumped on every 0->positive
+    # Back-in-stock episode counter: bumped on every 0->positive
     # sellable crossing; a relist mints no StockMovement to key on, so the
     # episode identity needs this stored column.
     restock_cycle = models.PositiveIntegerField(default=0)
@@ -194,7 +217,7 @@ class Product(models.Model):
         null=True,
         validators=[validate_image_size],
     )
-    # Variant-derived catalogue state (#354). The list/search query used to
+    # Variant-derived catalogue state. The list/search query used to
     # re-aggregate the whole variant table for every page and count; these
     # columns answer the same questions with a product-row read. Kept exact by
     # ProductVariant writes under the product row lock (product before variant).
@@ -211,7 +234,7 @@ class Product(models.Model):
         db_table = "products_products"
         indexes = [
             models.Index(fields=["category"], name="products_category_idx"),
-            # #354: the public catalogue's exact predicate, in page order. The
+            # The public catalogue's exact predicate, in page order. The
             # count is an index-only scan and the page walks the index until
             # LIMIT, instead of sorting every on-sale product.
             models.Index(
@@ -395,7 +418,7 @@ class Product(models.Model):
         # lock — adjust_stock's order (product first; this path locks no
         # variant rows) — so a variant committed mid-save is seen by the
         # guard instead of raced past it. The comparison runs BEFORE the
-        # #241 preservation copy below: a full save of a stale instance
+        # Preservation copy below: a full save of a stale instance
         # must not roll the episode counter or the legacy stock column
         # back (both move only via ledger writers — adjust_stock, F()
         # updates — never via a catalogue save; forms expose neither on
@@ -418,6 +441,35 @@ class Product(models.Model):
                     for name in self._VARIANT_AGGREGATE_FIELDS:
                         setattr(self, name, getattr(persisted, name))
             self._save_with_generated_slug(*args, **kwargs)
+
+    def adopt_image_into_gallery(self):
+        """Give an ``image`` the gallery does not hold its primary row, before
+        the admin writes the gallery back to ``image``. A gallery of pooled
+        variant photos alone does not hold it."""
+        if not self.image:
+            return
+        rows = ProductImage.objects.filter(product=self)
+        if rows.filter(
+            models.Q(is_primary=True) | models.Q(image=self.image.name)
+        ).exists():
+            return
+        ProductImage.objects.create(
+            product=self, image=self.image.name, is_primary=True
+        )
+
+    def mirror_image_into_gallery(self, replaced=""):
+        """After a direct ``image`` write, the primary gallery row follows it;
+        clearing ``image`` drops the row that held ``replaced``."""
+        if not self.image:
+            if replaced:
+                ProductImage.objects.filter(product=self, image=replaced).delete()
+            return
+        primary = ProductImage.objects.filter(product=self, is_primary=True).first()
+        if primary is None:
+            primary = ProductImage(product=self)
+        primary.image = self.image.name
+        primary.is_primary = True
+        primary.save()
 
     def delete(self, *args, **kwargs):
         with transaction.atomic():
@@ -529,6 +581,24 @@ class Product(models.Model):
                 self._rearm_restock_notifications(locked)
             return movement
 
+    @staticmethod
+    def preview_bulk_adjust(items, variants_by_product):
+        """What :meth:`bulk_adjust_stock` would do, under the same refusals."""
+        levels = []
+        for index, (product, variant, delta, _reason, _note) in enumerate(items):
+            variants = variants_by_product.get(product.pk, [])
+            target, resulting = _planned_level(index, product, variant, delta, variants)
+            levels.append(
+                {
+                    "product_id": product.pk,
+                    "variant_id": target.pk if target is not None else None,
+                    "delta": delta,
+                    "current_stock": (target or product).stock,
+                    "resulting_stock": resulting,
+                }
+            )
+        return levels
+
     @classmethod
     def bulk_adjust_stock(cls, user, items, variants_by_product):
         """``adjust_stock`` for many rows, validated in memory and written set-wise.
@@ -545,22 +615,16 @@ class Product(models.Model):
         restocked, sold_out = [], []
         for index, (product, variant, delta, reason, note) in enumerate(items):
             variants = variants_by_product.get(product.pk, [])
-            try:
-                _check_ledger_range(product.name, delta)
-                target = _adjustment_target(product.name, variants, variant)
-                if target is None:
-                    row = product
-                    label = product.name
-                    legacy.append(product)
-                else:
-                    row = target
-                    label = f"{product.name} ({target.name})"
-                    variant_rows.append(target)
-                    if not target.is_active:
-                        inactive_ids.add(product.pk)
-                row.stock = _adjusted_stock(type(row), label, row.stock, delta)
-            except ValueError as error:
-                raise StockAdjustmentRefused(index, str(error)) from None
+            target, resulting = _planned_level(index, product, variant, delta, variants)
+            if target is None:
+                row = product
+                legacy.append(product)
+            else:
+                row = target
+                variant_rows.append(target)
+                if not target.is_active:
+                    inactive_ids.add(product.pk)
+            row.stock = resulting
             movements.append(
                 StockMovement(
                     product=product,
@@ -723,7 +787,6 @@ class Product(models.Model):
             status=StockReservation.Status.ACTIVE,
             expires_at__gt=now,
         )
-        # task: PR174-delta1
         # A retired variant's stock is outside the active sum, so its hold
         # must not narrow it too; NULL holds stay aggregate-attributed.
         holds = holds.filter(
@@ -736,6 +799,46 @@ class Product(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class ProductImage(models.Model):
+    MAX_PER_PRODUCT = 10
+
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="images",
+    )
+    image = models.ImageField(
+        upload_to="products/gallery/",
+        validators=[validate_image_size],
+    )
+    alt_text = models.CharField(max_length=160, blank=True, default="")
+    position = models.PositiveSmallIntegerField(default=0)
+    is_primary = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("position", "id")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product"],
+                condition=models.Q(is_primary=True),
+                name="products_one_primary_image_per_product",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if self.is_primary and self.product_id is not None:
+                siblings = ProductImage.objects.filter(product_id=self.product_id)
+                if self.pk is not None:
+                    siblings = siblings.exclude(pk=self.pk)
+                siblings.update(is_primary=False)
+            super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.product_id}: image {self.pk}"
 
 
 def lock_variants_for_delete(variant_ids):
@@ -863,6 +966,23 @@ class ProductVariant(models.Model):
         related_name="variants",
     )
     name = models.CharField(max_length=100)
+    # Variant photo points into the product's ProductImage pool. The legacy
+    # ImageField column is preserved frozen/deprecated for migration reverse.
+    image = models.ForeignKey(
+        "ProductImage",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="variants",
+    )
+    # Keeps the old column name so pre-cutover code still reads and writes it.
+    legacy_image = models.ImageField(
+        db_column="image",
+        upload_to="products/variants/",
+        blank=True,
+        null=True,
+        validators=[validate_image_size],
+    )
     sku = models.CharField(
         max_length=64,
         unique=True,
@@ -942,10 +1062,33 @@ class ProductVariant(models.Model):
         # transaction may read it right after the write.
         self.product.refresh_variant_aggregates()
 
+    def _validate_image_ownership(self, update_fields):
+        if (
+            self.pk is not None
+            and update_fields is not None
+            and not {"image", "image_id", "product", "product_id"}.intersection(
+                update_fields
+            )
+        ):
+            return
+        if self.image_id is None:
+            return
+        owner_id = (
+            ProductImage.objects.filter(pk=self.image_id)
+            .values_list("product_id", flat=True)
+            .first()
+        )
+        if owner_id is None:
+            raise ValidationError("Variant image does not exist.")
+        if self.product_id is not None and owner_id != self.product_id:
+            raise ValidationError("Variant image must belong to the variant's product.")
+
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        self._validate_image_ownership(list(update_fields) if update_fields else None)
         # Retiring the last stocked variant is a product-wide sellout:
         # re-arm back-in-stock opt-ins like every other sellout path, or a
-        # claimed row strands the next episode (#241 Devin). The parent
+        # claimed row strands the next episode. The parent
         # product row is locked first (adjust_stock's lock order) so two
         # concurrent retirements serialize: the second reads its aggregate
         # after the first commits. Queryset update() bypasses this, as
@@ -954,8 +1097,7 @@ class ProductVariant(models.Model):
         if update_fields is not None:
             # Writing the FK attname directly bypasses the descriptor that
             # would repoint the cached parent; drop the stale cache so the
-            # refresh below targets the product the row is actually on
-            # (#355 F1).
+            # refresh below targets the product the row is actually on.
             for field in self._meta.concrete_fields:
                 if (
                     field.is_relation
@@ -1112,7 +1254,6 @@ class ProductVariant(models.Model):
             status=StockReservation.Status.ACTIVE,
             expires_at__gt=now,
         )
-        # task: PR174-delta1
         # Keys on the active count, the same rule the sale's lock check uses;
         # a retired row never inherits a NULL hold.
         if self.is_active and self.product.variants.filter(is_active=True).count() == 1:
@@ -1131,7 +1272,6 @@ class ProductVariant(models.Model):
         return f"{self.product.name} - {self.name} ({self.sku})"
 
 
-# task: PR355-F4
 # loaddata writes through Model.save_base(raw=True), bypassing save(), so the
 # aggregate maintainer would never run for fixture rows. These two signal
 # receivers are the public hook on that path: pre_save remembers the row's
@@ -1212,7 +1352,7 @@ class StockMovement(models.Model):
         RETURNED = "returned", "Customer return"
         OTHER = "other", "Other"
 
-    # PROTECT (#112): the ledger is the audit trail for every stock change,
+    # PROTECT: the ledger is the audit trail for every stock change,
     # so a product with movements cannot be hard-deleted out from under it —
     # delist (is_active=False) removes it from sale without erasing history.
     product = models.ForeignKey(
@@ -1230,7 +1370,7 @@ class StockMovement(models.Model):
         null=True,
         blank=True,
     )
-    # Relational sale evidence (#66 slice): the sale writer stamps the order
+    # Relational sale evidence: the sale writer stamps the order
     # it sold for; SET_NULL keeps the ledger if an order row is ever removed.
     order = models.ForeignKey(
         "orders.Order",

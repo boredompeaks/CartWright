@@ -107,12 +107,11 @@ export default function LoginForm({
               htmlFor="login-totp"
               className="mb-2 block text-label-sm uppercase text-ink-secondary"
             >
-              Authentication code
+              Authentication or recovery code
             </label>
             <input
               id="login-totp"
               type="text"
-              inputMode="numeric"
               autoComplete="one-time-code"
               value={totp}
               onChange={(e) => setTotp(e.target.value)}

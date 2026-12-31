@@ -309,7 +309,7 @@ class MixedCartShapeTests(ApiTestCase):
         # line for one product must not refuse a variant line for another.
         cart = self._account_cart()
         legacy = self._zero_variant_product()
-        self.assertEqual(legacy.variants.count(), 0)
+        sole = legacy.variants.create(name="Default", price=Decimal("15.00"), stock=3)
         CartItem.objects.create(cart=cart, product=legacy, quantity=2)
         CartItem.objects.create(
             cart=cart, product=self.product, variant=self.variant, quantity=1
@@ -319,7 +319,7 @@ class MixedCartShapeTests(ApiTestCase):
         self.assertEqual(placed.status_code, 201, placed.data)
         order = Order.objects.get(pk=placed.data["id"])
         legacy_item = order.items.get(product=legacy)
-        self.assertIsNone(legacy_item.variant_id)
+        self.assertEqual(legacy_item.variant_id, sole.id)
         self.assertEqual(legacy_item.price, Decimal("15.00"))
         self.assertEqual(legacy_item.sku, "")
         self.assertEqual(legacy_item.quantity, 2)
@@ -336,12 +336,12 @@ class MixedCartShapeTests(ApiTestCase):
         }
         self.assertEqual(
             holds,
-            {(legacy.id, None): 2, (self.product.id, self.variant.id): 1},
+            {(legacy.id, sole.id): 2, (self.product.id, self.variant.id): 1},
         )
         # Checkout mints holds only; on-hand moves at capture.
-        legacy.refresh_from_db()
+        sole.refresh_from_db()
         self.variant.refresh_from_db()
-        self.assertEqual(legacy.stock, 3)
+        self.assertEqual(sole.stock, 3)
         self.assertEqual(self.variant.stock, 10)
 
     def test_cross_product_legacy_ats_still_gates_with_variant_line_present(self):
@@ -350,6 +350,7 @@ class MixedCartShapeTests(ApiTestCase):
         # though the variant line beside it is fully available.
         cart = self._account_cart()
         legacy = self._zero_variant_product()
+        legacy.variants.create(name="Default", price=Decimal("15.00"), stock=3)
         Product.objects.filter(pk=legacy.pk).update(safety_stock=2)
         CartItem.objects.create(cart=cart, product=legacy, quantity=2)
         CartItem.objects.create(
@@ -1243,7 +1244,7 @@ class MutationPinRound2Tests(ApiTestCase):
         self.assertEqual(caught.exception.requested, 1)
         self.assertEqual(caught.exception.available, 0)
 
-    def test_bare_product_checkout_stays_legacy(self):
+    def test_bare_product_checkout_is_refused(self):
         bare = Product.objects.create(
             name="Bare Checkout",
             description="d",
@@ -1258,13 +1259,11 @@ class MutationPinRound2Tests(ApiTestCase):
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=bare, quantity=1)
         placed = self.checkout()
-        self.assertEqual(placed.status_code, 201, placed.data)
-        item = OrderItem.objects.get(order_id=placed.data["id"])
-        self.assertIsNone(item.variant_id)
-        self.assertEqual(item.price, Decimal("10.00"))
+        self.assertEqual(placed.status_code, 400, placed.data)
+        self.assertFalse(OrderItem.objects.exists())
 
     def test_order_lines_distinguish_variants_and_are_order_independent(self):
-        from orders.views.checkout import _order_lines
+        from orders.checkout.replay import _order_lines
 
         a = _line(1, 10, 1)
         b = _line(1, 20, 1)
@@ -1279,7 +1278,7 @@ class MutationPinRound2Tests(ApiTestCase):
         self.assertEqual(_order_lines([d, e]), _order_lines([e, d]))
 
     def test_snapshot_items_fallback_resolves_sole_variant(self):
-        from orders.views.checkout import _snapshot_order_items
+        from orders.checkout.writer import snapshot_order_items
 
         product = self.make_product(name="Fallback Rose", price="10.00", stock=5)
         sole = product.variants.get()
@@ -1296,7 +1295,7 @@ class MutationPinRound2Tests(ApiTestCase):
         )
         cart = Cart.objects.create(user=buyer)
         item = CartItem.objects.create(cart=cart, product=product, quantity=1)
-        _snapshot_order_items(order, [item], {item.id: Decimal("10.00")})
+        snapshot_order_items(order, [item], {item.id: Decimal("10.00")})
         snapped = order.items.get()
         self.assertEqual(snapped.variant_id, sole.id)
 
@@ -1449,18 +1448,33 @@ class MutationPinRound2Tests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
         product = self.make_product(name="Audit Rose", price="499.99", stock=10)
+        before = product.variants.get().price
         res = self.client.patch(
             f"/api/v1/store/products/{product.slug}/",
-            {"price": "511.00"},
+            {"variants": [{"name": "Default", "price": "511.00"}]},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "511.00")
+        after = product.variants.get().price
+        self.assertEqual((before, after), (Decimal("499.99"), Decimal("511.00")))
         event = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.CATALOGUE_UPDATED
         )
+        self.assertEqual(event.actor.username, "staff")
+        self.assertEqual(event.source, AuditEvent.Source.API)
+        self.assertEqual(event.detail["action"], "updated")
+        self.assertEqual(event.detail["object_id"], str(product.pk))
+        self.assertEqual(event.detail["object_repr"], "Audit Rose")
         self.assertEqual(
             event.detail["changes"],
-            [{"field": "price", "before": "499.99", "after": "511.00"}],
+            [
+                {
+                    "field": "variant:Default.price",
+                    "before": "499.99",
+                    "after": "511.00",
+                }
+            ],
         )
 
     def test_staff_price_patch_audit_uses_variant_before_price_when_divergent(self):
@@ -1470,18 +1484,37 @@ class MutationPinRound2Tests(ApiTestCase):
         self.api_login("staff")
         product = self.make_product(name="Audit Divergent", price="499.99", stock=10)
         self.update_variants(product, price=Decimal("450.00"))
+        before = product.variants.get().price
         res = self.client.patch(
             f"/api/v1/store/products/{product.slug}/",
-            {"price": "511.00"},
+            {"variants": [{"name": "Default", "price": "511.00"}]},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "511.00")
+        product.refresh_from_db()
+        variant = product.variants.get()
+        self.assertEqual(
+            (before, variant.price), (Decimal("450.00"), Decimal("511.00"))
+        )
+        # The legacy product column is not the price authority: it stays put.
+        self.assertEqual(product.price, Decimal("499.99"))
         event = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.CATALOGUE_UPDATED
         )
+        self.assertEqual(event.actor.username, "staff")
+        self.assertEqual(event.source, AuditEvent.Source.API)
+        self.assertEqual(event.detail["object_id"], str(product.pk))
+        self.assertEqual(event.detail["object_repr"], "Audit Divergent")
         self.assertEqual(
             event.detail["changes"],
-            [{"field": "price", "before": "450.00", "after": "511.00"}],
+            [
+                {
+                    "field": "variant:Default.price",
+                    "before": "450.00",
+                    "after": "511.00",
+                }
+            ],
         )
 
     def test_staff_price_patch_on_multi_variant_product_is_refused(self):
@@ -1852,7 +1885,7 @@ class DevinFixPinTests(ApiTestCase):
     def test_scan_charges_resolved_variant_not_newly_activated_sibling(self):
         from unittest.mock import patch as mock_patch
 
-        from orders.views import checkout as checkout_views
+        from orders.checkout import cart_lines as checkout_cart_lines
 
         self.make_user("buyer")
         self.api_login("buyer")
@@ -1863,14 +1896,14 @@ class DevinFixPinTests(ApiTestCase):
         self.seed_session_cart([])
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=product, quantity=1)
-        original = checkout_views._public_unit_price
+        original = checkout_cart_lines.public_unit_price
 
         def activating(product_arg, variant=None):
             sibling.is_active = True
             sibling.save(update_fields=["is_active"])
             return original(product_arg, variant)
 
-        with mock_patch.object(checkout_views, "_public_unit_price", activating):
+        with mock_patch.object(checkout_cart_lines, "public_unit_price", activating):
             placed = self.checkout()
         self.assertEqual(placed.status_code, 201, placed.data)
         item = OrderItem.objects.get(order_id=placed.data["id"])
@@ -1949,6 +1982,10 @@ class DevinFixPinTests(ApiTestCase):
         self.assertEqual(variant_a.stock, 5)
 
     def test_put_with_nested_replacement_succeeds_and_audits(self):
+        from django.contrib.admin.models import LogEntry
+
+        from common.models import AuditEvent
+
         self.make_staff()
         self.api_login("staff")
         product = self.make_product(name="Put Replace", price="10.00", stock=3)
@@ -1957,16 +1994,43 @@ class DevinFixPinTests(ApiTestCase):
             {
                 "name": "Put Replace",
                 "description": "d",
-                "price": "12.00",
-                "size": 50,
-                "stock": 3,
                 "category": "Floral",
                 "variants": [{"name": "Default", "price": "12.00", "stock": 3}],
             },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "12.00")
         self.assertEqual(product.variants.get().price, Decimal("12.00"))
+        product.refresh_from_db()
+        # The legacy product columns are inert defaults, never moved by the PUT.
+        self.assertEqual(product.price, Decimal("10.00"))
+        self.assertEqual(product.stock, 3)
+        event = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.CATALOGUE_UPDATED
+        )
+        self.assertEqual(event.actor.username, "staff")
+        self.assertEqual(event.source, AuditEvent.Source.API)
+        self.assertEqual(event.detail["object_id"], str(product.pk))
+        self.assertEqual(
+            event.detail["changes"],
+            [
+                {
+                    "field": "description",
+                    "before": "A fragrance with rose and musk notes.",
+                    "after": "d",
+                },
+                {
+                    "field": "variant:Default.price",
+                    "before": "10.00",
+                    "after": "12.00",
+                },
+            ],
+        )
+        entry = LogEntry.objects.get()
+        self.assertEqual(entry.object_id, str(product.pk))
+        self.assertEqual(entry.action_flag, 2)
+        self.assertEqual(entry.change_message, "Updated via API.")
 
     def test_nested_edit_preserves_cart_line_and_retires_referenced(self):
         self.make_staff()
@@ -2047,7 +2111,7 @@ class DevinFixPinTests(ApiTestCase):
         note.refresh_from_db()
         self.assertEqual(note.notified_at, stamped)
 
-    def test_first_variant_addition_at_same_stock_ledgers_no_phantom(self):
+    def test_first_variant_addition_ledgers_opening_balance(self):
         self.make_staff()
         self.api_login("staff")
         bare = Product.objects.create(
@@ -2065,7 +2129,18 @@ class DevinFixPinTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(bare.variants.get().stock, 10)
-        self.assertEqual(StockMovement.objects.count(), 0)
+        # Under strict variant authority a variant-less product has zero
+        # sellable stock, so adding its first variant at 10 is an opening
+        # restock of +10, not a legacy baseline carried across silently.
+        movement = StockMovement.objects.get(product=bare)
+        self.assertIsNone(movement.variant_id)
+        self.assertEqual(movement.delta, 10)
+        self.assertEqual(movement.stock_after, 10)
+        self.assertEqual(movement.reason, StockMovement.Reason.CORRECTION)
+        self.assertEqual(movement.note, "catalogue variant replacement")
+        bare.refresh_from_db()
+        self.assertEqual(bare.restock_cycle, 1)
+        self.assertEqual(bare.stock, 10)
 
     def test_price_only_nested_patch_omits_stock_without_phantom_movement(self):
         self.make_staff()
@@ -2090,12 +2165,31 @@ class DevinFixPinTests(ApiTestCase):
         self.make_variant(
             product=product, name="Retired", price="99.00", stock=2, is_active=False
         )
-        res = self.client.patch(
+        rejected = self.client.patch(
             f"/api/v1/store/products/{product.slug}/", {"price": "15.00"}, format="json"
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertEqual(
+            rejected.data["details"]["price"],
+            ["This field is not accepted on the product; set it on a variant."],
+        )
+        self.assertEqual(product.variants.get(name="Default").price, Decimal("10.00"))
+        res = self.client.patch(
+            f"/api/v1/store/products/{product.slug}/",
+            {
+                "variants": [
+                    {"name": "Default", "price": "15.00"},
+                    {"name": "Retired"},
+                ]
+            },
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["price"], "15.00")
         self.assertEqual(product.variants.get(name="Default").price, Decimal("15.00"))
+        retired = product.variants.get(name="Retired")
+        self.assertEqual(retired.price, Decimal("99.00"))
+        self.assertIs(retired.is_active, False)
 
     def test_allocated_variant_is_persisted_on_the_line(self):
         product = self.make_product(name="Pack Matrix", price="10.00", stock=6)

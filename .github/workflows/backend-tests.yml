@@ -125,6 +125,7 @@ jobs:
       # No real .env is read; the dummy Razorpay values prove the suite never
       # depends on live credentials.
       DJANGO_DEBUG: "true"
+      DJANGO_ENV: ci
       RAZORPAY_KEY_ID: rzp_test_CI_DUMMY
       RAZORPAY_KEY_SECRET: ci-dummy-secret
       # settings.py falls back to SQLite silently on an unset/unparseable
@@ -546,13 +547,17 @@ jobs:
 
       - name: pre-commit run --all-files
         if: steps.changes.outputs.real == 'true'
+        # The gitleaks hook scans staged changes, of which CI has none; the
+        # required `gitleaks` check covers CI.
+        env:
+          SKIP: gitleaks
         run: pre-commit run --all-files --show-diff-on-failure
 
       # Scoped to common/, orders/state.py and the money-path order modules
       # (#87) - RBAC maps, lifecycle machine, refunds/webhooks/inventory/
       # provider/returns/checkout/payment/views and their order-module
       # neighbours - where a wrong value is a security or money defect;
-      # orders/state.py is also the mutation job's target. orders/admin.py
+      # orders/state.py is also the mutation job's target. orders/admin/
       # stays out (see pyproject.toml override note / PR Risks).
       # Paths are on the command line, not a config `files` setting, so CI and a
       # local run cannot disagree: the config carries the RULES, this line the

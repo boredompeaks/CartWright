@@ -66,7 +66,7 @@ def isolated_env(**overrides):
         if not key.startswith(("ADMISSION_", "MUTMUT_"))
         and key not in ("GUNICORN_THREADS", "MUTANT_UNDER_TEST")
     }
-    env.update({"DJANGO_DEBUG": "true", **overrides})
+    env.update({"DJANGO_DEBUG": "true", "DJANGO_ENV": "local", **overrides})
     return env
 
 
@@ -212,7 +212,9 @@ class CapacityTests(SimpleTestCase):
         self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=None), 12)
         self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=2.0), 2)
         self.assertEqual(detect_cpu_cores(host_cores=2, cgroup_limit=8.0), 2)
-        self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=0.5), 1)
+        self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=0.5), 0.5)
+        self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=1.9), 1.9)
+        self.assertEqual(detect_cpu_cores(host_cores=1, cgroup_limit=1.9), 1)
         self.assertEqual(detect_cpu_cores(host_cores=0, cgroup_limit=None), 1)
 
     def test_cgroup_v2_quota_is_parsed_and_max_falls_through(self):
@@ -1553,6 +1555,46 @@ class SettingsWiringTests(SimpleTestCase):
             text=True,
             timeout=120,
         )
+
+    def test_a_fractional_cpu_quota_is_rounded_only_at_the_slot_counts(self):
+        # quota -> (cores shown, min, initial, max) with a pool of forty threads
+        cases = (
+            ("0.5", "0.5 4 4 8"),
+            ("1.5", "1.5 4 6 24"),
+            ("1.9", "1.9 4 7 30"),
+            ("2.0", "2 4 8 32"),
+            ("5.7", "5.7 5 22 39"),
+        )
+        for quota, expected in cases:
+            with self.subTest(quota=quota):
+                self.assertEqual(self._slots_at_quota(quota), expected)
+
+    def test_an_explicit_initial_limit_still_boots_below_one_cpu(self):
+        self.assertEqual(
+            self._slots_at_quota("0.5", ADMISSION_INITIAL_SLOTS="16"), "0.5 4 16 16"
+        )
+
+    def _slots_at_quota(self, quota, **overrides):
+        env = isolated_env(GUNICORN_THREADS="40", **overrides)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os; os.cpu_count = lambda: 64; "
+                "import common.capacity as c; "
+                f"c.read_cgroup_cpu_limit = lambda: {quota}; "
+                "import config.settings as s; "
+                "print(s.ADMISSION_CPU_CORES, s.ADMISSION_MIN_SLOTS, "
+                "s.ADMISSION_INITIAL_SLOTS, s.ADMISSION_MAX_SLOTS)",
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
 
     def test_one_thread_boot_defaults_admission_off(self):
         # PR364-r4: scripts/gunicorn-web.sh accepts GUNICORN_THREADS=1, and the

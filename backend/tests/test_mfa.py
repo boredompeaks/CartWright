@@ -59,9 +59,8 @@ from rest_framework.throttling import ScopedRateThrottle
 
 from accounts import mfa_trust
 from accounts.admin import ADMIN_LOGIN_THROTTLE_MESSAGE, AdminLoginThrottle
-from accounts.models import TOTPDevice
+from accounts.models import FactorGeneration, TOTPDevice
 from accounts.serializers import StorefrontTokenObtainPairSerializer
-from accounts.views import _consume_code
 from common import permissions as common_permissions
 from common import qr, totp
 from common.models import AuditEvent
@@ -78,7 +77,7 @@ from common.roles import (
     ROLE_SUPPORT,
     STAFF_ROLES,
 )
-from common.testing import TEST_TOTP_SECRET, ApiTestCase
+from common.testing import TEST_TOTP_SECRET, ApiTestCase, allow_enrollment
 
 PASSWORD = "S3cure-Passphrase!"
 
@@ -127,9 +126,14 @@ def make_role_staff(username, role):
 
 
 def trust_marker(user, device):
-    """The signed (user, device) cookie ``mfa_trust.bind_trust_cookie`` sends."""
+    """The signed cookie ``mfa_trust.bind_trust_cookie`` sends."""
     return signing.dumps(
-        {"user": user.pk, "device": device.pk}, salt=mfa_trust.TRUST_SALT
+        {
+            "user": user.pk,
+            "device": device.pk,
+            "generation": FactorGeneration.of(user),
+        },
+        salt=mfa_trust.TRUST_SALT,
     )
 
 
@@ -546,6 +550,7 @@ class MFAEnrollmentTests(ApiTestCase):
 
     def bootstrap_setup(self, username="boss", **extra):
         payload = {"username": username, "password": PASSWORD}
+        payload["enrollment_token"] = allow_enrollment(username)
         payload.update(extra)
         return self.client.post("/api/v1/account/mfa/setup/", payload, format="json")
 
@@ -554,6 +559,7 @@ class MFAEnrollmentTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": username,
+                "enrollment_token": allow_enrollment(username),
                 "password": PASSWORD,
                 "code": totp.hotp(secret, counter),
             },
@@ -674,6 +680,12 @@ class MFAEnrollmentTests(ApiTestCase):
             "/api/v1/account/mfa/setup/", {"code": code_after(device)}, format="json"
         )
         self.assertEqual(first.status_code, 200)
+        # Replacing ended the old sign-in; the refresh cookie carries it over.
+        self.client.credentials()
+        refreshed = self.client.post(
+            "/api/v1/account/token/refresh/", {}, format="json"
+        )
+        self.auth(refreshed.data["access"])
         second = self.client.post("/api/v1/account/mfa/setup/", {}, format="json")
         self.assertEqual(second.status_code, 200)
         self.assertNotEqual(second.data["secret"], first.data["secret"])
@@ -699,6 +711,7 @@ class MFAEnrollmentTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "stranger",
+                "enrollment_token": allow_enrollment("stranger"),
                 "password": PASSWORD,
                 "code": "000000",
             },
@@ -714,7 +727,7 @@ class MFAEnrollmentTests(ApiTestCase):
         self.auth(token)
         res = self.client.get("/api/v1/account/mfa/status/")
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.data, {"enabled": True})
+        self.assertEqual(res.data, {"enabled": True, "replacement_unfinished": False})
 
     def test_device_str_names_the_user_without_secret(self):
         device = enroll_via_model(self.boss)
@@ -779,9 +792,9 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
     surfaces still asked ``is_privileged``, so a finance/support/inventory/
     marketing account blocked at login had no route to the factor blocking
     it. Setup/confirm (the password-proven bootstrap while no device is
-    active) and status/disable/trust (JWT-authenticated) now ask the SAME
-    predicate as the doors: no wider (catalogue and customers stay
-    single-factor) and no narrower (admin/superuser keep their reach).
+    active) and status/disable/trust (JWT-authenticated) reach at least that
+    population. Any active staff may also opt in (tests_mfa_optional);
+    customers may not.
     """
 
     REQUIRED_ROLES = (ROLE_SUPPORT, ROLE_INVENTORY, ROLE_MARKETING, ROLE_FINANCE)
@@ -800,6 +813,7 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
 
     def bootstrap(self, path, username, **extra):
         payload = {"username": username, "password": PASSWORD}
+        payload["enrollment_token"] = allow_enrollment(username)
         payload.update(extra)
         return self.client.post(path, payload, format="json")
 
@@ -840,7 +854,9 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
                     self.assertIsNotNone(token, res.data)
                     res = client.get(self.STATUS)
                     self.assertEqual(res.status_code, 200, res.data)
-                    self.assertEqual(res.data, {"enabled": True})
+                    self.assertEqual(
+                        res.data, {"enabled": True, "replacement_unfinished": False}
+                    )
                     res = client.post(
                         self.TRUST, {"code": code_after(device)}, format="json"
                     )
@@ -858,41 +874,35 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
                     self.assertEqual(res.status_code, 200, res.data)
                     self.assertFalse(res.data["enabled"])
 
-    def test_catalogue_and_customers_cannot_reach_the_enrollment_surfaces(self):
-        # The control population: neither holds a money/PII/stock
-        # capability, so 13b never challenges them at login; enrollment
-        # must not become the wider gate.
+    def test_customers_cannot_reach_the_enrollment_surfaces(self):
         customer = self.make_user("buyer-13c")
-        catalogue = make_role_staff("catalogue-13c", ROLE_CATALOGUE)
         with self.raise_auth_budget():
-            for user in (customer, catalogue):
-                with self.subTest(username=user.username):
-                    res, token = self.api_login(user.username)
-                    self.assertIsNotNone(token, res.data)
-                    for method, path, body in (
-                        ("get", self.STATUS, None),
-                        ("post", self.TRUST, {}),
-                        ("post", self.DISABLE, {}),
-                        ("post", self.SETUP, {}),
-                        ("post", self.CONFIRM, {}),
-                    ):
-                        res = (
-                            getattr(self.client, method)(path)
-                            if body is None
-                            else getattr(self.client, method)(path, body, format="json")
-                        )
-                        self.assertEqual(res.status_code, 403, path)
-                    # The credential bootstrap answers the same gate.
-                    self.auth(None)
-                    self.assertEqual(
-                        self.bootstrap(self.SETUP, user.username).status_code, 403
-                    )
-                    self.assertEqual(
-                        self.bootstrap(
-                            self.CONFIRM, user.username, code="000000"
-                        ).status_code,
-                        403,
-                    )
+            res, token = self.api_login(customer.username)
+            self.assertIsNotNone(token, res.data)
+            for method, path, body in (
+                ("get", self.STATUS, None),
+                ("post", self.TRUST, {}),
+                ("post", self.DISABLE, {}),
+                ("post", self.SETUP, {}),
+                ("post", self.CONFIRM, {}),
+            ):
+                res = (
+                    getattr(self.client, method)(path)
+                    if body is None
+                    else getattr(self.client, method)(path, body, format="json")
+                )
+                self.assertEqual(res.status_code, 403, path)
+            # The credential bootstrap answers the same gate.
+            self.auth(None)
+            self.assertEqual(
+                self.bootstrap(self.SETUP, customer.username).status_code, 403
+            )
+            self.assertEqual(
+                self.bootstrap(
+                    self.CONFIRM, customer.username, code="000000"
+                ).status_code,
+                403,
+            )
 
     def test_admin_and_superuser_keep_their_existing_reach(self):
         # The widening may never narrow: the admin still enrolls and logs in
@@ -1009,7 +1019,11 @@ class MFAEnrollmentReachTests(ApiTestCase):
     def test_enrollment_reach_needs_no_jwt_then_login_works(self):
         res = self.client.post(
             "/api/v1/account/mfa/setup/",
-            {"username": "boss", "password": PASSWORD},
+            {
+                "username": "boss",
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment("boss"),
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
@@ -1023,6 +1037,7 @@ class MFAEnrollmentReachTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "boss",
+                "enrollment_token": allow_enrollment("boss"),
                 "password": PASSWORD,
                 "code": totp.hotp(secret, totp.now() // totp.STEP),
             },
@@ -1078,7 +1093,11 @@ class MFAEnrollmentQrTests(ApiTestCase):
     def bootstrap_setup(self):
         return self.client.post(
             "/api/v1/account/mfa/setup/",
-            {"username": "boss", "password": PASSWORD},
+            {
+                "username": "boss",
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment("boss"),
+            },
             format="json",
         )
 
@@ -1095,6 +1114,7 @@ class MFAEnrollmentQrTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "boss",
+                "enrollment_token": allow_enrollment("boss"),
                 "password": PASSWORD,
                 "code": totp.hotp(first["secret"], totp.now() // totp.STEP),
             },
@@ -1122,6 +1142,7 @@ class MFAEnrollmentQrTests(ApiTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "boss",
+                "enrollment_token": allow_enrollment("boss"),
                 "password": PASSWORD,
                 "code": totp.hotp(secret, totp.now() // totp.STEP),
             },
@@ -1337,13 +1358,18 @@ class MfaTrustDeviceTests(ApiTestCase):
         newbie = make_privileged("newbie")
         res = self.client.post(
             "/api/v1/account/mfa/setup/",
-            {"username": "newbie", "password": PASSWORD},
+            {
+                "username": "newbie",
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment("newbie"),
+            },
             format="json",
         )
         self.client.post(
             "/api/v1/account/mfa/confirm/",
             {
                 "username": "newbie",
+                "enrollment_token": allow_enrollment("newbie"),
                 "password": PASSWORD,
                 "code": totp.hotp(res.data["secret"], totp.now() // totp.STEP),
             },
@@ -1399,16 +1425,34 @@ class MfaTrustDeviceTests(ApiTestCase):
         chief_device.save(update_fields=["trusted_until"])
         self.device.trusted_until = mfa_trust.trust_deadline()
         self.device.save(update_fields=["trusted_until"])
-        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = signing.dumps(
-            {"user": chief.pk, "device": chief_device.pk}, salt=mfa_trust.TRUST_SALT
+        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = trust_marker(
+            chief, chief_device
         )
+        self.challenge(self.login())
+
+    def test_trusting_after_a_new_factor_does_not_revive_an_old_browser(self):
+        self.grant()
+        FactorGeneration.bump(self.boss)
+        # Another browser's grant puts the TTL back on the same device row.
+        self.device.trusted_until = mfa_trust.trust_deadline()
+        self.device.save(update_fields=["trusted_until"])
+        self.challenge(self.login())
+
+    def test_a_factor_replaced_while_trusting_leaves_the_marker_stale(self):
+        real = mfa_trust.grant_trust
+
+        def replaced_meanwhile(device):
+            FactorGeneration.bump(self.boss)
+            return real(device)
+
+        with mock.patch.object(mfa_trust, "grant_trust", replaced_meanwhile):
+            self.grant()
         self.challenge(self.login())
 
     def test_a_marker_for_another_device_row_is_refused(self):
         self.grant()
-        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = signing.dumps(
-            {"user": self.boss.pk, "device": self.device.pk + 999},
-            salt=mfa_trust.TRUST_SALT,
+        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = trust_marker(
+            self.boss, TOTPDevice(pk=self.device.pk + 999)
         )
         self.challenge(self.login())
 
@@ -1416,10 +1460,7 @@ class MfaTrustDeviceTests(ApiTestCase):
         self.grant()
         stale = totp.now() - (settings.MFA_TRUST_DAYS + 1) * mfa_trust.SECONDS_PER_DAY
         with mock.patch.object(signing.time, "time", return_value=stale):
-            cookie = signing.dumps(
-                {"user": self.boss.pk, "device": self.device.pk},
-                salt=mfa_trust.TRUST_SALT,
-            )
+            cookie = trust_marker(self.boss, self.device)
         self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = cookie
         with mock.patch.object(signing.time, "time", return_value=totp.now()):
             self.challenge(self.login())
@@ -1761,8 +1802,8 @@ class AdminMfaTrustDeviceTests(ApiTestCase):
         chief_device.trusted_until = mfa_trust.trust_deadline()
         chief_device.save(update_fields=["trusted_until"])
         self.grant()
-        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = signing.dumps(
-            {"user": chief.pk, "device": chief_device.pk}, salt=mfa_trust.TRUST_SALT
+        self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = trust_marker(
+            chief, chief_device
         )
         self.challenged(self.admin_login())
 
@@ -2065,7 +2106,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
         def consume_from_thread():
             try:
                 fresh = TOTPDevice.objects.get(pk=device.pk)
-                outcome = _consume_code(fresh, code)
+                outcome = fresh.consume_code(code)
                 results.append(outcome)
                 pairs.append((fresh, outcome))
             except Exception as exc:  # surfaced by the assertion below
@@ -2095,7 +2136,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
                 )
             else:
                 stale_pair = [TOTPDevice.objects.get(pk=device.pk) for _ in range(2)]
-                pairs = [(stale, _consume_code(stale, code)) for stale in stale_pair]
+                pairs = [(stale, stale.consume_code(code)) for stale in stale_pair]
                 results = [outcome for _, outcome in pairs]
 
             self.assertEqual(results.count(race_counter), 1, results)
@@ -2107,23 +2148,23 @@ class TOTPConsumeRaceTests(TransactionTestCase):
 
             # Blind probes: replay and wrong code rejected, watermark unmoved.
             fresh = TOTPDevice.objects.get(pk=device.pk)
-            self.assertIsNone(_consume_code(fresh, code))
+            self.assertIsNone(fresh.consume_code(code))
             fresh = TOTPDevice.objects.get(pk=device.pk)
             wrong = totp.hotp(device.secret, race_counter + 5)
-            self.assertIsNone(_consume_code(fresh, wrong))
+            self.assertIsNone(fresh.consume_code(wrong))
             device.refresh_from_db()
             self.assertEqual(device.last_used_counter, race_counter)
 
             # Other device unaffected: its own code still consumes once.
             other_code = totp.hotp(other.secret, race_counter)
             fresh_other = TOTPDevice.objects.get(pk=other.pk)
-            self.assertEqual(_consume_code(fresh_other, other_code), race_counter)
+            self.assertEqual(fresh_other.consume_code(other_code), race_counter)
 
         # Watermark monotonic: the next step's code advances it, never back.
         with mock.patch.object(totp, "now", return_value=at_time + totp.STEP):
             next_code = totp.hotp(device.secret, race_counter + 1)
             fresh = TOTPDevice.objects.get(pk=device.pk)
-            self.assertEqual(_consume_code(fresh, next_code), race_counter + 1)
+            self.assertEqual(fresh.consume_code(next_code), race_counter + 1)
             device.refresh_from_db()
             self.assertEqual(device.last_used_counter, race_counter + 1)
 
@@ -2270,6 +2311,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
                         "/api/v1/account/mfa/confirm/",
                         {
                             "username": user.username,
+                            "enrollment_token": allow_enrollment(user.username),
                             "password": PASSWORD,
                             "code": code,
                         },
@@ -2287,6 +2329,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
                 "/api/v1/account/mfa/confirm/",
                 {
                     "username": user.username,
+                    "enrollment_token": allow_enrollment(user.username),
                     "password": PASSWORD,
                     "code": code,
                 },
@@ -2303,7 +2346,12 @@ class TOTPConsumeRaceTests(TransactionTestCase):
         wrong = totp.hotp(pending2.secret, race_counter + 5)
         res = client.post(
             "/api/v1/account/mfa/confirm/",
-            {"username": user2.username, "password": PASSWORD, "code": wrong},
+            {
+                "username": user2.username,
+                "password": PASSWORD,
+                "enrollment_token": allow_enrollment(user2.username),
+                "code": wrong,
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 400)
@@ -2316,6 +2364,7 @@ class TOTPConsumeRaceTests(TransactionTestCase):
             "/api/v1/account/mfa/confirm/",
             {
                 "username": user2.username,
+                "enrollment_token": allow_enrollment(user2.username),
                 "password": PASSWORD,
                 "code": totp.hotp(pending2.secret, next_counter),
             },

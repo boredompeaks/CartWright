@@ -9,13 +9,13 @@ from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.db import connection, models, transaction
-from django.test import TransactionTestCase, tag
+from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from common.testing import ApiSettings, ApiTestCase
+from orders.checkout.writer import mint_order_reservations
 from orders.models import Order, OrderItem
-from orders.views.checkout import _mint_order_reservations
 from products.models import (
     Product,
     ProductVariant,
@@ -79,6 +79,7 @@ class _Shop:
 
 
 @tag("orders")
+@override_settings(COD_ENABLED=True)
 class CodHoldTests(_Shop, ApiTestCase):
     def setUp(self):
         self._stock_product()
@@ -274,14 +275,14 @@ class CodHoldTests(_Shop, ApiTestCase):
                 order.stock_reservations.update(
                     variant=variant, status=EXPIRED, expires_at=timezone.now()
                 )
-                _mint_order_reservations(order, lines, buyer)
+                mint_order_reservations(order, lines, buyer)
                 hold = order.stock_reservations.get()
                 self.assertEqual(
                     (hold.variant, hold.quantity, hold.status, hold.expires_at),
                     (self.variant, 1, HELD, StockReservation.ORDER_LIFETIME_EXPIRY),
                 )
         order.stock_reservations.all().delete()
-        _mint_order_reservations(order, lines, buyer)
+        mint_order_reservations(order, lines, buyer)
         hold = order.stock_reservations.get()
         self.assertEqual(
             (hold.owner, hold.variant, hold.quantity, hold.expires_at),
@@ -426,6 +427,7 @@ class CodHoldTests(_Shop, ApiTestCase):
 
 @tag("orders")
 @ApiSettings
+@override_settings(COD_ENABLED=True)
 class CodHoldRaceTests(_Shop, TransactionTestCase):
     reset_sequences = True
 

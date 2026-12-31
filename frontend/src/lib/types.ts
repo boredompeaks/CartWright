@@ -14,15 +14,27 @@ export type ProductNotes = {
   base?: OlfactoryNote[];
 };
 
+export type ProductVariant = {
+  id: number;
+  name: string;
+  sku: string;
+  price: string | null;
+  stock: number;
+  is_active: boolean;
+  size_value: string | null;
+  size_unit: string;
+};
+
 export type Product = {
   id: number;
   name: string;
   slug: string;
   description: string;
   /** Decimal string: format for display, never do money math client-side. */
-  price: string;
-  size: number;
+  /** The cheapest active variant; null when none is priced. */
+  price: string | null;
   stock: number;
+  variants: ProductVariant[];
   category: string;
   /** Relative /media/ path or null; resolve with mediaUrl(). */
   image: string | null;
@@ -34,6 +46,8 @@ export type Product = {
 export type CartItem = {
   id: number;
   product: Product;
+  /** Variant id; null on a line added without one. */
+  variant: number | null;
   quantity: number;
   created_at: string;
 };

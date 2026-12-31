@@ -36,6 +36,7 @@ from rest_framework.throttling import SimpleRateThrottle
 from common import notifications
 from common.models import AuditEvent
 from config.openapi import ERROR_ENVELOPE_REF
+from orders import api_docs
 
 from ..access import (
     GUEST_TOKEN_HEADER,
@@ -155,6 +156,7 @@ _CLAIM_REQUEST = inline_serializer(
 )
 
 
+@api_docs.guest_recovery
 @extend_schema(
     request=_RECOVERY_REQUEST,
     auth=[],
@@ -167,8 +169,6 @@ _CLAIM_REQUEST = inline_serializer(
 @throttle_classes([_GuestRecoveryThrottle])
 @throttle_scope("guest_recovery")
 def guest_claim_recovery(request):
-    """POST {email, order_number}: mail a fresh claim code to the order's
-    guest inbox when the pair matches a guest order; answer 200 either way."""
     body = _object_body(request.data)
     email = _canonical_email(body)
     order_number = _order_number(body)
@@ -234,6 +234,7 @@ def guest_claim_recovery(request):
     return _uniform_recovery()
 
 
+@api_docs.guest_claim
 @extend_schema(
     request=_CLAIM_REQUEST,
     auth=[],
@@ -245,11 +246,8 @@ def guest_claim_recovery(request):
 @throttle_classes([_GuestClaimThrottle])
 @throttle_scope("guest_claim")
 def guest_claim(request):
-    """POST {order_number, code}: spend the code and rotate the guest token.
-
-    The new token appears in this response only (the second and last
-    disclosure site beside the minting checkout 201); a replay of the spent
-    code fails without disclosing or rotating anything."""
+    # This and the checkout 201 are the only places a guest token is disclosed; a
+    # replayed code neither discloses nor rotates it.
     body = _object_body(request.data)
     order_number = _order_number(body)
     code = _text(body, "code")
@@ -296,6 +294,7 @@ def guest_claim(request):
     return Response(OrderSerializer(order, context={"include_guest_token": True}).data)
 
 
+@api_docs.guest_claim_account
 @extend_schema(
     request=None,
     parameters=[
@@ -319,14 +318,8 @@ def guest_claim(request):
 # the presented guest token is spent proving ownership of this one order.
 @permission_classes([IsAuthenticated])
 def guest_claim_account(request):
-    """POST guest/claim-account/ with X-Guest-Order-Token: convert the guest
-    order the token names into an order of the caller's account.
-
-    Lookup is by token alone (never by id+user), so every miss - absent or
-    wrong token, already-converted order, another account's order - is the
-    one uniform 404 the guest read answers. Conversion locks only the order
-    row, so no code->order lock inversion against claim/recovery is possible.
-    """
+    # Lookup is by token alone, so every miss is the same 404. Only the order row is
+    # locked, so there is no code->order inversion against claim/recovery.
     token = guest_token(request)
     if not token:
         raise NotFound("Order not found")

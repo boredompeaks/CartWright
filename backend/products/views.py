@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal, InvalidOperation
 from functools import reduce
 from operator import or_
@@ -9,7 +10,6 @@ from django.contrib.postgres.search import TrigramSimilarity
 from django.core.paginator import Paginator
 from django.db import connection, transaction
 from django.db.models import (
-    Case,
     Count,
     Exists,
     F,
@@ -20,7 +20,6 @@ from django.db.models import (
     ProtectedError,
     Q,
     Sum,
-    When,
     prefetch_related_objects,
 )
 from drf_spectacular.utils import (
@@ -31,10 +30,15 @@ from drf_spectacular.utils import (
     inline_serializer,
 )
 from rest_framework import serializers, status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import (
+    api_view,
+    parser_classes,
+    permission_classes,
+)
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
+from accounts.api_key_auth import PUBLIC, accepts_api_key
 from common.audit import (
     log_api_action,
     log_api_actions,
@@ -42,8 +46,15 @@ from common.audit import (
     log_mutation,
     model_field_changes,
 )
+from common.dry_run import (
+    DRY_RUN_PARAMETER,
+    dry_run_requested,
+    supports_dry_run,
+)
+from common.idempotency import IDEMPOTENCY_PARAMETER, idempotent_write
 from common.models import AuditEvent
 from common.money import quantize_money
+from common.parsers import ObjectJSONParser
 from common.permissions import (
     HasInventoryAdjust,
     HasProductsWrite,
@@ -51,11 +62,14 @@ from common.permissions import (
     user_has_capability,
 )
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
+from products import api_docs
 
 from . import lookups  # noqa: F401  (registers __substring)
 from .catalogue import catalogue_get
 from .models import (
+    NON_NEGATIVE_PRICE,
     Product,
+    ProductImage,
     ProductVariant,
     StockAdjustmentRefused,
     StockMovement,
@@ -73,21 +87,17 @@ from .serializers import (
 
 
 # task: T-20261206-001 — the catalogue is the on-sale products with an active
-# variant, plus legacy rows 0016 left without any variant. Those rows keep
-# selling from their product-level price/stock until the V8 cutover; a product
-# that does have variants still needs an active one to stay visible.
-# #354: membership and the variant minimum come from the product columns kept
+# variant, plus variant-less rows, which are listed unpriced and not sold.
+# A product that does have variants needs an active one to stay visible.
+# Membership and the variant minimum come from the product columns kept
 # by ProductVariant writes, never from re-aggregating the variant table here.
 def _catalogue_queryset():
+    # Strict variant authority: the from-price is always the active-variant
+    # minimum; the legacy product column is never a fallback.
     return (
         Product.objects.filter(is_active=True)
         .filter(Q(has_variants=False) | Q(has_active_variants=True))
-        .annotate(
-            from_price=Case(
-                When(has_variants=False, then=F("price")),
-                default=F("variant_min_price"),
-            )
-        )
+        .annotate(from_price=F("variant_min_price"))
     )
 
 
@@ -181,13 +191,13 @@ def _order_by_relevance(queryset, search):
 
 
 def _apply_in_stock(queryset):
-    """``Product.sellable_stock()`` as a query: active-variant stock sum,
-    or the legacy column for a variant-less product. No safety/hold
-    subtraction — that is ``available_to_sell``, a different truth."""
+    """Active-variant stock sum; a variant-less product has no sellable stock.
+    No safety/hold subtraction — that is ``available_to_sell``, a different truth."""
     return queryset.annotate(
-        _sellable=Case(
-            When(has_variants=False, then=F("stock")),
-            default=Sum("variants__stock", filter=Q(variants__is_active=True)),
+        _sellable=Sum(
+            "variants__stock",
+            filter=Q(variants__is_active=True),
+            default=0,
         )
     ).filter(_sellable__gt=0)
 
@@ -216,9 +226,10 @@ def _parse_size(raw):
 
 
 def _apply_size(queryset, size):
+    # Variant size is the only size authority; the legacy Product.size column
+    # is not a catalogue filter input any more.
     return queryset.filter(
-        Q(size=size)
-        | Exists(
+        Exists(
             ProductVariant.objects.filter(
                 product=OuterRef("pk"),
                 is_active=True,
@@ -252,15 +263,14 @@ def _facets_for(queryset):
     bounds = queryset.aggregate(
         min_price=Min("from_price"), max_price=Max("from_price")
     )
-    sizes = set(queryset.values_list("size", flat=True))
     variant_sizes = (
         queryset.filter(variants__is_active=True, variants__size_value__isnull=False)
         .values_list("variants__size_value", flat=True)
         .distinct()
     )
-    sizes.update(
+    sizes = {
         int(value) for value in variant_sizes if value == value.to_integral_value()
-    )
+    }
     return {
         "categories": categories,
         "price_bounds": {
@@ -393,7 +403,11 @@ def _catalogue_payload(request):
         "created_at",
         "-created_at",
     ]
-    price_ordering = {"price": "from_price", "-price": "-from_price"}
+    # Unpriced rows sort last in both directions, on every backend.
+    price_ordering = {
+        "price": F("from_price").asc(nulls_last=True),
+        "-price": F("from_price").desc(nulls_last=True),
+    }
 
     # Facets read the filtered queryset before ordering/pagination.
     facets = _facets_for(products_data) if facets_requested else None
@@ -420,7 +434,11 @@ def _catalogue_payload(request):
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
-            )
+            ),
+            Prefetch(
+                "images",
+                queryset=ProductImage.objects.order_by("position", "id"),
+            ),
         ),
         settings.PRODUCTS_PAGE_SIZE,
     )
@@ -447,6 +465,10 @@ def _catalogue_payload(request):
 
 
 @extend_schema_view(
+    get=api_docs.list_products,
+    post=api_docs.create_product,
+)
+@extend_schema_view(
     get=extend_schema(
         parameters=[
             _qparam(
@@ -470,16 +492,22 @@ def _catalogue_payload(request):
     ),
     post=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             201: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
 )
 @api_view(["GET", "POST"])
+@accepts_api_key(GET=PUBLIC, POST="products.write")
 @permission_classes([HasProductsWriteOrReadOnly])
+# Form bodies cannot carry `variants`, which create requires.
+@parser_classes([ObjectJSONParser])
+@idempotent_write
 def product_list(request):
 
     if request.method == "GET":
@@ -498,14 +526,22 @@ def product_list(request):
                 product = serializer.save()
                 log_api_action(request, product, ADDITION, "Created via API.")
                 # Structured mutation event: real before (None) -> after values
-                # plus the surface the write arrived through.
+                # plus the surface the write arrived through. Variants are
+                # child rows, not product columns: diff them separately.
+                product_data = {
+                    key: value
+                    for key, value in serializer.validated_data.items()
+                    if key != "variants"
+                }
+                changes = list(model_field_changes(product, product_data))
+                changes.extend(_variant_audit_changes({}, product))
                 log_mutation(
                     request,
                     product,
                     AuditEvent.EventType.CATALOGUE_CREATED,
                     "created",
                     AuditEvent.Source.API,
-                    changes=model_field_changes(product, serializer.validated_data),
+                    changes=changes,
                 )
 
             return Response(
@@ -516,6 +552,58 @@ def product_list(request):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+_VARIANT_AUDIT_FIELDS = (
+    "name",
+    "sku",
+    "price",
+    "stock",
+    "size_value",
+    "size_unit",
+    "weight_grams",
+    "is_active",
+    "position",
+)
+
+
+def _variant_snapshot(variant):
+    return {field: getattr(variant, field, None) for field in _VARIANT_AUDIT_FIELDS}
+
+
+def _variant_audit_changes(before_by_name, product):
+    """Field-level audit triples for the product's variants (name-keyed)."""
+    changes = []
+    after_by_name = {}
+    for variant in product.variants.all():
+        key = (variant.name or "").strip().lower()
+        after_by_name[key] = variant
+    for key in sorted(set(before_by_name) | set(after_by_name)):
+        variant = after_by_name.get(key)
+        label = (
+            variant.name
+            if variant is not None
+            else before_by_name[key].get("name", key)
+        )
+        before = before_by_name.get(key) or {}
+        if variant is None:
+            changes.append((f"variant:{label}", "present", "removed"))
+            continue
+        current = _variant_snapshot(variant)
+        if not before:
+            for field in _VARIANT_AUDIT_FIELDS:
+                changes.append((f"variant:{label}.{field}", None, current[field]))
+        else:
+            for field in _VARIANT_AUDIT_FIELDS:
+                if before.get(field) != current[field]:
+                    changes.append(
+                        (
+                            f"variant:{label}.{field}",
+                            before.get(field),
+                            current[field],
+                        )
+                    )
+    return changes
+
+
 def _save_product_update(request, serializer):
     """Apply a validated PUT/PATCH and record what actually changed.
 
@@ -524,37 +612,25 @@ def _save_product_update(request, serializer):
     from this one place so PUT and PATCH cannot drift apart.
     """
     product = serializer.instance
-    before = {name: getattr(product, name, None) for name in serializer.validated_data}
-    # Post-flip a submitted price lands on the sole variant row, not the
-    # frozen legacy column, so its before-value is snapshot from there —
-    # but ONLY on the direct route: when a nested ``variants`` set
-    # replaces the rows, the old sole row may be retired/deleted by the
-    # save, and the audit instead compares the displayed (derived)
-    # price before/after. Reloading a replaced row would 500 the edit.
-    sole_variant = None
-    display_price_before = None
-    if "price" in serializer.validated_data and product.variants.exists():
-        active_variants = product.variants.filter(is_active=True)
-        if "variants" not in serializer.validated_data and active_variants.count() == 1:
-            sole_variant = active_variants.get()
-            before["price"] = sole_variant.price
-        else:
-            display_price_before = ProductSerializer(product).data["price"]
+    product_data = {
+        key: value
+        for key, value in serializer.validated_data.items()
+        if key != "variants"
+    }
+    variant_before = {}
+    if "variants" in serializer.validated_data:
+        variant_before = {
+            (variant.name or "").strip().lower(): _variant_snapshot(variant)
+            for variant in product.variants.all()
+        }
+    before = {name: getattr(product, name, None) for name in product_data}
     product = serializer.save()
     # The detail prefetch predates the write; the response must read the rows
     # this transaction just committed, not the cached pre-write variants.
     product._prefetched_objects_cache = {}
-    changes = model_field_changes(product, serializer.validated_data, before=before)
-    if sole_variant is not None:
-        changes = [triple for triple in changes if triple[0] != "price"]
-        sole_variant.refresh_from_db(fields=["price"])
-        if sole_variant.price != before["price"]:
-            changes.append(("price", before["price"], sole_variant.price))
-    elif display_price_before is not None:
-        changes = [triple for triple in changes if triple[0] != "price"]
-        display_price_after = ProductSerializer(product).data["price"]
-        if display_price_after != display_price_before:
-            changes.append(("price", display_price_before, display_price_after))
+    changes = list(model_field_changes(product, product_data, before=before))
+    if "variants" in serializer.validated_data:
+        changes.extend(_variant_audit_changes(variant_before, product))
     log_api_action(request, product, CHANGE, "Updated via API.")
     log_mutation(
         request,
@@ -568,6 +644,12 @@ def _save_product_update(request, serializer):
 
 
 @extend_schema_view(
+    get=api_docs.retrieve_product,
+    put=api_docs.replace_product,
+    patch=api_docs.update_product,
+    delete=api_docs.delete_product,
+)
+@extend_schema_view(
     get=extend_schema(
         responses={
             200: ProductSerializer,
@@ -576,36 +658,43 @@ def _save_product_update(request, serializer):
     ),
     put=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
     patch=extend_schema(
         request=_ProductWriteSerializer,
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             200: ProductSerializer,
             400: ERROR_ENVELOPE_REF,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
         },
     ),
     delete=extend_schema(
+        parameters=[IDEMPOTENCY_PARAMETER],
         responses={
             204: None,
             401: ERROR_ENVELOPE_REF,
             403: ERROR_ENVELOPE_REF,
             404: ERROR_ENVELOPE_REF,
             409: ERROR_ENVELOPE_REF,
-        }
+        },
     ),
 )
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
+@accepts_api_key(GET=PUBLIC, PUT="products.write", PATCH="products.write")
 @permission_classes([HasProductsWriteOrReadOnly])
+@idempotent_write
 def product_detail(request, slug):
 
     try:
@@ -613,7 +702,11 @@ def product_detail(request, slug):
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
-            )
+            ),
+            Prefetch(
+                "images",
+                queryset=ProductImage.objects.order_by("position", "id"),
+            ),
         ).get(slug=slug)
 
     except Product.DoesNotExist:
@@ -741,25 +834,26 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
 )
 
 
+@api_docs.inventory_adjust
 @extend_schema(
     request=_INVENTORY_ADJUST_REQUEST,
+    parameters=[IDEMPOTENCY_PARAMETER],
     responses={
         201: _INVENTORY_ADJUST_RESPONSE,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
         404: ERROR_ENVELOPE_REF,
     },
 )
 @api_view(["POST"])
+@accepts_api_key("inventory.adjust")
 @permission_classes([HasInventoryAdjust])
+@idempotent_write
 def inventory_adjust(request):
-    """POST /admin/inventory/adjustments: thin REST wrapper over ``adjust_stock``.
-
-    The service owns the contract (atomic + select_for_update, below-zero
-    guard, ledger row); this only maps HTTP onto it, and the movement row is
-    the audit record.
-    """
+    # adjust_stock owns the locking, the below-zero guard and the ledger row, which
+    # is also the audit record.
     body = _object_body(request.data)
 
     product_id = body.get("product_id")
@@ -846,6 +940,10 @@ _BULK_STOCK_ITEM_FIELDS = frozenset(
 )
 
 
+# Neither NUL nor a lone surrogate can be written to a PostgreSQL text column.
+_UNSTORABLE_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
 def _positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -872,24 +970,40 @@ def _bulk_unknown_fields(item, index, allowed):
     return None
 
 
+def _sole_active(variants):
+    return next(row for row in variants if row.is_active)
+
+
+def _bulk_price_preview(prepared, variants_by_product):
+    return [
+        {
+            "product_id": product.pk,
+            "current_price": _money_or_none(
+                _sole_active(variants_by_product[product.pk]).price
+            ),
+            "resulting_price": _money_or_none(price),
+        }
+        for product, price in prepared
+    ]
+
+
+def _dry_run_response(result_key, preview):
+    """The real answer's shape with nothing in it, plus what would change."""
+    return Response({result_key: [], "dry_run": True, "preview": preview})
+
+
 def _apply_bulk_prices(request, prepared, variants_by_product):
-    """Set-wise ``_save_product_update`` for validated, locked price-only items."""
-    products, legacy, repriced, audit_rows = [], [], [], []
-    for serializer in prepared:
-        product = serializer.instance
-        price = serializer.validated_data["price"]
-        variants = variants_by_product.get(product.pk)
-        if variants:
-            target = next(row for row in variants if row.is_active)
-            repriced.append(target)
-        else:
-            target = product
-            legacy.append(product)
+    """Set-wise price update for validated, locked price-only items."""
+    products, repriced, audit_rows = [], [], []
+    for product, price in prepared:
+        target = _sole_active(variants_by_product[product.pk])
+        repriced.append(target)
         changes = [("price", target.price, price)] if target.price != price else []
         target.price = price
         products.append(product)
         audit_rows.append((product, changes))
-    Product.bulk_save_prices(products, legacy)
+    # Signals/slug upkeep for the product rows; no legacy price is written.
+    Product.bulk_save_prices(products, [])
     ProductVariant.objects.bulk_reprice(repriced)
     log_api_actions(request, products, CHANGE, "Updated via API.")
     log_api_mutations(
@@ -897,32 +1011,33 @@ def _apply_bulk_prices(request, prepared, variants_by_product):
     )
     # One fresh read, so the response shows the committed variant rows.
     prefetch_related_objects(products, "variants")
+    # Price only: serializing the whole product would read its gallery too.
+    serializer = ProductSerializer(context={"staff": True})
     return [
-        {
-            "product_id": product.id,
-            "price": ProductSerializer(product, context={"staff": True}).data["price"],
-        }
+        {"product_id": product.id, "price": serializer.get_price(product)}
         for product in products
     ]
 
 
+@api_docs.bulk_price
 @extend_schema(
     request=BulkPriceRequestSerializer,
+    parameters=[IDEMPOTENCY_PARAMETER, DRY_RUN_PARAMETER],
     responses={
         200: BulkPriceResponseSerializer,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
     },
 )
 @api_view(["POST"])
+@accepts_api_key("products.write")
 @permission_classes([HasProductsWrite])
+@idempotent_write
+@supports_dry_run
 def bulk_price(request):
-    """POST /admin/products/bulk-price: all-or-nothing price update.
-
-    Targets are locked and validated as a set and written in bulk; an invalid
-    item refuses the whole batch.
-    """
+    dry_run = dry_run_requested(request)
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
         return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
@@ -971,44 +1086,63 @@ def bulk_price(request):
             .order_by("id")
         ):
             variants_by_product.setdefault(variant.product_id, []).append(variant)
-        context = {"request": request, "locked_variants": variants_by_product}
         prepared = []
         for index, item in enumerate(items):
-            serializer = _ProductWriteSerializer(
-                locked[item["product_id"]],
-                data={"price": item["price"]},
-                partial=True,
-                context=context,
+            product = locked[item["product_id"]]
+            price_field = serializers.DecimalField(
+                max_digits=10,
+                decimal_places=2,
+                validators=[NON_NEGATIVE_PRICE],
             )
-            if not serializer.is_valid():
+            try:
+                price = price_field.run_validation(item["price"])
+            except serializers.ValidationError as error:
                 return Response(
-                    {"error": f"items[{index}].price: {serializer.errors['price'][0]}"},
+                    {"error": f"items[{index}].price: {error.detail[0]}"},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            prepared.append(serializer)
+            rows = variants_by_product.get(product.pk, [])
+            if sum(row.is_active for row in rows) != 1:
+                return Response(
+                    {
+                        "error": (
+                            f"items[{index}].price: Price can only be set directly "
+                            "when the product has exactly one active variant; set "
+                            "variant prices instead."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            prepared.append((product, price))
+        if dry_run:
+            preview = _bulk_price_preview(prepared, variants_by_product)
+            return _dry_run_response("updated", preview)
         updated = _apply_bulk_prices(request, prepared, variants_by_product)
     return Response({"updated": updated}, status=status.HTTP_200_OK)
 
 
+@api_docs.bulk_stock
 @extend_schema(
     request=BulkStockRequestSerializer,
+    parameters=[IDEMPOTENCY_PARAMETER, DRY_RUN_PARAMETER],
     responses={
+        200: BulkStockResponseSerializer,
         201: BulkStockResponseSerializer,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
     },
 )
 @api_view(["POST"])
+@accepts_api_key("inventory.adjust")
 @permission_classes([HasInventoryAdjust])
+@idempotent_write
+@supports_dry_run
 def bulk_stock(request):
-    """POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
-
-    Locks the catalogue aggregate advisory lock, then every selected product row
-    ascending and every variant row ascending; targets and new levels are
-    validated in memory and written in bulk, so a refusal writes nothing and a
-    failure rolls the whole batch back.
-    """
+    # Locks the catalogue aggregate advisory lock, then product rows ascending, then
+    # variant rows ascending; validation is in memory, so a refusal writes nothing.
+    dry_run = dry_run_requested(request)
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
         return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
@@ -1062,6 +1196,15 @@ def bulk_stock(request):
         if not isinstance(note, str):
             return Response(
                 {"error": f"items[{index}].note must be a string"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # Refused here so a preview answers as the write would.
+        if _UNSTORABLE_TEXT.search(note):
+            return Response(
+                {
+                    "error": f"items[{index}].note cannot contain null or "
+                    "surrogate characters"
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
         note_limit = StockMovement._meta.get_field("note").max_length
@@ -1147,15 +1290,21 @@ def bulk_stock(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             targets.add(key)
-            resolved.append((row, products[product_id], variant))
+            resolved.append(
+                (
+                    products[product_id],
+                    variant,
+                    row["delta"],
+                    row["reason"],
+                    row["note"],
+                )
+            )
         try:
+            if dry_run:
+                preview = Product.preview_bulk_adjust(resolved, variants_by_product)
+                return _dry_run_response("adjusted", preview)
             movements = Product.bulk_adjust_stock(
-                request.user,
-                [
-                    (product, variant, row["delta"], row["reason"], row["note"])
-                    for row, product, variant in resolved
-                ],
-                variants_by_product,
+                request.user, resolved, variants_by_product
             )
         except StockAdjustmentRefused as refused:
             return Response(

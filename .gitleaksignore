@@ -12,3 +12,26 @@
 71dc439124a752c49b6ca6f9075004768edbec79:backend/tests/test_notification_refund_return_durable.py:generic-api-key:667
 71dc439124a752c49b6ca6f9075004768edbec79:backend/tests/test_notification_refund_return_durable.py:generic-api-key:750
 71dc439124a752c49b6ca6f9075004768edbec79:backend/tests/test_notification_refund_return_durable.py:generic-api-key:753
+# PR459: a made-up Idempotency-Key in the docs example of e8a05e9c only; head tree clean.
+e8a05e9c26a76928c19b17d874687c8252fb536c:backend/docs/api-keys.md:generic-api-key:95
+# Full-history scan: test dedup_key literals in the squash of #110 (the pins
+# above cover the pre-squash commit only).
+4d6aa1c9b83bb866d5db1fab25d751c92be1aa29:backend/tests/test_notification_refund_return_durable.py:generic-api-key:667
+4d6aa1c9b83bb866d5db1fab25d751c92be1aa29:backend/tests/test_notification_refund_return_durable.py:generic-api-key:750
+4d6aa1c9b83bb866d5db1fab25d751c92be1aa29:backend/tests/test_notification_refund_return_durable.py:generic-api-key:753
+# The self-labelled development fallback for DJANGO_SECRET_KEY, removed from
+# settings long ago. Public in history, so it must never be used anywhere.
+b6e887c03011fd13392d42bbce8983a52c474c51:backend/config/settings.py:cartwright-env-default:51
+a4dda4ca5e2c8b2eafb5afda3ec9f2eac1c02eb2:backend/config/settings.py:cartwright-env-default:51
+84c8fa71164c23f1a955c67cfc71bd324545519f:config/settings.py:cartwright-env-default:29
+74b0fc4c1c4b9d1eff99a4354d90544920db6c0d:config/settings.py:cartwright-env-default:29
+# PR465: an f-string building a scanner test case in d12f6bf7; head is clean.
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:247
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:248
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:249
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:250
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:251
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:cartwright-env-secret:252
+d12f6bf7afe02cc6904e05221cccaf28edd416fd:scripts/tests/test_secret_scan.py:credential-in-url:253
+# A settings-test key id, older than the razorpay-key-id rule.
+6caf9ebdccd0ac584b6563dfb76b3b3793f6a97d:backend/tests/test_secret_keys.py:razorpay-key-id:136

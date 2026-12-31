@@ -17,7 +17,7 @@ from cart.models import Cart, CartItem
 from common.money import to_minor_units
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem
-from products.models import Product, StockMovement, StockReservation
+from products.models import Product, ProductVariant, StockMovement, StockReservation
 
 
 def _captured_payment_fetch(payment_id, timeout=None):
@@ -164,6 +164,7 @@ class ReservationRaceTests(TransactionTestCase):
             stock=1,
             category="Floral",
         )
+        self.product.variants.create(name="Default", price=Decimal("100.00"), stock=1)
         self.clients = {}
         for name in ("alice", "bob"):
             user = User.objects.create_user(
@@ -246,7 +247,7 @@ class ReservationRaceTests(TransactionTestCase):
         self.assertEqual(hold.order_id, order.id)
         self.assertEqual(hold.quantity, 1)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 1)
+        self.assertEqual(self.product.sellable_stock(), 1)
 
         # The refused checkout never became an order, so it cannot reach the
         # payment endpoint; the expiry sweep still returns the winner's unit.
@@ -258,7 +259,7 @@ class ReservationRaceTests(TransactionTestCase):
         self.assertEqual(expired.status, StockReservation.Status.EXPIRED)
         self.product.refresh_from_db()
         self.assertEqual(self.product.available_to_sell(), 1)
-        self.assertEqual(self.product.stock, 1)
+        self.assertEqual(self.product.sellable_stock(), 1)
 
 
 @tag("e2e")
@@ -556,6 +557,7 @@ class CaptureRaceTests(TransactionTestCase):
             stock=2,
             category="Floral",
         )
+        product.variants.create(name="Default", price=Decimal("500.00"), stock=2)
         buyers = [
             self._buyer("capture-race-a", product),
             self._buyer("capture-race-b", product),
@@ -569,7 +571,7 @@ class CaptureRaceTests(TransactionTestCase):
         StockReservation.objects.filter(order_id=buyers[1][1]).update(
             expires_at=timezone.now() - timedelta(seconds=1)
         )
-        Product.objects.filter(pk=product.pk).update(stock=1)
+        ProductVariant.objects.filter(product=product).update(stock=1)
 
         with mock.patch.object(razorpay, "Client") as client_cls:
             gateway = client_cls.return_value
@@ -631,8 +633,7 @@ class CaptureRaceTests(TransactionTestCase):
             0,
         )
 
-        product.refresh_from_db()
-        self.assertEqual(product.stock, 0)
+        self.assertEqual(product.variants.get().stock, 0)
         sale_movements = StockMovement.objects.filter(reason=StockMovement.Reason.SALE)
         self.assertEqual(
             sale_movements.count(),

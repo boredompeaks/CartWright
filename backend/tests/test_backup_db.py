@@ -10,7 +10,7 @@ import unittest
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 from unittest.mock import MagicMock, patch
 
 from django import db
@@ -23,6 +23,7 @@ from ops.management.commands.backup_db import (
     DEFAULT_KEEP,
     PREFIX,
     SIGNATURES,
+    Command,
     backup_name,
     is_own_dump,
     pg_dump_binary,
@@ -908,7 +909,6 @@ class RefusalTests(BackupTestCase):
 class BackupScheduleArtifactTests(SimpleTestCase):
     SCRIPT = "scripts/backup.sh"
     RESTORE_SCRIPT = "scripts/restore-drill.sh"
-    RUNBOOK = "backend/docs/deploy-runbook.md"
     WORKFLOW = ".github/workflows/backend-tests.yml"
     SECRET_NAME = re.compile(r"(?i)(secret|password|passwd|token|ssh_key|api_key)")
 
@@ -969,18 +969,6 @@ class BackupScheduleArtifactTests(SimpleTestCase):
             with self.subTest(trigger="push/pull_request"):
                 self.assertIn(f'"{self.SCRIPT}"', block)
 
-    def test_the_cadence_is_documented_and_the_documented_prerequisite_is_true(self):
-        runbook = self.read(self.RUNBOOK)
-        self.assertIn("scripts/backup.sh", runbook)
-        self.assertIn("crontab", runbook)
-        self.assertIn("pg_dump", runbook)
-        self.assertRegex(runbook, r"(?i)postgresql[- ]client")
-
-    def test_the_manual_pg_dump_workaround_says_it_writes_no_manifest(self):
-        runbook = self.read(self.RUNBOOK)
-        self.assertIn("This route writes no manifest", runbook)
-        self.assertIn("refuses it rather than passing an unverified artifact", runbook)
-
     def test_the_restore_drill_script_is_committed_with_a_usable_shebang(self):
         raw = (REPO_ROOT / self.RESTORE_SCRIPT).read_bytes()
         self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"))
@@ -1015,11 +1003,6 @@ class BackupScheduleArtifactTests(SimpleTestCase):
             with self.subTest(script=script):
                 self.assertIn("lib/release-topology.sh", text)
                 self.assertNotIn("docker inspect cartwright-pg", text)
-
-    def test_the_monthly_schedule_is_documented(self):
-        runbook = self.read(self.RUNBOOK)
-        self.assertIn("scripts/restore-drill.sh", runbook)
-        self.assertRegex(runbook, r"(?m)^30 3 1 \* \* ")
 
 
 @tag("ops")
@@ -1108,6 +1091,43 @@ class BackupScriptExecutionTests(SimpleTestCase):
         self.assertEqual(len(calls), 1, calls)
         self.assertIn("compose -f docker-compose.yml run --rm -T", calls[0])
         self.assertIn("backup_db", calls[0])
+        if os.name != "nt" and os.getuid() != 0:
+            self.assertIn(f"--user {os.getuid()}:{os.getgid()}", calls[0])
+
+    def test_a_linked_backup_directory_is_judged_by_its_target(self):
+        bash = self.bash_executable()
+        if not bash or os.name == "nt":
+            self.skipTest("a POSIX bash is required")
+        workdir = Path(mkdtemp(prefix="backup-link-test-"))
+        self.addCleanup(self._remove_tree, workdir)
+        (workdir / "target").mkdir()
+        (workdir / "link").symlink_to(workdir / "target")
+        # Only root can make a link whose owner differs from its target's, so
+        # `stat` stands in: root for the link, the backup user once followed.
+        (workdir / "stat").write_text(
+            '#!/bin/sh\n[ "$1" = -L ] && echo 1000:1000 || echo 0:0\n',
+            encoding="utf-8",
+        )
+        (workdir / "stat").chmod(0o755)
+
+        completed = subprocess.run(
+            [
+                bash,
+                "-c",
+                '. "$1"; COMPOSE_RUN_ARGS=(); run_as_owner_of "$2"; '
+                'echo "${COMPOSE_RUN_ARGS[*]}"',
+                "bash",
+                str(REPO_ROOT / self.TOPOLOGY_LIB),
+                str(workdir / "link"),
+            ],
+            env={"PATH": f"{workdir}{os.pathsep}{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        (workdir / "link").unlink()
+
+        self.assertEqual(completed.stdout.strip(), "--user 1000:1000", completed.stderr)
 
     def test_the_documented_invocation_hands_the_default_retention_to_the_command(self):
         completed, calls = self.run_the_documented_invocation()
@@ -1454,3 +1474,34 @@ class PgSnapshotStatementTimeoutTests(TransactionTestCase):
         finally:
             with connection.cursor() as cursor:
                 cursor.execute("RESET statement_timeout")
+
+
+class BackupOwnershipTests(SimpleTestCase):
+    def test_dump_and_manifest_are_readable_by_their_owner_only(self):
+        if os.name == "nt":
+            self.skipTest("POSIX file modes")
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        with TemporaryDirectory() as directory:
+
+            def dump(command, alias, config, engine, target):
+                path = target / "cartwright-20260101T000000Z.dump"
+                with open(path, "wb") as handle:
+                    handle.write(b"PGDMP")
+                return path, {"tables": {}, "foreign_keys": []}
+
+            def manifest(command, alias, destination, *rest):
+                path = Path(f"{destination}.manifest.json")
+                path.write_text("{}", encoding="utf-8")
+                return path
+
+            with (
+                patch.object(Command, "_dump", dump),
+                patch.object(Command, "_write_manifest", manifest),
+                patch.object(Command, "_record_success"),
+            ):
+                call_command("backup_db", output_dir=directory, stdout=io.StringIO())
+            modes = sorted(p.stat().st_mode & 0o777 for p in Path(directory).iterdir())
+        self.assertEqual(modes, [0o600, 0o600])
+        restored = os.umask(0o022)
+        self.assertEqual(restored, 0o022)

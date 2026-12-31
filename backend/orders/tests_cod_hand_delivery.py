@@ -14,7 +14,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from common.testing import ApiSettings, ApiTestCase
-from orders import admin as orders_admin
+from orders.admin import OrderAdmin
+from orders.admin.order import bulk_status, model_admin
 from orders.models import Coupon, Order, OrderItem, OrderStatusEvent
 from orders.tests_cod_holds import _Shop
 from products.models import (
@@ -306,16 +307,14 @@ class CodHandDeliveryTests(_Shop, ApiTestCase):
         order = self._shipped()
         self._shipped()
         with patch.object(
-            orders_admin.OrderAdmin,
-            "_locked_orders",
-            wraps=orders_admin.OrderAdmin._locked_orders,
+            OrderAdmin, "_locked_orders", wraps=OrderAdmin._locked_orders
         ) as locked:
             _grid(self.client, order)
         self.assertEqual(list(locked.call_args.args[1]), [order.pk])
 
     def test_a_bulk_action_is_not_treated_as_a_grid_save(self):
         order = self._shipped()
-        with patch.object(orders_admin.OrderAdmin, "_lock_grid_deliveries") as lock:
+        with patch.object(OrderAdmin, "_lock_grid_deliveries") as lock:
             _bulk(self.client, order)
         lock.assert_not_called()
 
@@ -463,7 +462,8 @@ class CodHandDeliveryRaceTests(_Shop, TransactionTestCase):
     def _meet_after_the_first_row(self, *calls):
         """Hold each writer after its first order until the other gets as far."""
         barrier = threading.Barrier(len(calls))
-        real = orders_admin.notify_transition
+        # The bulk action and the grid bind the hook in their own modules.
+        real = bulk_status.notify_transition
         seen = threading.local()
 
         def notify(*args):
@@ -474,7 +474,10 @@ class CodHandDeliveryRaceTests(_Shop, TransactionTestCase):
                 with contextlib.suppress(threading.BrokenBarrierError):
                     barrier.wait(timeout=2)
 
-        with patch.object(orders_admin, "notify_transition", notify):
+        with (
+            patch.object(bulk_status, "notify_transition", notify),
+            patch.object(model_admin, "notify_transition", notify),
+        ):
             self._run(*calls)
 
     def _assert_all_collected(self, count):

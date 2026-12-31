@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import { getGuestToken } from "@/lib/guest-token";
 import { safeExternalUrl } from "@/lib/shipping-api";
 import {
   trackShipments,
@@ -30,19 +31,22 @@ function formatDeliveryDate(iso: string): string {
 }
 
 /**
- * Same endpoint as the public tracker; the session JWT authorises the owner.
+ * Same endpoint as the public tracker; the session JWT or guest token authorises.
  * One block per parcel because split shipments are explicitly modelled, and
  * only customer-facing fields render (`internal_note` stays out). The miss is
  * the backend's uniform 404; a network failure is separate and retryable.
  */
 export default function ShipmentTracking({
   orderNumber,
+  guest = false,
 }: {
   orderNumber: string;
+  guest?: boolean;
 }) {
   const { data, isPending, isError, error } = useQuery({
     queryKey: ["orders", "tracking", orderNumber],
-    queryFn: () => trackShipments(orderNumber),
+    queryFn: () =>
+      trackShipments(orderNumber, guest ? (getGuestToken() ?? "") : undefined),
     retry: false,
   });
 

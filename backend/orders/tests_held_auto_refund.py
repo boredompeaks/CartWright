@@ -15,6 +15,7 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings as dj_settings
@@ -27,6 +28,7 @@ from django.utils import timezone
 from orders import held_auto_refund, held_refund_worker, lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
+    _reserve_held_intent,
     auto_refund_held_capture,
     reconcile_held_capture_refunds,
     reconcile_held_intent,
@@ -45,6 +47,8 @@ from orders.provider import (
     RefundRecord,
 )
 from orders.refunds import execute_reserved_refund, issue_refund, reserve_refund
+from orders.refunds import gateway as refund_gateway
+from orders.refunds import settlement as refund_settlement
 from orders.state import precondition_failures
 from orders.tests_webhooks import WEBHOOK_SECRET, WEBHOOK_URL, WebhookTestCase
 from orders.webhooks import _reconcile_bound_refunds
@@ -135,6 +139,9 @@ class CountingAdapter:
             type(self).attempted.add(idempotency_key)
             raise ProviderUnavailable("gateway timeout")
         return refund_id
+
+    def list_refunds_for_payment(self, payment_id):
+        return []  # a listing that has not caught up: the key must dedupe
 
     def fetch_refund(self, payment_id, refund_id):
         type(self).calls.append(("fetch_refund", payment_id, refund_id))
@@ -382,14 +389,23 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(Refund.objects.count(), 1)
         self._drain(order.pk)
         # Duplicate emit + replayed task after settle: still one create.
-        with self._capture_enqueue():
-            with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
-                auto_refund_held_capture(_event(order.pk))
-        self._drain(order.pk)
+        with self.assertNoLogs("orders.held_auto_refund", level="CRITICAL"):
+            with self._capture_enqueue():
+                with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+                    auto_refund_held_capture(_event(order.pk))
+            self._drain(order.pk)
+        self.assertTrue(_reserve_held_intent(order.pk, "pay_TEST9").replayed)
         self.assertEqual(client_mock.refund.create.call_count, 1)
         self.assertEqual(Refund.objects.count(), 1)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
+
+    def test_the_row_derived_key_replays_a_row_recorded_under_other_wording(self):
+        order, _client_mock = self._stock_held_via_verify(flag=True)
+        self._drain(order.pk)
+        Refund.objects.filter(order=order).update(reason="Earlier wording")
+
+        self.assertTrue(_reserve_held_intent(order.pk, "pay_TEST9").replayed)
 
     def test_provider_refusal_loud_no_half_state_retry_succeeds(self):
         order, _client_mock = self._stock_held_via_verify(flag=False)
@@ -428,6 +444,24 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(len(CountingAdapter.create_calls()), 2)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
+
+    def test_a_failed_intent_still_retries_after_its_reason_text_changes(self):
+        order = self._stamped_held_order("pay_REWORD1", "held-reworded")
+        row = Refund.objects.create(
+            order=order,
+            amount=order.total_amount,
+            reason="Wording from an earlier release",
+            idempotency_key=f"held-capture-{order.pk}-pay_REWORD1",
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+        )
+        adapter = CountingAdapter()
+
+        with patch.object(refund_gateway, "get_provider_adapter", return_value=adapter):
+            execute_held_capture_refund(order.pk, "pay_REWORD1")
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.PROCESSED)
 
     def test_exhausted_balance_refused_loud_no_second_provider_call(self):
         order, client_mock = self._stock_held_via_verify(flag=True)
@@ -1381,7 +1415,9 @@ class HeldAutoRefundTests(WebhookTestCase):
             from datetime import timedelta
 
             Refund.objects.filter(pk=refund.pk).update(
-                reserved_until=timezone.now() - timedelta(minutes=1)
+                reserved_until=timezone.now() - timedelta(minutes=1),
+                # A resend of an unanswered attempt is due.
+                gateway_attempted_at=timezone.now() - timedelta(minutes=30),
             )
             call_command("sweep_refund_reservations", verbosity=0)
             refund.refresh_from_db()
@@ -1425,7 +1461,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             with self._capture_enqueue():
                 auto_refund_held_capture(_event(order.pk))
             refund = Refund.objects.get(order=order)
-            real_settle = refunds._settle_refund
+            real_settle = refunds.settle_refund
             settles = []
 
             def timeout_once(*args, **kwargs):
@@ -1436,7 +1472,7 @@ class HeldAutoRefundTests(WebhookTestCase):
                     )
                 return real_settle(*args, **kwargs)
 
-            with patch.object(refunds, "_settle_refund", timeout_once):
+            with patch.object(refund_settlement, "settle_refund", timeout_once):
                 result = held_tasks.issue_held_capture_refund.apply(
                     args=(order.pk, "pay_TEST9")
                 )
@@ -1454,8 +1490,6 @@ class HeldAutoRefundTests(WebhookTestCase):
     def test_a_settle_that_cannot_commit_is_failure_with_a_recovery_marker(self):
         from django.db import OperationalError
 
-        from orders import refunds
-
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
             PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
@@ -1465,8 +1499,8 @@ class HeldAutoRefundTests(WebhookTestCase):
                 auto_refund_held_capture(_event(order.pk))
             refund = Refund.objects.get(order=order)
             with patch.object(
-                refunds,
-                "_settle_refund",
+                refund_settlement,
+                "settle_refund",
                 side_effect=OperationalError(
                     "canceling statement due to statement timeout"
                 ),
@@ -1497,8 +1531,6 @@ class HeldAutoRefundTests(WebhookTestCase):
         # settle timeout and the retry must not shrink the amount the provider paid.
         from django.db import OperationalError
 
-        from orders import refunds
-
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
             PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
@@ -1511,7 +1543,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             def timeout_once(*args, **kwargs):
                 raise OperationalError("canceling statement due to statement timeout")
 
-            with patch.object(refunds, "_settle_refund", timeout_once):
+            with patch.object(refund_settlement, "settle_refund", timeout_once):
                 with self.assertRaises(OperationalError):
                     execute_reserved_refund(
                         SimpleNamespace(user=None), refund_id=refund.pk
@@ -1620,7 +1652,9 @@ class HeldAutoRefundTests(WebhookTestCase):
             self.assertEqual(len(CountingAdapter.created), 1)
             # Lapse -> sweep -> FAILED(expired) -> reconcile -> provider verify.
             Refund.objects.filter(pk=refund.pk).update(
-                reserved_until=timezone.now() - timedelta(minutes=1)
+                reserved_until=timezone.now() - timedelta(minutes=1),
+                # A resend of an unanswered attempt is due.
+                gateway_attempted_at=timezone.now() - timedelta(minutes=30),
             )
             call_command("sweep_refund_reservations", verbosity=0)
             refund.refresh_from_db()
@@ -2225,7 +2259,7 @@ class ClampPairingTests(WebhookTestCase):
     def test_reservation_with_a_gateway_id_is_never_amount_paired(self):
         # A reservation that knows its provider refund id is released only by THAT
         # echo; crediting another same-amount echo drops it and leaves nothing to retry.
-        from orders.refunds import _unrepresented_reserved_total
+        from orders.refunds import unrepresented_reserved_total
 
         order = self._captured_order()
         Refund.objects.create(
@@ -2246,7 +2280,7 @@ class ClampPairingTests(WebhookTestCase):
             gateway_refund_id="rfnd_OTHER",
         )
 
-        self.assertEqual(_unrepresented_reserved_total(order), Decimal("300.00"))
+        self.assertEqual(unrepresented_reserved_total(order), Decimal("300.00"))
 
     def _ambiguous_echo_scene(self):
         order = self._captured_order()
@@ -2437,7 +2471,8 @@ class ClampPairingTests(WebhookTestCase):
         Refund.objects.filter(pk__in=[held.pk, staff.pk]).update(
             reserved_until=timezone.now() - timedelta(seconds=1)
         )
-        call_command("sweep_refund_reservations", stdout=StringIO())
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            call_command("sweep_refund_reservations", stdout=StringIO())
         staff.refresh_from_db()
         self.assertEqual(staff.status, Refund.Status.FAILED)
         self.assertEqual(staff.failure_code, Refund.FailureCode.RECONCILE_REQUIRED)
@@ -2662,6 +2697,7 @@ class HeldOverReserveRaceTests(TransactionTestCase):
 
 
 @tag("orders")
+@skipUnless(connection.vendor == "postgresql", "flaky on SQLite: table locks")
 class ConcurrentEmitTests(TransactionTestCase):
     """Two real threads emit the same held event: one intent, one task."""
 

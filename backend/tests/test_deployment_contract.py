@@ -2,6 +2,8 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,10 +12,13 @@ import tomllib
 from pathlib import Path
 
 import yaml
-from django.test import SimpleTestCase
+from cryptography.fernet import Fernet
+from django.core.checks import ERROR
+from django.test import SimpleTestCase, override_settings
 from dotenv import dotenv_values
 
 from common import metrics_store
+from ops.checks import _transport_settings_check
 from tests.test_settings_security import run_settings_import
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,7 +33,6 @@ FRONTEND_TESTS_WORKFLOW = ".github/workflows/frontend-tests.yml"
 SECRET_SCAN_WORKFLOW = ".github/workflows/secret-scan.yml"
 GHCR_PUBLISH_WORKFLOW = ".github/workflows/ghcr-publish.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
-RUNBOOK = "backend/docs/deploy-runbook.md"
 
 DEPLOYMENT_FILES = (
     COMPOSE,
@@ -78,9 +82,8 @@ NON_DEBUG_REQUIRED_KEYS = (
     "TOTP_ENCRYPTION_KEY",
 )
 
-# Fixed at-rest Fernet key every non-debug boot must carry (urlsafe base64 of
-# 32 "A" bytes), never a deployment's key; shared by the boot env below.
-TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
+# Generated per run: a literal here would be a published key.
+TOTP_ENV = {"TOTP_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii")}
 
 # Inert placeholders for the two alerting channels the production guard
 # requires; shared so literals cannot drift, sending no event or mail.
@@ -93,7 +96,7 @@ INERT_ALERTING_ENV = {
 def production_boot_env(workdir, database_name="runtime.sqlite3", **overrides):
     """Production-shaped boot env shared by the compose and TLS contracts."""
     env = {
-        "DJANGO_SECRET_KEY": "x" * 50,
+        "DJANGO_SECRET_KEY": secrets.token_hex(32),
         "DJANGO_DEBUG": "false",
         "DJANGO_ENV": "production",
         "DJANGO_ALLOWED_HOSTS": "shop.example.test",
@@ -120,8 +123,7 @@ RUNTIME_BOOT_SNIPPET = (
 )
 
 
-def dockerfile_build_env():
-    """Parsed out of the Dockerfile, not restated, so a pin cannot agree with a stale copy of the RUN line."""
+def dockerfile_collectstatic_layer():
     logical, buffer = [], ""
     for raw in read("backend/Dockerfile").splitlines():
         line = raw.rstrip()
@@ -134,12 +136,32 @@ def dockerfile_build_env():
         line for line in logical if line.startswith("RUN ") and "collectstatic" in line
     ]
     assert len(layers) == 1, f"expected one collectstatic layer, got {layers}"
+    return layers[0]
+
+
+def dockerfile_build_tokens():
     env = {}
-    for token in layers[0].split()[1:]:
+    for token in shlex.split(dockerfile_collectstatic_layer())[1:]:
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
             break
         key, _, value = token.partition("=")
         env[key] = value
+    return env
+
+
+def dockerfile_build_env():
+    """Parsed out of the Dockerfile, not restated, so a pin cannot agree with a stale copy of the RUN line."""
+    env = dockerfile_build_tokens()
+    path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
+    for key, value in env.items():
+        if value.startswith("$("):
+            env[key] = subprocess.run(
+                ["sh", "-c", f'printf %s "{value}"'],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={"PATH": path},
+            ).stdout
     return env
 
 
@@ -458,6 +480,155 @@ class ReleaseScriptTests(SimpleTestCase):
         for forbidden in ("set -x", "cat .env", "printenv", "env |", "echo $"):
             with self.subTest(token=forbidden):
                 self.assertNotIn(forbidden, self.code)
+
+
+class ReleaseFailureMessageTests(SimpleTestCase):
+    """release.sh runs against a stub docker that fails one manage.py command."""
+
+    MISSING_MIGRATION = "without committed migrations"
+
+    def release_with_failing(self, command):
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("a POSIX bash is required to stub docker")
+        with tempfile.TemporaryDirectory() as workdir:
+            root = Path(workdir)
+            (root / "scripts").mkdir()
+            shutil.copy(REPO_ROOT / RELEASE, root / "scripts/release.sh")
+            (root / "docker-compose.yml").touch()
+            (root / ".env").touch()
+            docker = root / "docker"
+            docker.write_bytes(
+                b'#!/usr/bin/env bash\n! [[ " $* " =~ " manage.py "($FAILING)" " ]]\n'
+            )
+            docker.chmod(0o755)
+            return subprocess.run(
+                [bash, "scripts/release.sh"],
+                capture_output=True,
+                text=True,
+                cwd=workdir,
+                env={
+                    **os.environ,
+                    "PATH": f"{workdir}{os.pathsep}{os.environ['PATH']}",
+                    "FAILING": command,
+                },
+                timeout=30,
+            )
+
+    def test_a_failed_system_check_is_not_reported_as_a_missing_migration(self):
+        # A settings or check error fails every manage.py command that runs them.
+        result = self.release_with_failing("check|makemigrations")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("system checks failed", result.stderr)
+        self.assertNotIn(self.MISSING_MIGRATION, result.stderr)
+        self.assertNotIn("migrate: apply migrations", result.stdout)
+
+    def test_a_failed_migration_review_still_names_missing_migrations(self):
+        result = self.release_with_failing("makemigrations")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(self.MISSING_MIGRATION, result.stderr)
+        self.assertNotIn("migrate: apply migrations", result.stdout)
+
+
+class LocalTrialSettingsTests(SimpleTestCase):
+    CONSOLE = "django.core.mail.backends.console.EmailBackend"
+
+    def boot(self, **env):
+        with tempfile.TemporaryDirectory() as workdir:
+            return run_backend(
+                [sys.executable, "-c", "import config.wsgi"],
+                production_boot_env(workdir, **env),
+            )
+
+    def assert_refused(self, result, setting):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(setting, result.stderr)
+
+    def test_local_is_refused_for_a_host_off_this_machine(self):
+        self.assert_refused(self.boot(DJANGO_ENV="local"), "DJANGO_ENV=local")
+
+    def test_local_on_loopback_with_console_mail_is_allowed(self):
+        result = self.boot(
+            DJANGO_ENV="local",
+            DJANGO_ALLOWED_HOSTS="localhost,127.0.0.1",
+            EMAIL_BACKEND=self.CONSOLE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_console_mail_is_refused_in_production(self):
+        self.assert_refused(self.boot(EMAIL_BACKEND=self.CONSOLE), "EMAIL_BACKEND")
+
+
+class TransportSettingsWarningTests(SimpleTestCase):
+    RELAXED = {
+        "SECURE_SSL_REDIRECT": False,
+        "SECURE_HSTS_SECONDS": 0,
+        "REST_FRAMEWORK": {"NUM_PROXIES": 0},
+    }
+
+    def warnings(self, **overrides):
+        with override_settings(DEBUG=False, **overrides):
+            return _transport_settings_check(None)
+
+    def test_each_relaxed_setting_is_named_in_a_warning(self):
+        (warning,) = self.warnings(DJANGO_ENV="production", **self.RELAXED)
+        self.assertEqual(warning.id, "ops.W001")
+        self.assertLess(warning.level, ERROR)
+        for name in ("SECURE_SSL_REDIRECT", "SECURE_HSTS_SECONDS", "NUM_PROXIES=0"):
+            self.assertIn(name, warning.msg)
+
+    def test_the_production_values_and_a_local_trial_are_silent(self):
+        hardened = {
+            "SECURE_SSL_REDIRECT": True,
+            "SECURE_HSTS_SECONDS": 31536000,
+            "REST_FRAMEWORK": {"NUM_PROXIES": 2},
+        }
+        self.assertEqual(self.warnings(DJANGO_ENV="production", **hardened), [])
+        self.assertEqual(self.warnings(DJANGO_ENV="local", **self.RELAXED), [])
+
+    def test_check_prints_the_warning_and_still_passes(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            env = production_boot_env(workdir, SECURE_SSL_REDIRECT="false")
+            result = manage("check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ops.W001", result.stderr)
+
+
+class JobQueueSettingsWarningTests(SimpleTestCase):
+    QUEUE_KEYS = ("REDIS_URL", "CELERY_BROKER_URL", "CELERY_RESULT_BACKEND")
+
+    def check(self, **queue_env):
+        with tempfile.TemporaryDirectory() as workdir:
+            env = production_boot_env(workdir)
+            env.update(dict.fromkeys(self.QUEUE_KEYS, ""))
+            env.update(queue_env)
+            result = manage("check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stderr
+
+    def test_a_production_boot_on_the_localhost_default_is_named(self):
+        stderr = self.check(CELERY_BROKER_URL="redis://redis:6379/0")
+        self.assertIn("ops.W002", stderr)
+        self.assertIn("CELERY_RESULT_BACKEND fall back", stderr)
+
+    def test_redis_url_alone_is_silent(self):
+        self.assertNotIn("ops.W002", self.check(REDIS_URL="redis://redis:6379/0"))
+
+    def test_compose_gives_web_a_broker_and_a_result_backend(self):
+        compose = compose_backend_environment()
+        queue_env = {
+            key: re.findall(r":-([^$}]+)\}", compose[key])[-1]
+            for key in self.QUEUE_KEYS
+            if key in compose
+        }
+        self.assertNotIn("ops.W002", self.check(**queue_env))
+        self.assertEqual(
+            queue_env,
+            {
+                "CELERY_BROKER_URL": "redis://redis:6379/0",
+                "CELERY_RESULT_BACKEND": "redis://redis:6379/0",
+            },
+        )
 
 
 class SingleMigratePathTests(SimpleTestCase):
@@ -799,7 +970,9 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
         )
 
     def test_build_layer_bakes_no_secret_and_names_no_real_database(self):
-        self.assertIn("not-a-real-secret", self.build_env["DJANGO_SECRET_KEY"])
+        tokens = dockerfile_build_tokens()
+        for key in ("DJANGO_SECRET_KEY", "TOTP_ENCRYPTION_KEY"):
+            self.assertTrue(tokens[key].startswith("$("), f"{key} is a literal")
         database_url = self.build_env["DATABASE_URL"]
         self.assertTrue(database_url.startswith("sqlite:///"), database_url)
         self.assertNotIn("@", database_url)
@@ -971,7 +1144,16 @@ def dockerfile_contract_problems(text, expected_bases, expected_installs):
 class ProdLockContractTests(SimpleTestCase):
     # The prod image runs Python 3.15, where mutmut's pony refuses to install;
     # every pinned invariant of the build layer stays untouched.
-    DEV_ONLY = ("pony", "mutmut", "mypy", "ruff", "coverage", "pre-commit", "pip-tools")
+    DEV_ONLY = (
+        "pony",
+        "mutmut",
+        "mypy",
+        "ruff",
+        "coverage",
+        "pre-commit",
+        "pip-tools",
+        "hypothesis",
+    )
 
     def test_dockerfile_installs_the_prod_lock_only(self):
         code = "\n".join(code_lines(read("backend/Dockerfile")))
@@ -1001,8 +1183,8 @@ class ProdLockContractTests(SimpleTestCase):
         )
         self.assertIn("-r requirements.lock", code)
 
-    # Counts derived by hand from the current tree: 26 in .in, 20 in
-    # prod.in, 87 in .lock, 57 in prod.lock, 810 prod.lock --hash= lines.
+    # Counts derived by hand from the current tree: 29 in .in, 22 in
+    # prod.in, 91 in .lock, 59 in prod.lock, 832 prod.lock --hash= lines.
     # (S10: +1 direct pin in each .in -- drf-spectacular[sidecar] -- and its
     # transitive closure, +9 in the full lock / +10 in prod incl. PyYAML;
     # base PR234's packaging direct pin is counted on both sides.)
@@ -1010,8 +1192,8 @@ class ProdLockContractTests(SimpleTestCase):
     def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
         runtime = parse_requirement_pins(read("backend/requirements.in"))
-        self.assertEqual(len(prod_in), 20)
-        self.assertEqual(len(runtime), 26)
+        self.assertEqual(len(prod_in), 22)
+        self.assertEqual(len(runtime), 29)
         missing, mismatched = pin_drift(prod_in, runtime)
         self.assertEqual(missing, {})
         self.assertEqual(mismatched, {})
@@ -1022,8 +1204,8 @@ class ProdLockContractTests(SimpleTestCase):
         prod_lock = parse_requirement_pins(prod_lock_text)
         full_lock = parse_requirement_pins(full_lock_text)
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
-        self.assertEqual(len(prod_lock), 57)
-        self.assertEqual(len(full_lock), 87)
+        self.assertEqual(len(prod_lock), 59)
+        self.assertEqual(len(full_lock), 91)
         for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
             with self.subTest(direct=len(direct)):
                 missing, mismatched = pin_drift(direct, lock)
@@ -1045,8 +1227,8 @@ class ProdLockContractTests(SimpleTestCase):
             with self.subTest(package=name):
                 self.assertTrue(spec.startswith("=="), f"{name}: {spec!r}")
         counts = lock_hash_counts(text)
-        self.assertEqual(len(counts), 57)
-        self.assertEqual(sum(counts.values()), 810)
+        self.assertEqual(len(counts), 59)
+        self.assertEqual(sum(counts.values()), 832)
         self.assertTrue(all(count >= 1 for count in counts.values()), counts)
 
     def test_both_dockerfiles_match_their_pinned_base_and_pin_source(self):
@@ -1184,78 +1366,6 @@ class ProdLockContractTests(SimpleTestCase):
                     parse_requirement_pins(fixture)
 
 
-class FrontDoorRunbookTests(SimpleTestCase):
-    ROTATED_SECRETS = (
-        "DJANGO_SECRET_KEY",
-        "RAZORPAY_KEY_SECRET",
-        "POSTGRES_PASSWORD",
-    )
-
-    CREDENTIAL_SHAPES = (
-        re.compile(r"https://[A-Za-z0-9]{16,}@"),
-        re.compile(r"(?i)\b(?:api[_-]?key|token|password)\s*[:=]\s*\S{12,}"),
-        re.compile(r"\brzp_(?:live|test)_[A-Za-z0-9]{12,}\b"),
-    )
-
-    def setUp(self):
-        self.text = read(RUNBOOK)
-
-    def section(self, heading):
-        match = re.search(rf"^## {re.escape(heading)}$", self.text, re.M)
-        assert match, f"the runbook has no '{heading}' section"
-        rest = self.text[match.end() :]
-        end = re.search(r"^## ", rest, re.M)
-        return rest[: end.start()] if end else rest
-
-    def test_the_waf_section_exists_and_does_not_duplicate_the_throttles(self):
-        waf = self.section("WAF ruleset for the front door (SPEC-22-06, R-22.16)")
-        self.assertIn("ScopedRateThrottle", waf)
-        self.assertIn("limit_req_zone", waf)
-        self.assertIn("per-IP", waf)
-        self.assertIn("THROTTLE_RECOVERY_RATE", waf)
-        self.assertIn("authorization", waf.lower())
-
-    def test_the_waf_section_still_serves_media_and_health(self):
-        waf = self.section("WAF ruleset for the front door (SPEC-22-06, R-22.16)")
-        self.assertIn("/health/", waf)
-        self.assertIn("MAX_UPLOAD_MB", waf)
-
-    def test_the_rotation_section_names_every_secret_the_deployment_holds(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        for secret in self.ROTATED_SECRETS:
-            with self.subTest(secret=secret):
-                self.assertIn(secret, rotation)
-
-    def test_the_rotation_procedure_is_verifiable_and_ordered(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        self.assertIn("before retiring the old one", rotation)
-        self.assertIn("no longer authenticates", rotation)
-        self.assertIn("/health/", rotation)
-
-    def test_the_secret_key_caveat_states_the_downtime_cost_honestly(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        self.assertIn("mass logout", rotation)
-        self.assertIn("SECRET_KEY", rotation)
-
-    def test_a_committed_secret_is_treated_as_compromised(self):
-        rotation = self.section("Secret rotation (SPEC-22-06, R-22.8)")
-        self.assertIn("rotate it", rotation)
-        self.assertIn("commit", rotation.lower())
-
-    def test_neither_section_carries_a_credential_or_a_vendor_token(self):
-        for heading in (
-            "WAF ruleset for the front door (SPEC-22-06, R-22.16)",
-            "Secret rotation (SPEC-22-06, R-22.8)",
-        ):
-            body = self.section(heading)
-            for pattern in self.CREDENTIAL_SHAPES:
-                with self.subTest(heading=heading, pattern=pattern.pattern):
-                    self.assertIsNone(
-                        pattern.search(body),
-                        f"a credential-shaped value is documented in {heading}",
-                    )
-
-
 class TlsHardeningDeployContractTests(SimpleTestCase):
     HARDENING_KEYS = (
         "SECURE_SSL_REDIRECT",
@@ -1318,7 +1428,7 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         )
         res = run_settings_import(
             {
-                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_SECRET_KEY": secrets.token_hex(32),
                 "DJANGO_ENV": "production",
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "shop.example.test",
@@ -1343,7 +1453,9 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
             "print('HSTS', s.SECURE_HSTS_SECONDS);"
             "print('PROXY_HEADER', s.SECURE_PROXY_SSL_HEADER)"
         )
-        res = run_settings_import({"DJANGO_DEBUG": "true"}, snippet=snippet)
+        res = run_settings_import(
+            {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"}, snippet=snippet
+        )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("DEBUG True", res.stdout)
         self.assertIn("REDIRECT False", res.stdout)
@@ -1352,7 +1464,7 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
 
     def test_settings_defaults_are_untouched_by_the_deploy_layer(self):
         res = run_settings_import(
-            {"DJANGO_DEBUG": "true"},
+            {"DJANGO_DEBUG": "true", "DJANGO_ENV": "local"},
             snippet=(
                 "import config.settings as s;"
                 "print('REDIRECT', s.SECURE_SSL_REDIRECT);"
@@ -1442,6 +1554,7 @@ class ClientIpProxyContractTests(SimpleTestCase):
         res = run_settings_import(
             {
                 "DJANGO_DEBUG": "true",
+                "DJANGO_ENV": "local",
                 "NUM_PROXIES": self.compose_default("NUM_PROXIES"),
             },
             snippet=(
@@ -1484,23 +1597,6 @@ class ClientIpProxyContractTests(SimpleTestCase):
         compose = read(COMPOSE)
         self.assertIn('"127.0.0.1:8000:8000"', compose)
         self.assertNotIn('"8000:8000"', compose)
-
-    def test_the_runbook_proxy_example_never_appends_forwarded_for(self):
-        directives = [
-            line.strip()
-            for line in read(RUNBOOK).splitlines()
-            if line.strip().startswith("proxy_set_header X-Forwarded-For")
-        ]
-        self.assertTrue(directives, "the runbook lost its nginx proxy example")
-        self.assertEqual(
-            {d for d in directives if "$proxy_add_x_forwarded_for" in d}, set()
-        )
-
-    def test_the_runbook_documents_the_chain_and_the_hop_count(self):
-        runbook = read(RUNBOOK)
-        self.assertIn("Cloudflare edge -> nginx -> gunicorn", runbook)
-        self.assertIn(self.NGINX, runbook)
-        self.assertIn("NUM_PROXIES=2", runbook)
 
 
 class DatabaseConnectionContractTests(SimpleTestCase):
@@ -1547,7 +1643,7 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         )
         res = run_settings_import(
             {
-                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_SECRET_KEY": secrets.token_hex(32),
                 "DJANGO_ENV": "production",
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "shop.example.test",
@@ -1564,34 +1660,6 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         self.assertIn("SESSION_AGE 1209600", res.stdout)
         self.assertIn("CSRF_AGE 31449600", res.stdout)
         self.assertIn("EXPIRE_AT_CLOSE False", res.stdout)
-
-    def test_runbook_documents_the_timeout_values_in_force_per_environment(self):
-        runbook = read(RUNBOOK)
-        for token in (
-            "`CONN_MAX_AGE`: 60",
-            "`CONN_HEALTH_CHECKS`: `True`",
-            "lock_timeout",
-            "statement_timeout",
-            "idle_in_transaction_session_timeout",
-            "`SESSION_COOKIE_AGE` 1209600",
-            "`CSRF_COOKIE_AGE` 31449600",
-            "604800",
-        ):
-            with self.subTest(token=token):
-                self.assertIn(token, runbook)
-
-    def test_env_example_documents_the_timeout_values(self):
-        example = read_env_templates()
-        for token in (
-            "DB_CONN_MAX_AGE=60",
-            "lock_timeout",
-            "statement_timeout",
-            "idle_in_transaction_session_timeout",
-            "1209600",
-            "31449600",
-        ):
-            with self.subTest(token=token):
-                self.assertIn(token, example)
 
 
 class ComposeRuntimeEnvContractTests(SimpleTestCase):
@@ -1848,9 +1916,6 @@ class MonitoringOverlayContractTests(SimpleTestCase):
             any("docker.sock" in str(v) for v in netdata_volumes),
             "netdata must not mount docker.sock (inert as 201:201)",
         )
-        readme = read("monitoring/README.md")
-        self.assertNotIn("root-equivalent", readme)
-        self.assertIn("Cadvisor covers container metrics", readme)
         self.assertIsNotNone(pins["netdata"])
         self.assertEqual(pins["netdata"][:2], ("netdata/netdata", "v2.13.0"))
         self.assertIsNotNone(pins["uptime-kuma"])

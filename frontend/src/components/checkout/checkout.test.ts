@@ -118,9 +118,8 @@ describe("order-attempt idempotency key", () => {
 
 /** Source-level pins for behaviours a refactor must not drop. */
 describe("checkout preservation pins (5.4)", () => {
-  it("keeps the guest hand-off, wall and order hooks by testid", () => {
+  it("keeps the sign-in and order hooks by testid", () => {
     for (const id of [
-      "guest-pay-handoff",
       "checkout-signin",
       "create-order",
       "delivery-estimate",
@@ -130,7 +129,7 @@ describe("checkout preservation pins (5.4)", () => {
   });
 
   it("mints and stores no credential in the view", () => {
-    // No credential is stored client-side, so refusal stays a sign-in hand-off.
+    // Storage is lib/guest-token's job; the view never touches it directly.
     expect(viewSource).not.toContain("localStorage");
     expect(viewSource).not.toContain("sessionStorage");
     expect(viewSource).not.toContain("btoa(");
@@ -162,64 +161,10 @@ describe("checkout preservation pins (5.4)", () => {
 });
 
 /**
- * An anonymous visitor is replaced with /register?next=/checkout. All three
- * halves matter: exact target, `replace` (Back cannot land here again), and a
- * once-per-mount guard (StrictMode cannot loop it).
+ * The owner reversed the unconditional register redirect (guest checkout is
+ * required for v1): it now applies only with the flag off. Rendered behaviour
+ * is covered in CheckoutGuest.test.tsx.
  */
-describe("D2 anonymous redirect (U-W10-T2)", () => {
-  // Located structurally so a comment quoting the target cannot pass the pin.
-  const redirectBody = () => {
-    const guardAt = viewSource.indexOf("const redirected = useRef(false);");
-    const effectAt = viewSource.indexOf("useEffect(() => {", guardAt);
-    const replaceAt = viewSource.indexOf("router.replace(", effectAt);
-    const depsAt = viewSource.indexOf("}, [authStatus, router]);", replaceAt);
-    return { guardAt, effectAt, replaceAt, depsAt };
-  };
-
-  it("replaces to the exact target — replace, never push", () => {
-    const { guardAt, effectAt, replaceAt, depsAt } = redirectBody();
-    expect(guardAt).toBeGreaterThan(-1);
-    expect(effectAt).toBeGreaterThan(guardAt);
-    expect(replaceAt).toBeGreaterThan(effectAt);
-    expect(depsAt).toBeGreaterThan(replaceAt);
-    expect(
-      viewSource.slice(replaceAt, depsAt),
-    ).toContain('router.replace("/register?next=/checkout")');
-    // `push` would leave /checkout in history, so Back would land here again.
-    expect(viewSource).not.toContain("router.push(");
-  });
-
-  it("fires once per mount, on a resolved anonymous signal only", () => {
-    const { effectAt, replaceAt, depsAt } = redirectBody();
-    expect(viewSource).toContain(
-      'if (authStatus !== "anonymous" || redirected.current) return;',
-    );
-    expect(viewSource).toContain("redirected.current = true;");
-    // The decision uses the existing auth context; the effect makes no request.
-    const effectBody = viewSource.slice(effectAt, depsAt);
-    expect(effectBody).not.toMatch(/fetch|apiFetch|queryKey|axios/);
-    expect(replaceAt).toBeGreaterThan(effectAt);
-  });
-
-  it("falls through to the existing loading state while auth is undetermined", () => {
-    // "loading" is not "anonymous": keep the loading surface, no redirect.
-    const anonymousReturn = viewSource.indexOf(
-      'if (gate === "loading" || authStatus === "anonymous" || cartLoading)',
-    );
-    expect(anonymousReturn).toBeGreaterThan(-1);
-    // It returns before the wall can paint: the redirect is already in flight.
-    expect(anonymousReturn).toBeLessThan(
-      viewSource.indexOf('if (gate === "wall")'),
-    );
-  });
-
-  it("keeps the flag-off wall contract intact behind the redirect", () => {
-    // checkoutGate keeps answering the flag-off wall.
-    expect(checkoutGate("anonymous", false)).toBe("wall");
-    expect(checkoutGate("anonymous", true)).toBe("flow");
-  });
-});
-
 /**
  * Both auth doors take ?next= through safeNext; the cart's sign-in escape
  * carries the same target.
