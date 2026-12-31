@@ -994,7 +994,7 @@ class S12AnnotationContractTests(SimpleTestCase):
         self.assertEqual(response["properties"]["amount"]["type"], "integer")
         self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "string")
 
-    def test_refund_receipt_money_is_published_as_numbers(self):
+    def test_refund_receipt_money_is_published_as_strings(self):
         receipt = self.schemas["AdminRefundReceipt"]["properties"]
         row = self.schemas["AdminRefundRow"]["properties"]
         for field in (
@@ -1002,7 +1002,7 @@ class S12AnnotationContractTests(SimpleTestCase):
             receipt["refundable_remaining"],
             row["amount"],
         ):
-            self.assertEqual(field["type"], "number")
+            self.assertEqual(field["type"], "string")
 
     def test_checkout_requires_the_six_shipping_fields(self):
         op = self._op("/api/v1/store/orders/checkout/", "post")
@@ -1350,14 +1350,6 @@ RESPONSE_EXAMPLE_REQUIRED = {
     "admin_keys_create",
     "admin_keys_revoke_create",
 }
-# Where the published schema is narrower than the wire (a shape fix, not a text
-# one): login answers `access`/`cart_id`; `guest_token` and `refresh` are listed
-# as required although most order responses and every cookie refresh omit them.
-UNDECLARED_RESPONSE_KEYS = {
-    "account_login_create",
-    "account_storefront_login_create",
-}
-OPTIONAL_DESPITE_REQUIRED = {"guest_token", "refresh"}
 
 
 def _as_json_schema(node, components, *, direction, strict):
@@ -1386,7 +1378,6 @@ def _as_json_schema(node, components, *, direction, strict):
             name
             for name in node.get("required", [])
             if not properties[name].get(ignored)
-            and name not in OPTIONAL_DESPITE_REQUIRED
         ]
         out["additionalProperties"] = not strict
     if node.get("nullable"):
@@ -1505,16 +1496,12 @@ class OpenApiReadabilityTests(SimpleTestCase):
             ]
             for direction, body in bodies:
                 for media in body.get("content", {}).values():
-                    strict = not (
-                        direction == "response"
-                        and operation["operationId"] in UNDECLARED_RESPONSE_KEYS
-                    )
                     validator = Draft202012Validator(
                         _as_json_schema(
                             media["schema"],
                             components,
                             direction=direction,
-                            strict=strict,
+                            strict=True,
                         )
                     )
                     for label, example in media.get("examples", {}).items():

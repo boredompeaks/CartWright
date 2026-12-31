@@ -1,5 +1,7 @@
 """The refund seam's exception taxonomy."""
 
+from common.error_codes import ErrorCode
+
 
 class RefundGatewayError(Exception):
     """The gateway outcome is unknown: money may or may not have moved.
@@ -43,17 +45,23 @@ class RefundRecoveryPending(Exception):
 class RefundRefused(Exception):
     """A refusal before any money moves.
 
-    ``message`` is shown to the operator; ``code`` maps to 404/400/409.
+    ``message`` is shown to the operator; ``code`` maps to 404/400/409 and
+    ``cause`` is what an API client is told to branch on.
     """
 
-    def __init__(self, message, code="conflict"):
+    cause: ErrorCode | None = None
+
+    def __init__(self, message, code="conflict", cause=None):
         super().__init__(message)
         self.message = message
         self.code = code
+        self.cause = cause or self.cause
 
 
 class RefundKeyLimit(RefundRefused):
     """The API key making the refund is not allowed this much."""
+
+    cause = ErrorCode.API_KEY_LIMIT
 
 
 class ListingInconclusive(RefundGatewayError):

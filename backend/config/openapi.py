@@ -83,6 +83,13 @@ class EnvelopeAutoSchema(AutoSchema):
             yield "429"
 
 
+def optional_response_fields(result, generator, request, public):
+    """OpenAPI lists every read-only field as required; these are often absent."""
+    for component, field in (("Order", "guest_token"),):
+        result["components"]["schemas"][component]["required"].remove(field)
+    return result
+
+
 def enum_ref_schema(component_name):
     """Schema for a value whose vocabulary is an already-published enum.
 

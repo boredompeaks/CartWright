@@ -8,6 +8,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from common.error_codes import ErrorCode
 from common.money import quantize_money
 
 from ..models import Order, Refund
@@ -132,6 +133,7 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
                 "This order has a refund attempt whose gateway outcome is "
                 "unknown; reconcile it before refunding again",
                 code="conflict",
+                cause=ErrorCode.REFUND_PENDING,
             )
         # task: PR299-pair-identity -- an echo that may belong to another live
         # reservation has no identity: crediting it over-sizes this call, ignoring it
@@ -175,13 +177,17 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         )
         if not issued:
             if available <= Decimal("0.00"):
-                raise RefundRefused("Order has no refundable balance left")
+                raise RefundRefused(
+                    "Order has no refundable balance left",
+                    cause=ErrorCode.REFUND_OVER_BALANCE,
+                )
             if quantize_money(row.amount) > available:
                 if row.gateway_attempted_at is not None:
                     raise RefundRefused(
                         "This refund was already sent and now exceeds the "
                         "refundable balance; reconcile it instead of resending",
                         code="conflict",
+                        cause=ErrorCode.REFUND_PENDING,
                     )
                 # Re-admission resize: settle what is left, never stale.
                 row.amount = available

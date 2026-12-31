@@ -14,12 +14,15 @@ from rest_framework.response import Response
 
 from accounts.api_key_auth import accepts_api_key
 from accounts.api_keys import record_refusal
+from common.error_codes import ErrorCode
+from common.errors import error_response
 from common.idempotency import (
     IDEMPOTENCY_KEY_HEADER,
     IDEMPOTENCY_KEY_INVALID,
     IDEMPOTENCY_KEY_RULE,
     IDEMPOTENCY_KEY_SCHEMA,
     is_valid_idempotency_key,
+    key_required,
 )
 from common.money import quantize_money
 from common.permissions import HasRefundsCreate
@@ -38,7 +41,7 @@ from ..refunds import (
     RefundRefused,
     issue_refund,
 )
-from ..serializers import RefundRequestSerializer
+from ..serializers import RefundRequestSerializer, RowMoneyField, money_string
 
 # The refundable money set is the machine's own answer, never a literal.
 from ..state import CAPTURED_MONEY_PAYMENT_STATUSES
@@ -57,13 +60,12 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
-def _refund_payload(refund):
+def _refund_payload(refund, currency):
     """The refund representation, built inline: one writer and its own callers,
-    so a serializer would only name the same keys. Money stays Decimal for the
-    renderer to stringify."""
+    so a serializer would only name the same keys."""
     return {
         "id": refund.id,
-        "amount": refund.amount,
+        "amount": money_string(refund.amount, currency),
         "kind": refund.kind,
         "status": refund.status,
         "reason": refund.reason,
@@ -73,10 +75,31 @@ def _refund_payload(refund):
     }
 
 
-def _number():
-    """A money field the renderer sends as a JSON number."""
-    return serializers.DecimalField(
-        max_digits=10, decimal_places=2, coerce_to_string=False
+def _receipt_response(receipt, message, status_code):
+    order = receipt.order
+    return Response(
+        {
+            "message": message,
+            "order_id": order.id,
+            "status": order.status,
+            "payment_status": order.payment_status,
+            "refunded_total": money_string(
+                Refund.refunded_total(order), order.currency
+            ),
+            "refundable_remaining": money_string(
+                order.refundable_remaining, order.currency
+            ),
+            "refund": _refund_payload(receipt.refund, order.currency),
+        },
+        status=status_code,
+    )
+
+
+def _unclear():
+    return error_response(
+        ErrorCode.REFUND_UNCLEAR,
+        "The payment gateway could not complete this refund",
+        status.HTTP_502_BAD_GATEWAY,
     )
 
 
@@ -103,13 +126,13 @@ _REFUND_RECEIPT = inline_serializer(
         "order_id": serializers.IntegerField(),
         "status": enum_ref_field("OrderStatusEnum"),
         "payment_status": enum_ref_field("PaymentStatusEnum"),
-        "refunded_total": _number(),
-        "refundable_remaining": _number(),
+        "refunded_total": RowMoneyField(),
+        "refundable_remaining": RowMoneyField(),
         "refund": inline_serializer(
             name="AdminRefundRow",
             fields={
                 "id": serializers.IntegerField(),
-                "amount": _number(),
+                "amount": RowMoneyField(),
                 "kind": serializers.ChoiceField(choices=Refund.Kind.choices),
                 "status": serializers.ChoiceField(choices=Refund.Status.choices),
                 "reason": serializers.CharField(),
@@ -163,10 +186,7 @@ def admin_order_refund(request, order_id):
     idempotency_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
 
     if not idempotency_key.strip():
-        return Response(
-            {"error": "Idempotency-Key header is required"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        return key_required()
 
     if not is_valid_idempotency_key(idempotency_key):
         return Response(
@@ -185,15 +205,15 @@ def admin_order_refund(request, order_id):
     except RefundRefused as exc:
         if isinstance(exc, RefundKeyLimit):
             record_refusal(request.auth, "refund_limit", request)
+        if exc.cause:
+            return error_response(exc.cause, exc.message, REFUSAL_STATUS[exc.code])
         return Response({"error": exc.message}, status=REFUSAL_STATUS[exc.code])
     except RefundGatewayFailed:
-        return Response(
-            {
-                "error": "The payment gateway failed this refund and no money "
-                "moved. If it is still owed, issue a new refund with a new "
-                "Idempotency-Key."
-            },
-            status=status.HTTP_409_CONFLICT,
+        return error_response(
+            ErrorCode.REFUND_ATTEMPT_CLOSED,
+            "The payment gateway failed this refund and no money moved. If it is "
+            "still owed, issue a new refund with a new Idempotency-Key.",
+            status.HTTP_409_CONFLICT,
         )
     except RefundGatewayRefused:
         # T-20261118-007 (AUD-025): a definitive provider refusal is a
@@ -201,72 +221,41 @@ def admin_order_refund(request, order_id):
         # recorded the attempt FAILED with its reservation released, so the row
         # stays retryable in place; provider detail stays in the core log and
         # the caller gets the fact only.
-        return Response(
-            {
-                "error": "The payment gateway refused this refund and no money "
-                "moved. Retry with the same Idempotency-Key, amount and reason, "
-                "or use a new key for a new refund."
-            },
-            status=status.HTTP_409_CONFLICT,
+        return error_response(
+            ErrorCode.REFUND_FAILED,
+            "The payment gateway refused this refund and no money moved. Retry "
+            "with the same Idempotency-Key, amount and reason, or use a new key "
+            "for a new refund.",
+            status.HTTP_409_CONFLICT,
         )
     except RefundGatewayError:
         # Provider detail stays in the core's log; the caller gets the fact
         # only.
-        return Response(
-            {"error": "The payment gateway could not complete this refund"},
-            status=status.HTTP_502_BAD_GATEWAY,
-        )
+        return _unclear()
 
     if not receipt.refund.accepted_by_gateway:
         # task: PR193-delta4 -- an unaccepted receipt is not a success.
-        return Response(
-            {"error": "The payment gateway could not complete this refund"},
-            status=status.HTTP_502_BAD_GATEWAY,
-        )
+        return _unclear()
 
     if receipt.refund.awaits_gateway:
-        return Response(
-            {
-                "message": "Refund on its way",
-                "order_id": receipt.order.id,
-                "status": receipt.order.status,
-                "payment_status": receipt.order.payment_status,
-                "refunded_total": Refund.refunded_total(receipt.order),
-                "refundable_remaining": receipt.order.refundable_remaining,
-                "refund": _refund_payload(receipt.refund),
-            },
-            status=status.HTTP_202_ACCEPTED,
-        )
+        return _receipt_response(receipt, "Refund on its way", status.HTTP_202_ACCEPTED)
 
     if receipt.replayed:
-        return Response(
-            {
-                "message": "Refund already issued",
-                "order_id": receipt.order.id,
-                "status": receipt.order.status,
-                "payment_status": receipt.order.payment_status,
-                "refunded_total": Refund.refunded_total(receipt.order),
-                "refundable_remaining": receipt.order.refundable_remaining,
-                "refund": _refund_payload(receipt.refund),
-            }
-        )
+        return _receipt_response(receipt, "Refund already issued", status.HTTP_200_OK)
 
-    return Response(
-        {
-            "message": "Refund issued",
-            "order_id": receipt.order.id,
-            "status": receipt.order.status,
-            "payment_status": receipt.order.payment_status,
-            "refunded_total": Refund.refunded_total(receipt.order),
-            "refundable_remaining": receipt.order.refundable_remaining,
-            "refund": _refund_payload(receipt.refund),
-        },
-        status=status.HTTP_201_CREATED,
-    )
+    return _receipt_response(receipt, "Refund issued", status.HTTP_201_CREATED)
 
 
 # The refundable set comes from ``orders/state.py`` rather than a literal here,
 # so this seam and the payment machine cannot drift.
+
+
+def _request_already_pending():
+    return error_response(
+        ErrorCode.REFUND_PENDING,
+        "This order already has a pending refund request",
+        status.HTTP_409_CONFLICT,
+    )
 
 
 def _refund_request_miss():
@@ -336,10 +325,7 @@ def refund_request(request, order_id):
             status=RefundRequest.Status.PENDING,
         ).exists()
         if already_pending:
-            return Response(
-                {"error": "This order already has a pending refund request"},
-                status=status.HTTP_409_CONFLICT,
-            )
+            return _request_already_pending()
 
         serializer = RefundRequestSerializer(
             data=request.data,
@@ -353,10 +339,7 @@ def refund_request(request, order_id):
             with transaction.atomic():
                 instance = serializer.save(order=order, requester=request.user)
         except IntegrityError:
-            return Response(
-                {"error": "This order already has a pending refund request"},
-                status=status.HTTP_409_CONFLICT,
-            )
+            return _request_already_pending()
 
     return Response(
         RefundRequestSerializer(instance).data,

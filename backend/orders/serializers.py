@@ -144,7 +144,7 @@ class OrderSerializer(serializers.ModelSerializer):
     # checkout 201 and the claim-code response. A keyed replay never discloses it.
 
     # task: T-20261120-006
-    guest_token = serializers.CharField(required=False)
+    guest_token = serializers.CharField(read_only=True)
     items = OrderItemSerializer(many=True, read_only=True)
     coupon = serializers.StringRelatedField(read_only=True, allow_null=True)
     # The option by its client-facing code, so the storefront never learns a row

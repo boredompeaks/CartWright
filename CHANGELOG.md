@@ -26,6 +26,14 @@ statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
 - Second factor needed: `validation_error` or `permission_denied` is now `mfa_required`.
 - Wrong or expired MFA code: `validation_error` is now `mfa_code_invalid`.
 - API key refused: `permission_denied` or `not_authenticated` is now `api_key_refused`.
+- Refund refused by the gateway: `conflict` is now `refund_failed`.
+- Refund outcome unknown (502): `server_error` is now `refund_unclear`.
+- Earlier refund or refund request still open: `conflict` is now `refund_pending`.
+- More than the refundable balance: `conflict` is now `refund_over_balance`.
+- Refund attempt closed: `conflict` is now `refund_attempt_closed`.
+- API key over its refund limit: `validation_error` or `conflict` is now `api_key_limit`.
+- Refund amounts (`amount`, `refunded_total`, `refundable_remaining`): a number such
+  as `250.0` is now a string, `"250.00"`. Requests accept both.
 - `amount_in_rupees`: a number such as `1049.0` is now a string, `"1049.00"`.
 - Schema: `TokenRefresh` is now `TokenRefreshRequest` and `TokenRefreshResponse`.
 

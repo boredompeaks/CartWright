@@ -177,6 +177,7 @@ SPECTACULAR_SETTINGS = {
         "config.openapi.type_blank_string_alternatives",
         "config.openapi.deprecate_aliases",
         "config.openapi.apply_response_notes",
+        "config.openapi.optional_response_fields",
     ],
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",

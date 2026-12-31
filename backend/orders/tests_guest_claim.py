@@ -909,7 +909,7 @@ class GuestCheckoutRaceTests(TransactionTestCase):
                 body,
                 {
                     "error": "Idempotency-Key header is required",
-                    "code": "validation_error",
+                    "code": "idempotency_key_required",
                     "details": {},
                 },
             )
