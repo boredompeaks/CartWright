@@ -29,6 +29,7 @@ from django.test import (
 from django.utils import timezone
 
 from cart.models import CartItem
+from common.testing import refund_answer
 from orders import held_auto_refund
 from orders._deadlock import with_deadlock_retries
 from orders.checkout import placement as checkout_placement
@@ -236,7 +237,7 @@ class RefundSettleDeadlockRetryTests(RefundTestBase):
     def _issue_with_flaky_settle(self, order, flaky_settle, gateway_calls):
         def fake_gateway(*, payment_id, amount, idempotency_key, currency=None):
             gateway_calls.append(payment_id)
-            return "rfnd_SETTLE1"
+            return refund_answer("rfnd_SETTLE1")
 
         with (
             mock.patch.object(
@@ -427,7 +428,7 @@ class RealSettleDeadlockRetryTests(TransactionTestCase):
             pauser_state["thread"].start()
             if not pauser_pid_ready.wait(timeout=10):
                 raise RuntimeError("pauser never reported its backend pid")
-            return "rfnd_REALDEADLOCK1"
+            return refund_answer("rfnd_REALDEADLOCK1")
 
         def settle_worker():
             try:

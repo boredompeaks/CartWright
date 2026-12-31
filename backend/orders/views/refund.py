@@ -32,6 +32,7 @@ from ..models import Order, Refund, RefundRequest
 # surfaces cannot drift.
 from ..refunds import (
     RefundGatewayError,
+    RefundGatewayFailed,
     RefundGatewayRefused,
     RefundKeyLimit,
     RefundRefused,
@@ -140,6 +141,7 @@ _REFUND_RECEIPT = inline_serializer(
     responses={
         200: _REFUND_RECEIPT,
         201: _REFUND_RECEIPT,
+        202: _REFUND_RECEIPT,
         400: ERROR_ENVELOPE_REF,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
@@ -184,6 +186,15 @@ def admin_order_refund(request, order_id):
         if isinstance(exc, RefundKeyLimit):
             record_refusal(request.auth, "refund_limit", request)
         return Response({"error": exc.message}, status=REFUSAL_STATUS[exc.code])
+    except RefundGatewayFailed:
+        return Response(
+            {
+                "error": "The payment gateway failed this refund and no money "
+                "moved. If it is still owed, issue a new refund with a new "
+                "Idempotency-Key."
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
     except RefundGatewayRefused:
         # T-20261118-007 (AUD-025): a definitive provider refusal is a
         # client-actionable rejection, not a gateway fault. The core has already
@@ -206,11 +217,25 @@ def admin_order_refund(request, order_id):
             status=status.HTTP_502_BAD_GATEWAY,
         )
 
-    if receipt.refund.status != Refund.Status.PROCESSED:
-        # task: PR193-delta4 -- an unprocessed receipt is not a success.
+    if not receipt.refund.accepted_by_gateway:
+        # task: PR193-delta4 -- an unaccepted receipt is not a success.
         return Response(
             {"error": "The payment gateway could not complete this refund"},
             status=status.HTTP_502_BAD_GATEWAY,
+        )
+
+    if receipt.refund.awaits_gateway:
+        return Response(
+            {
+                "message": "Refund on its way",
+                "order_id": receipt.order.id,
+                "status": receipt.order.status,
+                "payment_status": receipt.order.payment_status,
+                "refunded_total": Refund.refunded_total(receipt.order),
+                "refundable_remaining": receipt.order.refundable_remaining,
+                "refund": _refund_payload(receipt.refund),
+            },
+            status=status.HTTP_202_ACCEPTED,
         )
 
     if receipt.replayed:

@@ -1,0 +1,11 @@
+{% if booked %}The gateway says a refund failed that the store already shows as paid. The store
+has changed nothing. Check it on the gateway dashboard: the customer may still be
+owed this money.
+{% else %}The gateway failed a refund: the customer has not been paid. The amount can be
+refunded again.
+
+Issue a new refund from the order (API: a new Idempotency-Key). An approved
+return or refund request is not paid by this refund any more.
+{% endif %}
+{% for row in rows %}- order {{ row.order }}: refund {{ row.refund }}, amount {{ row.amount }}
+{% endfor %}Gateway refund: {{ gateway_refund_id }}

@@ -119,7 +119,7 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                 )
             else:
                 logger.critical(
-                    "Held-capture auto-refund provider-refused for order %s "
+                    "Held-capture auto-refund refused or failed for order %s "
                     "(payment %s); no auto-retry, operator review required.",
                     order_pk,
                     gateway_payment_id,

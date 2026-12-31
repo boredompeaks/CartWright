@@ -30,6 +30,7 @@ from ..returns import (
     refund_due_for_return,
     transition_return,
 )
+from .refund_wording import refund_progress
 
 # The return-request surface: read is ``returns.read`` and every write is
 # ``returns.write``, so a role can be given the queue without the decision.
@@ -267,6 +268,7 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
             self.message_user(
                 request,
                 f"Return request #{saved.pk} is now '{saved.status}'; "
-                f"refund #{saved.refund_id} is linked.",
+                f"refund #{saved.refund_id} is linked and "
+                f"{refund_progress(saved.refund)}.",
                 messages.SUCCESS,
             )

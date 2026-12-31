@@ -1,0 +1,12 @@
+The gateway holds {{ count }} refund(s) but the store cannot read their outcome.
+They are not shown as paid, their amount stays reserved, and nothing sends them
+again. The store asks again every five minutes.
+
+{% for row in rows %}- order {{ row.order }}: refund {{ row.refund }}, amount {{ row.amount }}
+{% endfor %}{% if more %}- and {{ more }} more
+{% endif %}
+Check that the gateway is reachable and that the payment adapter's fetch_refund
+returns the refund's status: backend/docs/held-payments.md, "A refund that is
+pending".
+If the gateway says it has no refund with that id, the same section says how to
+close the attempt.

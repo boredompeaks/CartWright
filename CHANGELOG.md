@@ -109,6 +109,20 @@ statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
 - The API schema now matches the answers: `Order.guest_token` and both `refresh`
   fields are optional, `Order.coupon` and `shipping_method` are nullable, and the
   400, 401, 403, 409 and 429 refusals are listed.
+- A refund shows as paid only once the gateway reports it processed. One the
+  gateway still calls pending stays reserved and settles by itself through the
+  `refund.processed` / `refund.failed` webhooks or the five-minute sweep; if it
+  fails, the amount is free again and `ALERT_RECIPIENTS` are told.
+  `POST admin/orders/{id}/refund/` answers **202** for such a refund, with
+  `refund.status` `pending`. Return and refund-request approvals go through
+  while the refund is on its way. **Subscribe your Razorpay webhook to
+  `refund.failed`.** Custom gateway adapters: `create_refund` returns a
+  `RefundRecord` (INTEGRATION.md).
+- Nothing ships, and no courier pickup is booked, for an order whose full amount
+  is refunded or waiting at the gateway. If the gateway fails the refund, the
+  order can ship.
+- `reconcile_refund_attempts --refund ID --no-money-moved` also closes a pending
+  refund whose id the gateway says it does not know.
 - Marking a cash-on-delivery order delivered by hand now records the cash as
   collected and takes the stock, and an order whose cash is recorded can no
   longer be cancelled.
@@ -156,6 +170,13 @@ statuses are unchanged. The table of codes is in `backend/docs/api-contract.md`.
   too.
 - Cancelling a cash-on-delivery order calls the carrier only after the
   cancellation has committed, also when the call carries an `Idempotency-Key`.
+
+### Upgrading
+
+- With refunds pending, do not roll back to an older version: older code counts
+  them as paid.
+- During a deploy, let every web and worker process finish switching to the new
+  version before you issue refunds.
 
 ## [1.0.0] - 2026-12-29
 

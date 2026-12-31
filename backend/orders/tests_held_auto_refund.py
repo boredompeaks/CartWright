@@ -25,6 +25,7 @@ from django.db import connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
+from common.testing import refund_answer
 from orders import held_auto_refund, held_refund_worker, lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
@@ -78,6 +79,7 @@ class CountingAdapter:
 
     calls = []
     created = {}
+    amounts = {}
     attempted = set()
     mode = "ok"
     fetch_record = None
@@ -89,6 +91,7 @@ class CountingAdapter:
     def reset(cls):
         cls.calls = []
         cls.created = {}
+        cls.amounts = {}
         cls.attempted = set()
         cls.mode = "ok"
         cls.fetch_record = None
@@ -120,9 +123,10 @@ class CountingAdapter:
         if idempotency_key in type(self).created:
             if type(self).mode == "ambiguous_always":
                 raise ProviderUnavailable("gateway timeout always")
-            return type(self).created[idempotency_key]
+            return refund_answer(type(self).created[idempotency_key])
         refund_id = f"rfnd_COUNT{len(type(self).created) + 1}"
         type(self).created[idempotency_key] = refund_id
+        type(self).amounts[refund_id] = amount_minor
         if type(self).on_create is not None:
             type(self).on_create(payment_id, amount_minor, idempotency_key)
         if type(self).mode == "ambiguous_always":
@@ -143,7 +147,7 @@ class CountingAdapter:
         ):
             type(self).attempted.add(idempotency_key)
             raise ProviderUnavailable("gateway timeout")
-        return refund_id
+        return refund_answer(refund_id)
 
     def list_refunds_for_payment(self, payment_id):
         return []  # a listing that has not caught up: the key must dedupe
@@ -152,6 +156,15 @@ class CountingAdapter:
         type(self).calls.append(("fetch_refund", payment_id, refund_id))
         if type(self).fetch_record is not None:
             return type(self).fetch_record
+        if refund_id in type(self).amounts:
+            return RefundRecord(
+                refund_id,
+                payment_id,
+                type(self).amounts[refund_id],
+                "INR",
+                "processed",
+                {},
+            )
         raise ProviderRefundNotFound(refund_id)
 
     def verify_webhook_signature(self, raw_body, signature):
@@ -282,7 +295,10 @@ class HeldAutoRefundTests(WebhookTestCase):
         product.variants.update(stock=1)
         self.api_login()
         client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
-        client_mock.refund.create.return_value = {"id": "rfnd_AUTO1"}
+        client_mock.refund.create.return_value = {
+            "id": "rfnd_AUTO1",
+            "status": "processed",
+        }
         with self._capture_enqueue():
             with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=flag):
                 with self.captureOnCommitCallbacks(execute=True):
@@ -2021,7 +2037,7 @@ class HeldAutoRefundTests(WebhookTestCase):
                 amount_minor=120050,
                 currency="INR",
                 status="processed",
-                raw={"id": "rfnd_COUNT1"},
+                raw={"id": "rfnd_COUNT1", "status": "processed"},
             )
             with self._capture_enqueue():
                 self.assertEqual(reconcile_held_capture_refunds(), 1)
@@ -2131,7 +2147,10 @@ class HeldAutoRefundTests(WebhookTestCase):
         Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
-        client_mock.refund.create.return_value = {"id": "rfnd_AUTOWH"}
+        client_mock.refund.create.return_value = {
+            "id": "rfnd_AUTOWH",
+            "status": "processed",
+        }
         with self._capture_enqueue():
             with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
                 with self.captureOnCommitCallbacks(execute=True):
@@ -2998,7 +3017,10 @@ class OversizedHeldRefundRaceTests(TransactionTestCase):
                 ),
             ),
         ):
-            client_cls.return_value.refund.create.return_value = {"id": "rfnd_HELDKEEP"}
+            client_cls.return_value.refund.create.return_value = {
+                "id": "rfnd_HELDKEEP",
+                "status": "processed",
+            }
             try:
                 self.assertTrue(
                     capture_in_flight.wait(30),

@@ -10,6 +10,7 @@ from django.db import connection, connections, transaction
 from django.test import RequestFactory, TransactionTestCase, tag
 from django.utils import timezone
 
+from common.testing import refund_answer
 from ops.services import get_sales_series, get_stats
 from orders.models import (
     Order,
@@ -299,7 +300,7 @@ class ConcurrentPartialRefundTaxTests(TransactionTestCase):
 
         def fake_refund_payment(*, idempotency_key, **_kwargs):
             barrier.wait(timeout=30)
-            return f"rfnd_{idempotency_key}"
+            return refund_answer(f"rfnd_{idempotency_key}")
 
         def worker(key, amount):
             request = RequestFactory().post("/")

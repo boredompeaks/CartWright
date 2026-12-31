@@ -12,7 +12,7 @@ from rest_framework.test import APIClient
 
 from common.admin import RoleAwareModelAdmin
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
-from common.testing import ApiTestCase
+from common.testing import ApiTestCase, refund_answer
 from orders.admin import RefundRequestAdmin
 from orders.models import Order, OrderItem, Refund, RefundRequest
 from orders.refunds import gateway as refund_gateway
@@ -477,7 +477,7 @@ class AdminDecisionTests(RefundRequestTestCase):
 
     def gateway(self):
         client = self.razorpay_mock()
-        client.refund.create.return_value = {"id": "rfnd_E02"}
+        client.refund.create.return_value = {"id": "rfnd_E02", "status": "processed"}
         return client
 
     def captured(self, order):
@@ -956,7 +956,10 @@ class AdminDecisionTests(RefundRequestTestCase):
             items=[line_only.items.first().pk],
         )
         client = self.gateway()
-        client.refund.create.side_effect = [{"id": "rfnd_A"}, {"id": "rfnd_B"}]
+        client.refund.create.side_effect = [
+            {"id": "rfnd_A", "status": "processed"},
+            {"id": "rfnd_B", "status": "processed"},
+        ]
         for record, order in ((self.request_record, whole), (item_request, line_only)):
             with self.subTest(order=order.order_number):
                 self.post_action("approve_requests", [record], note="First note")
@@ -1049,7 +1052,7 @@ class ApprovalTransactionBoundaryTests(TransactionTestCase):
             seen["request_status"] = RefundRequest.objects.get(
                 pk=self.request_record.pk
             ).status
-            return "rfnd_APPROVAL"
+            return refund_answer("rfnd_APPROVAL")
 
         request = RequestFactory().post("/")
         request.user = self.finance

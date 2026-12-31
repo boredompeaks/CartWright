@@ -97,10 +97,27 @@ def amount_rules_out(record, *, currency, expected_minor):
 
 def record_settles_row(record, order, expired, gateway_refund_id):
     """True when the provider record is processed and binds to this row."""
+    return record.status == "processed" and record_binds_row(
+        record, order, expired, gateway_refund_id
+    )
+
+
+def held_elsewhere(refund, gateway_refund_id):
+    """True when another attempt's row holds this gateway id. A webhook's own
+    record of the refund carries no key and is not one."""
+    return (
+        Refund.objects.filter(gateway_refund_id=gateway_refund_id)
+        .exclude(pk=refund.pk)
+        .exclude(status=Refund.Status.PROCESSED, idempotency_key__isnull=True)
+        .exists()
+    )
+
+
+def record_binds_row(record, order, expired, gateway_refund_id):
+    """True when the record's money is this row's, whatever its status."""
     try:
         return (
             bool(gateway_refund_id)
-            and record.status == "processed"
             and not isinstance(record.amount_minor, bool)
             and isinstance(record.amount_minor, int)
             and record.amount_minor == minor_units(expired.amount, order.currency)
@@ -115,7 +132,7 @@ def record_settles_row(record, order, expired, gateway_refund_id):
 
 
 def listed_attempt_refund(order, refund):
-    """The id of the refund the provider already made for this attempt, or None.
+    """The record of the refund the provider already holds for this attempt.
 
     None means a resend is safe. Raises ``RefundGatewayError`` when the listing
     cannot say, so the caller never sends again on a guess. A listing may lag a
@@ -126,8 +143,12 @@ def listed_attempt_refund(order, refund):
     except Exception as exc:
         raise RefundGatewayError(f"refund listing failed: {exc}") from exc
     named = [record for record in records if record_is_owned_by(record, refund)]
-    if len(named) == 1 and record_settles_row(named[0], order, refund, named[0].id):
-        return named[0].id
+    if (
+        len(named) == 1
+        and record_binds_row(named[0], order, refund, named[0].id)
+        and not held_elsewhere(refund, named[0].id)
+    ):
+        return named[0]
     if named:
         ids = ", ".join(str(record.id) for record in named)
         raise ListingInconclusive(

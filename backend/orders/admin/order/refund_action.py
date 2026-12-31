@@ -13,7 +13,7 @@ from django.urls import reverse
 # action's name on OrderAdmin; the API seam and this admin action call the same
 # locks, balance gate and gateway call.
 from ... import refunds as refunds_core
-from ...models import Refund
+from ..refund_wording import refund_progress
 
 
 class IssueRefundForm(forms.Form):
@@ -105,8 +105,8 @@ class RefundActionMixin:
                         messages.ERROR,
                     )
                     return HttpResponseRedirect(request.path)
-                if receipt.refund.status != Refund.Status.PROCESSED:
-                    # task: PR193-delta4 -- unprocessed is not issued.
+                if not receipt.refund.accepted_by_gateway:
+                    # task: PR193-delta4 -- an unaccepted refund is not issued.
                     self.message_user(
                         request,
                         "The payment gateway could not complete this refund",
@@ -116,7 +116,8 @@ class RefundActionMixin:
                 self.message_user(
                     request,
                     f"Refund #{receipt.refund.id} of {receipt.refund.amount} "
-                    f"{receipt.order.currency} issued for order #{order.pk}.",
+                    f"{receipt.order.currency} "
+                    f"{refund_progress(receipt.refund)} for order #{order.pk}.",
                     messages.SUCCESS,
                 )
                 return HttpResponseRedirect(

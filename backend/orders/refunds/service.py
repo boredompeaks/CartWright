@@ -16,7 +16,7 @@ from .admission import reserve_refund
 from .errors import RefundRefused
 from .execution import execute_reservation
 from .ledger import echo_pairing
-from .reopen import raise_if_settle_overdrawn, verify_expired_reopen
+from .reopen import raise_if_not_paid, verify_expired_reopen
 from .values import RefundReceipt, Reservation
 
 
@@ -40,9 +40,12 @@ def issue_refund(
     ``on_settled(receipt)`` runs inside the settlement transaction.
     Raises ``RefundRefused``, ``RefundGatewayRefused`` or ``RefundGatewayError``.
 
-    A definitive refusal releases the reservation; an ambiguous outcome keeps the
-    row PENDING. Either way payment status and ``refunded_at`` are not touched. A
-    failing ``on_settled`` rolls back only itself (savepoint).
+    The receipt's row is PROCESSED only when the gateway reported it processed;
+    PENDING with a gateway id means it is still on its way.
+
+    A definitive refusal or failure releases the reservation; an ambiguous outcome
+    keeps the row PENDING. Either way payment status and ``refunded_at`` are not
+    touched. A failing ``on_settled`` rolls back only itself (savepoint).
     """
     # A programming error, not a domain refusal, so refused before any database work.
     idempotency_key = (
@@ -73,7 +76,7 @@ def issue_refund(
         keep_undecided_failed=keep_undecided_failed,
     )
     if verified_receipt is not None:
-        raise_if_settle_overdrawn(verified_receipt)
+        raise_if_not_paid(verified_receipt)
         return verified_receipt
 
     reservation = reserve_refund(
@@ -94,7 +97,7 @@ def issue_refund(
     receipt = execute_reservation(
         reservation, request, source=source, on_settled=on_settled
     )
-    raise_if_settle_overdrawn(receipt)
+    raise_if_not_paid(receipt)
     return receipt
 
 

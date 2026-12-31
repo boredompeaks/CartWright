@@ -13,10 +13,12 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any, cast
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
 from rest_framework import serializers, status
@@ -54,7 +56,7 @@ from .lifecycle import (
     emit,
 )
 from .maintenance import maintenance_active
-from .models import Order, OrderStatusEvent, PaymentEvent
+from .models import Order, OrderStatusEvent, PaymentEvent, Refund
 from .provider import REFUND_ATTEMPT_NOTE, get_provider_adapter
 
 # Re-exported: existing callers (views/payment, purge_payment_events) and tests
@@ -66,10 +68,18 @@ from .recorded_refunds import (
     _reconcile_after_commit,
     _reconcile_bound_refunds,
     _reconcile_recorded_refunds,
+    _says_done,
     _store_money,
     _upsert_refund,
 )
-from .refunds import apply_refund_to_payment, run_refund_booked_hooks
+from .refunds import (
+    Reservation,
+    apply_refund_to_payment,
+    fail_gateway_refund,
+    gateway_refund_key,
+    run_refund_booked_hooks,
+    settle_refund,
+)
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
@@ -77,6 +87,7 @@ from .state import (
     TRIGGER_PAYMENT_WEBHOOK,
     WEBHOOK_EVENT_CAPTURED,
     WEBHOOK_EVENT_REFUND_DONE,
+    WEBHOOK_EVENT_REFUND_FAILED,
     WEBHOOK_EVENT_REFUNDED,
     WEBHOOK_REFUND_EVENTS,
     fulfilment_for_status,
@@ -131,7 +142,7 @@ _SKELETON_ENTITY_FIELDS = {
     # C4: status must survive the skeleton or a deferred oversized capture
     # could never replay-apply (its entity would read as not-captured).
     "payment": ("id", "order_id", "amount", "currency", "status"),
-    "refund": ("id", "payment_id", "amount", "currency"),
+    "refund": ("id", "payment_id", "amount", "currency", "status"),
     "order": ("id", "amount", "currency"),
 }
 
@@ -814,7 +825,9 @@ def _apply_refunded(event, body):
     payload_currency = refund_currency if isinstance(refund_currency, str) else ""
 
     event.amount = _store_money(refund.get("amount"), payload_currency)
-    if not _bindable_refund(event.gateway_payment_id, gateway_refund_id, event.amount):
+    if not _says_done(refund) or not _bindable_refund(
+        event.gateway_payment_id, gateway_refund_id, event.amount
+    ):
         # Nothing to bind the refund to; recorded, moved nothing.
         return PaymentEvent.Outcome.RECORDED
 
@@ -877,6 +890,29 @@ def _apply_refunded(event, body):
             )
             return PaymentEvent.Outcome.REFUSED
 
+        waiting = Refund.objects.filter(
+            order=order,
+            gateway_refund_id=gateway_refund_id,
+            status=Refund.Status.PENDING,
+        ).first()
+        if waiting is not None:
+            # The row already holds this refund: the normal settlement books it.
+            settle_refund(
+                reservation=Reservation(
+                    refund=waiting,
+                    order=order,
+                    remaining=order.refundable_remaining,
+                    replayed=False,
+                    issued_at_gateway=True,
+                ),
+                gateway_refund_id=gateway_refund_id,
+                request=SimpleNamespace(user=None),
+                source="WEBHOOK",
+                on_settled=None,
+            )
+            run_refund_booked_hooks(order)
+            return PaymentEvent.Outcome.RECORDED
+
         # #168: never adopt the local PENDING reservation here; it stays
         # PENDING for the seam's own settle (which coalesces this echo).
         refund_row = _upsert_refund(
@@ -918,6 +954,49 @@ def _apply_refunded(event, body):
     return PaymentEvent.Outcome.RECORDED
 
 
+def _named_attempt(order, note, amount):
+    """The row without a gateway id that a delivery's attempt note names."""
+    rows = Refund.objects.filter(
+        Q(status=Refund.Status.PENDING)
+        | Q(
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+        ),
+        order=order,
+        gateway_refund_id__isnull=True,
+        amount=amount,
+    )
+    return next((row for row in rows if gateway_refund_key(row) == note), None)
+
+
+def _apply_refund_failed(event, body):
+    """Release the local refund the provider says it failed. Books nothing."""
+    refund = _entity(body, "refund")
+    gateway_payment_id = str(refund.get("payment_id") or "")
+    gateway_refund_id = str(refund.get("id") or "")
+    event.gateway_payment_id = _stored_reference(gateway_payment_id)
+    event.amount = _store_money(refund.get("amount"), refund.get("currency"))
+    if not _bindable_refund(event.gateway_payment_id, gateway_refund_id, event.amount):
+        return PaymentEvent.Outcome.RECORDED
+
+    with transaction.atomic():
+        order = (
+            Order.objects.select_for_update()
+            .filter(razorpay_payment_id=gateway_payment_id)
+            .first()
+        )
+        if order is None:
+            return PaymentEvent.Outcome.RECORDED
+        event.order = order
+        event.amount = _store_money(refund.get("amount"), order.currency)
+        row = Refund.objects.filter(
+            order=order, gateway_refund_id=gateway_refund_id
+        ).first() or _named_attempt(order, _attempt_note(refund), event.amount)
+        if row is not None:
+            fail_gateway_refund(row, gateway_refund_id)
+    return PaymentEvent.Outcome.RECORDED
+
+
 # The handler registry (P3): event type -> handler(event, body) -> Outcome.
 # Core owns the insert+apply transaction, dedup_key and replay, so a handler
 # must return an Outcome, must not mint its own dedup identity, and must be
@@ -935,6 +1014,7 @@ def register_webhook_handler(event_type, handler):
 register_webhook_handler(WEBHOOK_EVENT_CAPTURED, _apply_captured)
 register_webhook_handler(WEBHOOK_EVENT_REFUNDED, _apply_refunded)
 register_webhook_handler(WEBHOOK_EVENT_REFUND_DONE, _apply_refunded)
+register_webhook_handler(WEBHOOK_EVENT_REFUND_FAILED, _apply_refund_failed)
 
 # Snapshot of the core registrations at import: orders.E003 compares the live
 # registry against this, so re-registering a core type (displacing its

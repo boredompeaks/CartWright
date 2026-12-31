@@ -331,7 +331,10 @@ class VerifyHeldBindTests(WebhookTestCase):
         from orders.refunds import issue_refund
 
         order, _product, client_mock = self._make_stock_held()
-        client_mock.refund.create.return_value = {"id": "rfnd_HELDC1"}
+        client_mock.refund.create.return_value = {
+            "id": "rfnd_HELDC1",
+            "status": "processed",
+        }
         staff = self.make_user("held-refund-staff")
         staff.is_staff = True
         staff.save(update_fields=["is_staff"])
@@ -720,7 +723,10 @@ class HeldFulfilmentGateTests(WebhookTestCase):
         from orders.refunds import issue_refund
 
         order, _product, _hold, client_mock = self._make_held()
-        client_mock.refund.create.return_value = {"id": "rfnd_HELDGATE"}
+        client_mock.refund.create.return_value = {
+            "id": "rfnd_HELDGATE",
+            "status": "processed",
+        }
         staff = self.make_user("held-gate-refund-staff")
         staff.is_staff = True
         staff.save(update_fields=["is_staff"])

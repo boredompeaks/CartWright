@@ -163,8 +163,10 @@ class ProviderAdapter(Protocol):
     :class:`ProviderSignatureRejected` on a bad signature and returns
     ``None`` on a good one; ``create_refund`` raises
     :class:`ProviderRefundRefused` on a definitive refusal and
-    :class:`ProviderUnavailable` on any ambiguous outcome, including a
-    refund answered as failed (its id must never be returned as paid);
+    :class:`ProviderUnavailable` on any ambiguous outcome. It returns the
+    :class:`RefundRecord` the provider answered: only ``status`` "processed"
+    books the refund and "failed" releases it; anything else, or a bare id
+    string, is undecided and ``fetch_refund`` is asked until it decides;
     ``fetch_refund`` raises :class:`ProviderRefundNotFound` when the
     provider has no such refund (a missing refund id is that answer
     verbatim: there is no refund to find — the caller's reopen safety for
@@ -182,7 +184,7 @@ class ProviderAdapter(Protocol):
 
     def create_refund(
         self, payment_id, amount_minor: int, idempotency_key: str
-    ) -> str: ...
+    ) -> RefundRecord | str: ...
 
     def fetch_refund(self, payment_id, refund_id) -> RefundRecord: ...
 
@@ -410,15 +412,11 @@ class RazorpayAdapter:
             # provider and money may have moved.
             raise ProviderUnavailable(f"{type(exc).__name__}: {exc}") from exc
 
-        refund_id = (response or {}).get("id")
-        if not refund_id:
+        if not (response or {}).get("id"):
             # A success with no id is not a refund: nobody could look it up
             # at the provider, and its outcome is unknown.
             raise ProviderUnavailable("gateway refund response carried no id")
-        if response.get("status") == "failed":
-            # Not documented as final, so unknown rather than refused.
-            raise ProviderUnavailable(f"gateway refund {refund_id} came back failed")
-        return refund_id
+        return refund_record_from_raw(response)
 
     def fetch_refund(self, payment_id, refund_id):
         # `payment_id` rides the seam (the caller's binding context); the SDK
