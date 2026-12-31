@@ -243,7 +243,7 @@ not applied.
 
 **Implementation anchors:** `backend/docs/deploy-runbook.md`,
 `backend/common/notifications.py`, `backend/orders/webhooks.py`,
-`backend/ops/services.py`, `backend/config/settings.py`.
+`backend/ops/services.py`, `backend/config/settings/`.
 
 ## SC-5 — Payment and refund edge semantics
 

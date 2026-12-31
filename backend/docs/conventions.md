@@ -32,7 +32,7 @@ Rules every change is held to. Much of the tree predates them: when you touch a 
 
 - Keep the view's contract visible: `@api_view`, `@permission_classes`, and its throttle scope or class at the view. Function views and DRF classes both exist; one endpoint per view either way.
 - Authorization via `permission_classes` (`IsAuthenticated`, `IsAdminUser`, custom object permissions) - never an inline `request.user.is_staff` check in a view.
-- The default permission is `IsAuthenticated` (`config/settings.py`); opening an endpoint is a deliberate act.
+- The default permission is `IsAuthenticated` (`config/settings/api.py`); opening an endpoint is a deliberate act.
 - Serializers declare explicit `fields`, never `"__all__"`.
 - New unique or slug generation handles `IntegrityError` with a retry, never check-then-act.
 - Registration and password reset both run `validate_password` - the same policy everywhere.

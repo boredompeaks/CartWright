@@ -201,7 +201,7 @@ class PostgresUrlTests(unittest.TestCase):
     def test_a_schemeless_database_url_is_not_postgres(self):
         """The value in backend/.env: a bare hostname, no scheme.
 
-        settings.py falls back to sqlite without a word, so accepting it would
+        config.settings falls back to sqlite without a word, so accepting it would
         label a SQLite run `postgresql`. The floor must be SINGLE-ENGINE."""
         os.environ["DATABASE_URL"] = "database-1.cluster.example.com"
         self.assertEqual(cf.postgres_url(""), "")
