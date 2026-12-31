@@ -220,6 +220,16 @@ groups:
           summary: "Container {{ $labels.id }} hit its memory cap in the last 10m (pressure, not necessarily a kill)"
           action: "cgroup v1 hosts only (v2 series stays 0). Persistent hits mean the cap is too tight for the workload -- check the container's memory panel before raising it."
 
+      # cadvisor stays healthy when it cannot reach Docker, and the container
+      # alerts then have no series to fire on.
+      - alert: ContainerMetricsMissing
+        expr: up{job="cadvisor"} == 1 unless on(job, instance) container_last_seen{job="cadvisor", name!=""}
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "cadvisor at {{ $labels.instance }} reports no containers"
+          action: "Check that Docker Engine is 25.0 or newer and read the cadvisor logs for Docker errors; container OOM and vanished alerts are blind until this clears."
+
       # container_last_seen staleness: a container that vanishes stops being
       # scraped.
       - alert: ContainerVanished
