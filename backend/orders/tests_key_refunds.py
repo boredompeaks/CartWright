@@ -54,7 +54,10 @@ class Gateway:
         client = patcher.start().return_value
         client.payment.fetch_multiple_refund.return_value = {"items": []}
         self.create = client.refund.create
-        self.create.side_effect = lambda *a, **k: {"id": f"rfnd_K{next(numbers)}"}
+        self.create.side_effect = lambda *a, **k: {
+            "id": f"rfnd_K{next(numbers)}",
+            "status": "processed",
+        }
         case.addCleanup(patcher.stop)
         return self
 

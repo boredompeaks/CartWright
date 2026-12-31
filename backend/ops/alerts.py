@@ -45,6 +45,12 @@ REFUND_OUTCOME_UNKNOWN_EVENT = "payment.refund_outcome_unknown"
 # Which attempts staff were already told about.
 REFUND_UNKNOWN_REPORTED_EVENT = "payment.refund_unknown_reported"
 REFUND_UNKNOWN_REPEAT = timedelta(hours=1)
+REFUND_FAILED = "refund_failed"
+REFUND_FAILED_EVENT = "payment.refund_failed_alert"
+REFUND_FAILED_REPORTED_EVENT = "payment.refund_failed_reported"
+REFUND_UNCONFIRMED = "refund_unconfirmed"
+REFUND_UNCONFIRMED_EVENT = "payment.refund_unconfirmed"
+REFUND_UNCONFIRMED_REPORTED_EVENT = "payment.refund_unconfirmed_reported"
 BACKUP_STALE = "backup_stale"
 SECOND_CAPTURE = "second_capture"
 
@@ -236,6 +242,36 @@ def notify_payment_reconciliation(
 
 
 def queue_refund_outcome_unknown(refunds, *, now):
+    _queue_refund_alert(
+        refunds,
+        now=now,
+        event=REFUND_OUTCOME_UNKNOWN_EVENT,
+        reported_event=REFUND_UNKNOWN_REPORTED_EVENT,
+    )
+
+
+def queue_refund_unconfirmed(refunds, *, now):
+    """Refunds the gateway holds whose status this store cannot read."""
+    _queue_refund_alert(
+        refunds,
+        now=now,
+        event=REFUND_UNCONFIRMED_EVENT,
+        reported_event=REFUND_UNCONFIRMED_REPORTED_EVENT,
+    )
+
+
+def queue_refund_failed(refund, gateway_refund_id, *, booked):
+    """A refund the gateway failed; ``booked`` when the books still say paid."""
+    _queue_refund_alert(
+        [refund],
+        now=timezone.now(),
+        event=REFUND_FAILED_EVENT,
+        reported_event=REFUND_FAILED_REPORTED_EVENT,
+        extra={"gateway_refund_id": gateway_refund_id, "booked": booked},
+    )
+
+
+def _queue_refund_alert(refunds, *, now, event, reported_event, extra=None):
     """Queue one mail per recipient for the attempts staff should hear about.
 
     A new attempt on a refund already reported waits longer each time. Durable,
@@ -255,7 +291,7 @@ def queue_refund_outcome_unknown(refunds, *, now):
     }
     reported: defaultdict[int, dict[str, datetime]] = defaultdict(dict)
     for detail, at in AuditEvent.objects.filter(
-        event_type=REFUND_UNKNOWN_REPORTED_EVENT,
+        event_type=reported_event,
         created_at__gte=min(refund.created_at for refund in refunds),
     ).values_list("detail", "created_at"):
         reported[detail.get("refund_id")][detail.get("attempted_at")] = at
@@ -271,6 +307,7 @@ def queue_refund_outcome_unknown(refunds, *, now):
         return
     shown = fresh[:NOTIFICATION_BACKLOG_LINE_LIMIT]
     context = {
+        **(extra or {}),
         "count": len(fresh),
         "more": len(fresh) - len(shown),
         "rows": [
@@ -279,35 +316,43 @@ def queue_refund_outcome_unknown(refunds, *, now):
     }
     for recipient in recipients:
         intent = notifications.enqueue_durable(
-            REFUND_OUTCOME_UNKNOWN_EVENT,
+            event,
             {**context, "recipient": recipient},
             occurrence=now.isoformat(),
         )
         if intent is None:
             raise RuntimeError("the refund alert could not be queued")
     AuditEvent.record_many(
-        REFUND_UNKNOWN_REPORTED_EVENT,
+        reported_event,
         [{"refund_id": r.pk, "attempted_at": attempts[r.pk]} for r in fresh],
     )
 
 
-def _refund_outcome_unknown_requests(context):
-    return [
-        notifications.SendRequest(
-            "email",
-            context["recipient"],
-            f"alert_{REFUND_OUTCOME_UNKNOWN}",
-            "Refunds with an unknown gateway outcome",
-            context,
-        )
-    ]
+def _register_refund_alert(name, event, subject):
+    def requests(context):
+        return [
+            notifications.SendRequest(
+                "email", context["recipient"], f"alert_{name}", subject, context
+            )
+        ]
+
+    notifications.register_notification_handler(
+        event, requests, category="payment", template=f"alert_{name}"
+    )
 
 
-notifications.register_notification_handler(
+_register_refund_alert(
+    REFUND_OUTCOME_UNKNOWN,
     REFUND_OUTCOME_UNKNOWN_EVENT,
-    _refund_outcome_unknown_requests,
-    category="payment",
-    template=f"alert_{REFUND_OUTCOME_UNKNOWN}",
+    "Refunds with an unknown gateway outcome",
+)
+_register_refund_alert(
+    REFUND_FAILED, REFUND_FAILED_EVENT, "A refund failed at the gateway"
+)
+_register_refund_alert(
+    REFUND_UNCONFIRMED,
+    REFUND_UNCONFIRMED_EVENT,
+    "Refunds the gateway has not confirmed",
 )
 
 

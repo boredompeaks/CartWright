@@ -341,6 +341,7 @@ def reconcile_held_capture_refunds():
         idempotency_key__startswith=KEY_PREFIX,
         status=Refund.Status.PENDING,
         claim_token__isnull=True,
+        gateway_refund_id__isnull=True,
         reserved_until__isnull=False,
         reserved_until__lte=now,
     ).order_by("pk")
@@ -352,6 +353,7 @@ def reconcile_held_capture_refunds():
                     pk=refund.pk,
                     status=Refund.Status.PENDING,
                     claim_token__isnull=True,
+                    gateway_refund_id__isnull=True,
                     reserved_until__isnull=False,
                     reserved_until__lte=now,
                 )

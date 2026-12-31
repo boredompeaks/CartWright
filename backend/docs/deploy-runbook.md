@@ -291,6 +291,17 @@ adjustment.
 
 Rolling back code does not roll back the database.
 
+**Pending refunds.** Do not roll back to a version that books a refund before the
+gateway reports it processed while any refund is pending: it counts them as
+paid. This command must print `0` first:
+
+```sh
+docker compose exec backend python manage.py shell -v0 -c 'from orders.models import Refund; print(Refund.objects.filter(status="pending").count())'
+```
+
+For the same reason, during a deploy let every web and worker process finish
+switching to the new version before you issue refunds.
+
 | What the release did | Remedy |
 |---|---|
 | Broke code; its schema is fine | Roll back the code, then fix forward |

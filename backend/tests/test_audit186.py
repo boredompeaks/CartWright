@@ -18,7 +18,7 @@ from django.utils import timezone
 
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_FINANCE
-from common.testing import ApiTestCase
+from common.testing import ApiTestCase, refund_answer
 from orders.models import Order, Refund
 from orders.provider import ProviderUnavailable
 from orders.refunds import (
@@ -84,7 +84,9 @@ class Audit186RefundVisibilityTests(ApiTestCase):
     def test_refund_settled_is_visible_on_the_page_exactly_once(self):
         order = self.captured_order()
         with mock.patch.object(
-            refund_gateway, "refund_payment", return_value="rfnd_A186SETTLED"
+            refund_gateway,
+            "refund_payment",
+            return_value=refund_answer("rfnd_A186SETTLED"),
         ):
             receipt = issue_refund(
                 self.request_by(),

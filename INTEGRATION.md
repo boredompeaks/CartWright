@@ -67,7 +67,7 @@ Required. Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and
 `RAZORPAY_WEBHOOK_SECRET` in `.env`, then run `docker compose up -d`. In the
 Razorpay dashboard add the webhook `https://<your-host>/api/v1/webhooks/razorpay/`
 with the same secret and the events `payment.authorized`, `payment.captured`,
-`payment.failed` and `refund.processed`. Without the secret every delivery is
+`payment.failed`, `refund.processed` and `refund.failed`. Without the secret every delivery is
 answered 503, and a payment whose browser never returns is not recorded.
 
 ### Staff second factor
@@ -198,9 +198,12 @@ curl -s -c jar -b jar -X POST $API/store/orders/payment/ -H "X-CSRFToken: $CSRF"
    [records it by hand](backend/docs/held-payments.md#recording-a-refund-by-hand).
    A refund the gateway refused outright (`ProviderRefundRefused`) moved no
    money, so a retry sends it again without a listing, unless an earlier send of
-   that refund went unanswered. If the gateway answers a
-   create with a failed refund, raise `ProviderUnavailable`; do not return its
-   id.
+   that refund went unanswered.
+   `create_refund` returns a `RefundRecord` (`refund_record_from_raw`). Only the
+   status `processed` shows a customer as refunded and `failed` frees the
+   amount. Any other status, none, or a bare id string keeps the refund pending
+   while the store asks `fetch_refund` every five minutes, so `fetch_refund`
+   must return the status or the refund never settles.
 2. **Lifecycle hooks.** From your own `AppConfig.ready()`, call
    `orders.lifecycle.register_lifecycle_hook(event, hook)`. Hooks run after
    commit, never veto, and must be idempotent and outbox-backed.

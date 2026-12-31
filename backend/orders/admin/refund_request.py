@@ -13,13 +13,14 @@ from common.admin import (
 )
 
 from .. import refunds as refunds_core
-from ..models import Order, Refund, RefundRequest
+from ..models import Order, RefundRequest
 
 # The amount a request asks for is derived beside the customer seam that writes
 # ``items``, so the staff decision cannot read the list by a drifting second
 # rule.
 from ..tax import REQUEST_KEY_PREFIX
 from ..views.refund import refund_request_amount
+from .refund_wording import refund_progress
 
 logger = logging.getLogger(__name__)
 
@@ -243,8 +244,8 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
                 decided,
                 f"Approved refund request #{request_pk}: refund "
                 f"#{receipt.refund.id} of {receipt.refund.amount} "
-                f"{receipt.order.currency} issued for order #{order_pk}. "
-                f"Note: {note}",
+                f"{receipt.order.currency} {refund_progress(receipt.refund)} "
+                f"for order #{order_pk}. Note: {note}",
             )
 
         # Deterministic per request, so a retry after a crash - or a request
@@ -260,13 +261,20 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             source="admin",
             on_settled=on_settled,
         )
-        if receipt.refund.status != Refund.Status.PROCESSED:
-            # task: PR193-delta4 -- never approve on an unprocessed receipt.
+        if not receipt.refund.accepted_by_gateway:
+            # task: PR193-delta4 -- never approve on an unpaid receipt.
             raise refunds_core.RefundGatewayError(
                 "Refund could not be completed; operator review required."
             )
-        if receipt.replayed:
-            # A replay did not settle anything, so the settle hook did not
+        if receipt.refund.awaits_gateway:
+            self.message_user(
+                request,
+                f"Refund request #{request_pk}: the refund is "
+                f"{refund_progress(receipt.refund)}.",
+                messages.WARNING,
+            )
+        if receipt.replayed or receipt.refund.awaits_gateway:
+            # Neither settled anything, so the settle hook did not
             # run; the refund already exists and only the request's own
             # decision still needs recording. This is its own commit: the
             # flip cannot ride (or be undone by) a settlement that is not
@@ -277,8 +285,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
                     on_settled(receipt)
             except Exception:
                 logger.exception(
-                    "Refund request %s replayed but its approval could not be "
-                    "recorded.",
+                    "Refund request %s: its approval could not be recorded.",
                     request_pk,
                 )
 

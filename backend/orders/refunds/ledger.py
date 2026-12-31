@@ -2,7 +2,6 @@
 
 from decimal import Decimal
 
-from django.db.models import Q
 from django.utils import timezone
 
 from common.money import quantize_money
@@ -71,7 +70,7 @@ def echo_pairing(order, *, exclude_pks=(), now=None, require_attempt_evidence=Fa
     pending = list(
         Refund.objects.filter(order=order, status=Refund.Status.PENDING)
         .exclude(pk__in=exclude_pks)
-        .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+        .filter(Refund.still_holding(now))
         .order_by("pk")
     )
     echoes = list(

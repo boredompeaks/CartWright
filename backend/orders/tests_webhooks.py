@@ -2594,7 +2594,7 @@ class RefundEventTests(WebhookTestCase):
             observed["echo_rows"] = Refund.objects.filter(
                 gateway_refund_id="rfnd_B"
             ).count()
-            return {"id": "rfnd_B"}
+            return {"id": "rfnd_B", "status": "processed"}
 
         client = self.razorpay_mock()
         client.refund.create.side_effect = gateway_side_effect
@@ -2668,7 +2668,7 @@ class RefundEventTests(WebhookTestCase):
         request = RequestFactory().post("/")
         request.user = staff
         client = self.razorpay_mock()
-        client.refund.create.return_value = {"id": "rfnd_ECHO2"}
+        client.refund.create.return_value = {"id": "rfnd_ECHO2", "status": "processed"}
 
         receipt = issue_refund(
             request,
@@ -3446,7 +3446,9 @@ class RefundEventTests(WebhookTestCase):
         response = self.deliver(
             {
                 "event": "payment.refunded",
-                "payload": {"refund": {"entity": {"id": "rfnd_X"}}},
+                "payload": {
+                    "refund": {"entity": {"id": "rfnd_X", "status": "processed"}}
+                },
             },
             event_id="evt_REFUND3",
         )

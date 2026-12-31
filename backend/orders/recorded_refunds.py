@@ -78,6 +78,11 @@ def _entity(body, name):
     return entity if isinstance(entity, dict) else {}  # task: T-20261118-001
 
 
+def _says_done(refund_entity):
+    """A booking event books only a refund it does not call something else."""
+    return refund_entity.get("status") in (None, "processed")
+
+
 def _currency_matches(order, captured_currency):
     """True only when a present captured currency equals the order's.
 
@@ -241,6 +246,8 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
     for recorded in recorded_events:
         entity = _entity(recorded.payload, "refund")
         provider_refund_id = str(entity.get("id") or "")
+        if not _says_done(entity):
+            continue
         # PR162-delta1: an unbound refund recorded at the default scale when
         # its entity omits currency; the payload keeps raw minor units and
         # the order's currency is knowable only here, so rescale from it.

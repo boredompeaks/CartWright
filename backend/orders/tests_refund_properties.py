@@ -14,6 +14,7 @@ from unittest import mock
 from django.test import SimpleTestCase, tag
 
 from common.money import is_exact_minor_units
+from common.testing import refund_answer
 from orders.management.commands.reconcile_refund_attempts import _classify
 from orders.models import REFUND_ALLOWED_TRANSITIONS, Refund
 from orders.provider import REFUND_ATTEMPT_NOTE
@@ -150,7 +151,7 @@ class RefundBalanceProperties(RefundTestBase):
                 amount = Decimal(rng.randint(1, 30_000)).scaleb(-2)
                 outcome = rng.choice(("paid", "paid", "refused", "unknown"))
                 gateway_effect = {
-                    "paid": [f"rfnd_P{run}_{step}"],
+                    "paid": [refund_answer(f"rfnd_P{run}_{step}")],
                     "refused": RefundGatewayRefused("no"),
                     "unknown": RefundGatewayError("timeout"),
                 }[outcome]

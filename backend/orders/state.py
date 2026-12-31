@@ -458,4 +458,5 @@ WEBHOOK_EVENT_REFUNDED = "payment.refunded"
 # "refund.processed" while "payment.refunded" is the payment-scoped name it
 # documents, and accepting either means a provider rename cannot stop the trail.
 WEBHOOK_EVENT_REFUND_DONE = "refund.processed"
+WEBHOOK_EVENT_REFUND_FAILED = "refund.failed"
 WEBHOOK_REFUND_EVENTS = frozenset({WEBHOOK_EVENT_REFUNDED, WEBHOOK_EVENT_REFUND_DONE})

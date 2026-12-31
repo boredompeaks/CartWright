@@ -292,7 +292,7 @@ class SweepRaceTests(_Recovery, TransactionTestCase):
             in_call.set()
             answer.wait(timeout=20)
             paid.append(payload["amount"])
-            return {"id": "rfnd_SLOW1"}
+            return {"id": "rfnd_SLOW1", "status": "processed"}
 
         with mock.patch.object(razorpay, "Client") as client:
             client.return_value.payment.fetch_multiple_refund.return_value = {

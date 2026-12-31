@@ -7,13 +7,16 @@ from ..provider import (
     ProviderUnavailable,
     get_provider_adapter,
     list_refunds_for_payment,
+    refund_record_from_raw,
 )
 from .amounts import minor_units
 from .errors import RefundGatewayError, RefundGatewayRefused
 
 
 def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
-    """Refund ``amount`` of a captured payment; return the refund id.
+    """Refund ``amount`` of a captured payment; return the gateway's record.
+
+    The record says nothing about money having moved: read its ``status``.
 
     ``idempotency_key`` stops a retry moving the same money twice. Raises
     ``RefundGatewayRefused`` for a definitive refusal, ``RefundGatewayError``
@@ -28,7 +31,7 @@ def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
         currency = settings.DEFAULT_CURRENCY
 
     try:
-        return get_provider_adapter().create_refund(
+        answer = get_provider_adapter().create_refund(
             payment_id, minor_units(amount, currency), idempotency_key
         )
     except ProviderRefundRefused as exc:
@@ -42,6 +45,11 @@ def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
         # AMBIGUOUS (safe default): conversion failures and unexpected adapter errors
         # leave the reservation untouched rather than escaping raw.
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
+    if isinstance(answer, str):
+        answer = refund_record_from_raw({"id": answer})
+    if not getattr(answer, "id", None):
+        raise RefundGatewayError("the adapter returned no refund id")
+    return answer
 
 
 def fetch_refund(payment_id, gateway_refund_id):

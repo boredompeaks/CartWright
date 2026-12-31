@@ -32,7 +32,7 @@ from django.core.management import call_command
 from django.core.management.base import SystemCheckError
 from django.test import SimpleTestCase, TestCase, override_settings, tag
 
-from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET
+from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET, refund_answer
 from orders import checks as orders_checks
 from orders import provider, webhooks
 from orders.provider import (
@@ -98,7 +98,7 @@ class FakeAdapter:
         type(self).calls.append(
             ("create_refund", payment_id, amount_minor, idempotency_key)
         )
-        return "rfnd_FAKE1"
+        return refund_answer("rfnd_FAKE1")
 
     def fetch_refund(self, payment_id, refund_id):
         type(self).calls.append(("fetch_refund", payment_id, refund_id))
@@ -125,7 +125,7 @@ class UninstantiableAdapter:
         return "order_FAKE1"
 
     def create_refund(self, payment_id, amount_minor, idempotency_key):
-        return "rfnd_FAKE1"
+        return refund_answer("rfnd_FAKE1")
 
     def fetch_refund(self, payment_id, refund_id):
         return _record()
@@ -447,10 +447,10 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
         self.assertEqual(str(caught.exception), "non-object payment response for pay_1")
 
     def test_create_refund_sends_the_razorpay_idempotency_header(self):
-        self.client.refund.create.return_value = {"id": "rfnd_1"}
+        self.client.refund.create.return_value = {"id": "rfnd_1", "status": "processed"}
         with override_settings(RAZORPAY_TIMEOUT=7):
             result = self.adapter.create_refund("pay_1", 1000, "refund-1-order-1")
-        self.assertEqual(result, "rfnd_1")
+        self.assertEqual(result.id, "rfnd_1")
         self.client.refund.create.assert_called_once_with(
             {
                 "payment_id": "pay_1",
@@ -606,7 +606,7 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
 
     def test_list_refunds_for_payment_refuses_an_endless_listing(self):
         self.client.payment.fetch_multiple_refund.return_value = {
-            "items": [{"id": "rfnd_x"}] * 100
+            "items": [{"id": "rfnd_x", "status": "processed"}] * 100
         }
         with self.assertRaises(ProviderUnavailable) as caught:
             self.adapter.list_refunds_for_payment("pay_1")
@@ -733,7 +733,7 @@ class RazorpayAdapterWireTests(SimpleTestCase):
         """The fake-gateway pin: the real SDK boots a Client and posts; the
         header Razorpay dedupes refunds on must be on that wire call."""
         response = mock.Mock(status_code=200)
-        response.json.return_value = {"id": "rfnd_WIRE1"}
+        response.json.return_value = {"id": "rfnd_WIRE1", "status": "processed"}
         # Composed from the suite's dummy credentials: the secret scan must
         # never see a new key-shaped literal (gitleaks generic-api-key).
         wire_auth = (f"wire-{TEST_RAZORPAY_KEY_ID}", f"wire-{TEST_RAZORPAY_KEY_SECRET}")
@@ -746,7 +746,7 @@ class RazorpayAdapterWireTests(SimpleTestCase):
                     "pay_1", 250, "refund-9-order-3"
                 )
         post = session_cls.return_value.post
-        self.assertEqual(result, "rfnd_WIRE1")
+        self.assertEqual(result.id, "rfnd_WIRE1")
         self.assertEqual(
             post.call_args.kwargs["headers"]["X-Refund-Idempotency"],
             "refund-9-order-3",

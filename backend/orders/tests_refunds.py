@@ -42,7 +42,12 @@ from django.utils import timezone
 
 from common.money import UnsupportedCurrencyError
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
-from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET, ApiTestCase
+from common.testing import (
+    TEST_RAZORPAY_KEY_ID,
+    TEST_RAZORPAY_KEY_SECRET,
+    ApiTestCase,
+    refund_answer,
+)
 from orders.models import Order, OrderItem, Refund
 from orders.provider import (
     ProviderRefundNotFound,
@@ -70,7 +75,10 @@ class RefundGatewaySeamTests(SimpleTestCase):
         patcher = mock.patch.object(razorpay, "Client")
         client_cls = patcher.start()
         client = client_cls.return_value
-        client.refund.create.return_value = response or {"id": "rfnd_ENV1"}
+        client.refund.create.return_value = response or {
+            "id": "rfnd_ENV1",
+            "status": "processed",
+        }
         return patcher, client_cls, client
 
     def test_the_client_is_built_from_the_env_backed_settings(self):
@@ -94,12 +102,12 @@ class RefundGatewaySeamTests(SimpleTestCase):
         client_cls.assert_called_once_with(
             auth=(f"seam-{TEST_RAZORPAY_KEY_ID}", f"seam-{TEST_RAZORPAY_KEY_SECRET}")
         )
-        self.assertEqual(refund_id, "rfnd_ENV1")
+        self.assertEqual(refund_id.id, "rfnd_ENV1")
 
     def test_the_real_sdk_client_receives_the_credentials_as_its_auth(self):
         """The construction path with razorpay.Client NOT mocked: the credentials must arrive as the keyword auth argument, since the SDK's first positional slot is session."""
         response = mock.Mock(status_code=200)
-        response.json.return_value = {"id": "rfnd_REALSESSION"}
+        response.json.return_value = {"id": "rfnd_REALSESSION", "status": "processed"}
 
         with mock.patch.object(requests, "Session") as session_cls:
             session_cls.return_value.post.return_value = response
@@ -117,7 +125,7 @@ class RefundGatewaySeamTests(SimpleTestCase):
 
             post = session_cls.return_value.post
 
-        self.assertEqual(refund_id, "rfnd_REALSESSION")
+        self.assertEqual(refund_id.id, "rfnd_REALSESSION")
         self.assertEqual(
             post.call_args.kwargs["auth"],
             (f"seam-{TEST_RAZORPAY_KEY_ID}", f"seam-{TEST_RAZORPAY_KEY_SECRET}"),
@@ -333,7 +341,8 @@ class RefundTestBase(ApiTestCase):
         client = self.razorpay_mock()
         counter = itertools.count(1)
         client.refund.create.side_effect = lambda *_args, **_kwargs: {
-            "id": f"{prefix}{next(counter)}"
+            "id": f"{prefix}{next(counter)}",
+            "status": "processed",
         }
         return client
 
@@ -1241,7 +1250,7 @@ class TwoPhaseGatewayIsolationTests(TransactionTestCase):
                 Refund.objects.filter(order=self.order).values_list("status", flat=True)
             )
             seen["key"] = idempotency_key
-            return "rfnd_TWOPHASE"
+            return refund_answer("rfnd_TWOPHASE")
 
         request = RequestFactory().post("/")
         request.user = self.finance
@@ -1285,7 +1294,7 @@ class _ReopenStubAdapter:
 
     def create_refund(self, payment_id, amount_minor, idempotency_key):
         self.create_calls.append((payment_id, amount_minor, idempotency_key))
-        return "rfnd_REOPENED1"
+        return refund_answer("rfnd_REOPENED1")
 
 
 @tag("orders")
@@ -1439,25 +1448,19 @@ class RefundExpiredReopenTests(RefundTestBase):
         self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
         self.assertEqual(adapter.create_calls, [])
 
-    def test_gateway_refund_pending_keeps_failed_attached_no_new_call(self):
+    def test_gateway_refund_pending_is_held_with_no_new_call(self):
         order = self.captured_order()
         row = self.expired_row(order, gateway_refund_id=None)
         adapter = _ReopenStubAdapter(record=self.record(order, status="pending"))
 
-        with self.assertRaises(RefundGatewayError) as caught:
-            self.attempt(adapter, order)
+        receipt = self.attempt(adapter, order)
 
-        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
         self.assertEqual(len(adapter.fetch_calls), 1)
-        self.assert_not_reopened(adapter, order, row)
-        # Minimal safe attach: the gateway id is recorded on the FAILED row.
+        self.assertEqual(adapter.create_calls, [])
+        self.assertTrue(receipt.refund.awaits_gateway)
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.PENDING)
         self.assertEqual(row.gateway_refund_id, "rfnd_EXPIRED1")
-        self.assert_blocked_audit(
-            order,
-            row,
-            "gateway refund rfnd_EXPIRED1 exists at the provider "
-            "(status 'pending') but does not cleanly bind to the expired row",
-        )
 
     def test_processed_but_amount_mismatch_is_not_cleanly_settled(self):
         order = self.captured_order()
@@ -1715,6 +1718,13 @@ class RefundReplayTests(RefundTestBase):
             status=Refund.Status.PENDING,
             gateway_refund_id="rfnd_ISSUED1",
         )
+        client.refund.fetch.return_value = {
+            "id": "rfnd_ISSUED1",
+            "payment_id": order.razorpay_payment_id,
+            "amount": 30000,
+            "currency": "INR",
+            "status": "processed",
+        }
 
         receipt = issue_refund(
             self.request_by(self.finance),
@@ -1844,7 +1854,10 @@ class RefundReplayTests(RefundTestBase):
         self.assertEqual(failed.status, Refund.Status.FAILED)
 
         client.refund.create.side_effect = None
-        client.refund.create.return_value = {"id": "rfnd_RETRY_OK"}
+        client.refund.create.return_value = {
+            "id": "rfnd_RETRY_OK",
+            "status": "processed",
+        }
         second = self.client.post(
             self.REFUND_PATH.format(order_id=order.id),
             {"reason": "Damaged in transit", "amount": "300.00"},

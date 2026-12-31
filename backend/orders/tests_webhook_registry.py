@@ -53,9 +53,17 @@ class WebhookRegistryTests(WebhookTestCase):
         self.assertIs(
             webhooks.WEBHOOK_HANDLERS["refund.processed"], webhooks._apply_refunded
         )
+        self.assertIs(
+            webhooks.WEBHOOK_HANDLERS["refund.failed"], webhooks._apply_refund_failed
+        )
         self.assertEqual(
             set(webhooks._CORE_WEBHOOK_HANDLERS),
-            {"payment.captured", "payment.refunded", "refund.processed"},
+            {
+                "payment.captured",
+                "payment.refunded",
+                "refund.processed",
+                "refund.failed",
+            },
         )
 
     def test_novel_handler_receives_delivery_once_on_duplicate(self):

@@ -17,7 +17,7 @@ def _is_attested_exemption(target, expected_from, attestation):
     if attestation == "force_settle":
         return target == Refund.Status.PROCESSED
     return (
-        attestation == "reconcile_verified_absent"
+        attestation in ("reconcile_verified_absent", "gateway_failed")
         and expected_from == Refund.Status.FAILED
         and target == Refund.Status.FAILED
     )

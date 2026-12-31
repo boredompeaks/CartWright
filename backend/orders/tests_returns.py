@@ -104,7 +104,10 @@ class ReturnTestCase(ApiTestCase):
         # Approval now issues a real refund through the gateway seam; the
         # mock keeps it deterministic and offline.
         self.gateway = self.razorpay_mock()
-        self.gateway.refund.create.return_value = {"id": "rfnd_RETURNS_DEFAULT"}
+        self.gateway.refund.create.return_value = {
+            "id": "rfnd_RETURNS_DEFAULT",
+            "status": "processed",
+        }
         self.buyer = self.make_user("returns-buyer")
         self.stranger = self.make_user("returns-stranger")
         self.order = self._order("RET-2026-000001", self.buyer)
@@ -572,7 +575,10 @@ class RefundSeamIntegrationTests(ReturnTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertTrue(token, res.data)
         gateway = self.razorpay_mock()
-        gateway.refund.create.return_value = {"id": "rfnd_RETURNS1"}
+        gateway.refund.create.return_value = {
+            "id": "rfnd_RETURNS1",
+            "status": "processed",
+        }
 
     def payable_order(self, order_number):
         """A confirmed order the refund seam accepts; the provider payment id is derived from the order number because it is unique across orders."""
@@ -777,7 +783,10 @@ class RefundProviderRefusalTests(ReturnTestCase):
         failed_pk = Refund.objects.get(order=order).pk
 
         self.gateway.refund.create.side_effect = None
-        self.gateway.refund.create.return_value = {"id": "rfnd_REFUSAL_RETRY"}
+        self.gateway.refund.create.return_value = {
+            "id": "rfnd_REFUSAL_RETRY",
+            "status": "processed",
+        }
         second = self.refund(order, key="refusal-retry")
 
         self.assertEqual(second.status_code, 201, second.data)
@@ -1338,7 +1347,10 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
 
         # The retry reuses the SAME refund row and moves the money once.
         self.gateway.refund.create.side_effect = None
-        self.gateway.refund.create.return_value = {"id": "rfnd_RETURNS_RETRY"}
+        self.gateway.refund.create.return_value = {
+            "id": "rfnd_RETURNS_RETRY",
+            "status": "processed",
+        }
         retried = self._staff_walk(
             request_pk, ReturnRequest.Status.APPROVED, suffix="-retry"
         )
@@ -1368,7 +1380,10 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         # The reservation holds the whole balance, but it is not money
         # refunded: the retry must reach the seam and be refused there.
         self.gateway.refund.create.side_effect = None
-        self.gateway.refund.create.return_value = {"id": "rfnd_RETURNS_PENDING"}
+        self.gateway.refund.create.return_value = {
+            "id": "rfnd_RETURNS_PENDING",
+            "status": "processed",
+        }
         second = self._post_status(
             request_pk, ReturnRequest.Status.APPROVED, suffix="-pending"
         )

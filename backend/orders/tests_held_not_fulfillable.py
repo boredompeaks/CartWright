@@ -284,7 +284,8 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         gateway = self.razorpay_mock()
         counter = itertools.count(1)
         gateway.refund.create.side_effect = lambda *_args, **_kwargs: {
-            "id": f"rfnd_HELD{next(counter)}"
+            "id": f"rfnd_HELD{next(counter)}",
+            "status": "processed",
         }
 
         order = self._order(status="pending", payment_id="pay_HELDREFUND")

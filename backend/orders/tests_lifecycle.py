@@ -384,7 +384,10 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
         client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
         res = self._verify(order)
         self.assertEqual(res.status_code, 409, res.data)
-        client_mock.refund.create.return_value = {"id": "rfnd_LIFE1"}
+        client_mock.refund.create.return_value = {
+            "id": "rfnd_LIFE1",
+            "status": "processed",
+        }
         staff = self.make_user("lifecycle-refund-staff")
         staff.is_staff = True
         staff.save(update_fields=["is_staff"])

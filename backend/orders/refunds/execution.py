@@ -6,7 +6,7 @@ from django.db import DatabaseError, OperationalError, transaction
 from django.utils import timezone
 
 import orders.refunds.gateway as gateway
-import orders.refunds.settlement as settlement
+import orders.refunds.outcome as outcome
 
 from .._deadlock import with_deadlock_retries
 from ..models import Order, Refund
@@ -37,17 +37,34 @@ def execute_reservation(reservation, request, *, source, on_settled):
     order_id = order.pk
     settle = {"request": request, "source": source, "on_settled": on_settled}
 
+    # The gateway already holds this row's refund: only ask how it ended.
+    if refund.gateway_refund_id:
+        try:
+            status = outcome.read_gateway_status(refund)
+        except RefundGatewayError as exc:
+            _hold_unknown(reservation, request, source, exc)
+            raise
+        return _apply(
+            replace(reservation, issued_at_gateway=True),
+            refund.gateway_refund_id,
+            status,
+            **settle,
+        )
+
     # An earlier attempt may have reached the provider, which documents no lifetime
     # for the key that dedupes a resend: ask what it already holds first.
-    if refund.gateway_refund_id is None and refund.gateway_attempted_at is not None:
+    if refund.gateway_attempted_at is not None:
         try:
             listed = listed_attempt_refund(order, refund)
         except RefundGatewayError as exc:
             _hold_unknown(reservation, request, source, exc)
             raise
         if listed is not None:
-            return _settle(
-                replace(reservation, issued_at_gateway=True), listed, **settle
+            return _apply(
+                replace(reservation, issued_at_gateway=True),
+                listed.id,
+                listed.status,
+                **settle,
             )
 
     # Durable attempt evidence BEFORE the request can leave: if the process dies, the
@@ -78,17 +95,13 @@ def execute_reservation(reservation, request, *, source, on_settled):
     try:
         # Outside every transaction and lock. The key is derived from the row, so a
         # retry after a lost response cannot pay twice, and it rides as a note so
-        # reconciliation can attribute the refund. A row that already has a provider id
-        # (settle failed earlier) is only settled, never sent again.
-        if refund.gateway_refund_id:
-            gateway_refund_id = refund.gateway_refund_id
-        else:
-            gateway_refund_id = gateway.refund_payment(
-                payment_id=order.razorpay_payment_id,
-                amount=amount,
-                idempotency_key=gateway_refund_key(refund),
-                currency=order.currency,
-            )
+        # reconciliation can attribute the refund.
+        answer = gateway.refund_payment(
+            payment_id=order.razorpay_payment_id,
+            amount=amount,
+            idempotency_key=gateway_refund_key(refund),
+            currency=order.currency,
+        )
     except RefundGatewayRefused as exc:
         # This except must stay above RefundGatewayError, its base class.
         if not _release_refused(reservation, request, source, sent_at):
@@ -107,7 +120,7 @@ def execute_reservation(reservation, request, *, source, on_settled):
         _hold_unknown(reservation, request, source, exc)
         raise
 
-    return _settle(reservation, gateway_refund_id, **settle)
+    return _apply(reservation, answer.id, answer.status, **settle)
 
 
 def _release_refused(reservation, request, source, sent_at):
@@ -171,22 +184,23 @@ def _hold_unknown(reservation, request, source, exc):
         )
 
 
-def _settle(reservation, gateway_refund_id, *, request, source, on_settled):
+def _apply(reservation, gateway_refund_id, status, *, request, source, on_settled):
     refund = reservation.refund
     try:
-        # (#115) Only the settlement retries, never the gateway call.
+        # (#115) Only the local write retries, never the gateway call.
         return with_deadlock_retries(
-            settlement.settle_refund,
-            reservation=reservation,
-            gateway_refund_id=gateway_refund_id,
+            outcome.apply_gateway_status,
+            reservation,
+            gateway_refund_id,
+            status,
             request=request,
             source=source,
             on_settled=on_settled,
             attempts=3,
         )
     except OperationalError as exc:
-        # The money moved and its id is known; only the local settle failed. Keep the id
-        # so a retry finishes without a second call, and never report success.
+        # The gateway holds the refund and its id is known; only the local write
+        # failed. Keep the id so nothing is sent twice, and never report success.
         if not _mark_settle_pending(refund, gateway_refund_id, reservation.claim_token):
             # No marker either: fail loudly rather than retry into a no-op success; the
             # lease and sweep reconcile the attempt.

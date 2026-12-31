@@ -33,6 +33,7 @@ from django.contrib.auth import get_user_model
 from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.utils import timezone
 
+from common.testing import refund_answer
 from orders.models import Order, Refund
 from orders.refunds import RefundRefused, issue_refund
 from orders.refunds import gateway as refund_gateway
@@ -95,7 +96,7 @@ class PendingReservationTests(TestCase):
         )
 
         with mock.patch.object(
-            refund_gateway, "refund_payment", return_value="rfnd_GATE0"
+            refund_gateway, "refund_payment", return_value=refund_answer("rfnd_GATE0")
         ) as gateway:
             with self.assertRaises(RefundRefused):
                 issue_refund(
@@ -138,7 +139,7 @@ class ConcurrentPartialRefundTests(TransactionTestCase):
                 # reach the balance gate. On PostgreSQL the second blocks on
                 # the Order lock; on SQLite it reads the same stale balance.
                 release.wait(timeout=2)
-            return f"rfnd_RACE_{len(calls)}"
+            return refund_answer(f"rfnd_RACE_{len(calls)}")
 
         results: list[tuple[str, object]] = []
         results_lock = threading.Lock()

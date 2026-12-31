@@ -640,7 +640,7 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
         )
         self.client.force_authenticate(self.user_with_role("finmgr", ROLE_FINANCE))
         client = self.razorpay_mock()
-        client.refund.create.return_value = {"id": "rfnd_GUEST"}
+        client.refund.create.return_value = {"id": "rfnd_GUEST", "status": "processed"}
 
         res = self.client.post(
             f"/api/v1/admin/orders/{order.id}/refund/",

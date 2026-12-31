@@ -23,6 +23,13 @@ class RefundGatewayRefused(RefundGatewayError):
     """
 
 
+class RefundGatewayFailed(RefundGatewayRefused):
+    """The gateway failed a refund it had accepted: no money moved.
+
+    The row is closed for good. A new refund is a new attempt.
+    """
+
+
 class RefundRecoveryPending(Exception):
     """The gateway paid but neither the settle nor its marker committed.
 
