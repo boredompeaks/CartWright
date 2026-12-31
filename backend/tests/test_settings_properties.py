@@ -57,6 +57,19 @@ class EnvScalarPropertyTests(SimpleTestCase):
             self.assertEqual(config_settings._env_positive_int("PROPERTY_PROBE", 9), 9)
 
     @reproducible
+    @given(st.booleans())
+    def test_bool_falls_back_to_the_default_when_unset(self, default):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PROPERTY_PROBE", None)
+            self.assertIs(config_settings._env_bool("PROPERTY_PROBE", default), default)
+
+    @reproducible
+    @given(st.sampled_from(["1", "true", "yes", "on"]), st.booleans(), padding)
+    def test_bool_accepts_each_documented_word(self, word_, upper, pad):
+        with with_env(pad + (word_.upper() if upper else word_) + pad):
+            self.assertIs(config_settings._env_bool("PROPERTY_PROBE", False), True)
+
+    @reproducible
     @given(env_text, st.booleans())
     def test_bool_is_true_only_for_the_documented_words(self, raw, default):
         with with_env(raw):
