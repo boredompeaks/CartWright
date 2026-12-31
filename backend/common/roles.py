@@ -107,6 +107,8 @@ KEY_SCOPES = frozenset(
 # Shown where a scope is chosen.
 KEY_SCOPE_NOTES = {
     "orders.read": "includes each customer's name, email, phone and address",
+    "orders.fulfill": "delivering a cash-on-delivery order records its cash as "
+    "collected",
 }
 
 # Editing a product needs the staff view of it.

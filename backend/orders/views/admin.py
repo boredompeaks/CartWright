@@ -44,6 +44,7 @@ from ..state import (
     ADMIN_FULFILMENT_NEXT,
     ALLOWED_TRANSITIONS,
     CAPTURED_MONEY_PAYMENT_STATUSES,
+    COD_COLLECTED_ADVICE,
     FULFILMENT_QUEUE_STATUSES,
     PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_API_CANCEL,
@@ -396,8 +397,7 @@ def admin_order_cancel(request, order_id):
             return Response(
                 {
                     "error": "Order cannot be cancelled: cash on delivery is "
-                    "already recorded for it. Keep the order and return any "
-                    "money to the customer directly.",
+                    f"already recorded for it. {COD_COLLECTED_ADVICE}",
                 },
                 status=status.HTTP_409_CONFLICT,
             )

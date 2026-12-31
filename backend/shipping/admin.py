@@ -11,15 +11,16 @@ from django.db import transaction
 from django.db.models import Count
 
 from common.admin import RoleAwareModelAdmin
-from orders.models import Order
 
 from .lifecycle import (
     COD_DELIVERY_NOTE,
     ORDER_DELIVERED,
     cod_delivery_refusal,
+    cod_parcel_was_parked,
     cod_stock_warning,
+    collect_cod_for_delivered_order,
     collect_cod_for_parcel,
-    collect_cod_on_delivery,
+    returned_parcel_refusal,
     sync_order_status,
 )
 from .models import (
@@ -104,10 +105,15 @@ class ShipmentAdminForm(forms.ModelForm):
         ):
             return cleaned
         # ``order`` is a form field on the add form only.
-        order = (
-            cleaned.get("order") if self.instance.pk is None else self.instance.order
-        )
-        refusal = cod_delivery_refusal(order) if order else None
+        if self.instance.pk is None:
+            order = cleaned.get("order")
+            refusal = cod_delivery_refusal(order) if order else None
+        else:
+            # Held to commit (the admin view is atomic), ahead of the save.
+            parcel = Shipment.objects.select_for_update().get(pk=self.instance.pk)
+            refusal = returned_parcel_refusal(parcel) or cod_delivery_refusal(
+                self.instance.order
+            )
         if refusal:
             self.add_error("status", refusal)
         return cleaned
@@ -222,8 +228,18 @@ class ShipmentAdmin(RoleAwareModelAdmin):
             result = sync_order_status(obj, actor=request.user)
             if delivering and result.moved_to == ORDER_DELIVERED:
                 # The last parcel of an order delivers the order itself.
-                order = Order.objects.select_for_update().get(pk=obj.order_id)
-                short += collect_cod_on_delivery(order, actor=request.user)
+                short += collect_cod_for_delivered_order(
+                    obj.order_id, actor=request.user
+                )
+            if delivering and cod_parcel_was_parked(obj):
+                self.message_user(
+                    request,
+                    f"Order #{obj.order_id}: cash not recorded, because the order "
+                    "has more than one cash-on-delivery parcel. Once it is all "
+                    "paid, mark the order itself delivered; if it already is, "
+                    "account for the cash outside the store.",
+                    level=messages.WARNING,
+                )
             if short:
                 self.message_user(
                     request,

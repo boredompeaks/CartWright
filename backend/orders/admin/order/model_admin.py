@@ -23,6 +23,7 @@ from ...models import Order
 from ...state import (
     ALLOWED_TRANSITIONS,
     CAPTURED_MONEY_PAYMENT_STATUSES,
+    COD_COLLECTED_ADVICE,
     TRIGGER_ADMIN_CHANGE_FORM,
     fulfilment_for_status,
     precondition_failures,
@@ -277,6 +278,18 @@ class OrderAdmin(
                 f"queued against this order and has not been applied yet. "
                 f"Wait for the queued capture to settle, then refund via "
                 f"POST /api/v1/admin/orders/<id>/refund/ if needed.",
+                messages.ERROR,
+            )
+            return True
+        if (
+            old != "cancelled"
+            and obj.status == "cancelled"
+            and obj.payment_status == "cod_collected"
+        ):
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot cancel — cash on delivery is already "
+                f"recorded for it. {COD_COLLECTED_ADVICE}",
                 messages.ERROR,
             )
             return True

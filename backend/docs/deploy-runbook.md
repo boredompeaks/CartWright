@@ -241,8 +241,11 @@ Off by default. Set `COD_ENABLED=true` and run `docker compose up -d backend`.
 `COD_MAX_ORDER_TOTAL` caps the order. Turning it off stops new COD orders only.
 The gateway cannot refund COD; return that money outside the store.
 
-A store that takes COD must record deliveries through its courier integration.
-A store without courier tracking should leave COD off for now.
+Deliveries are recorded by the courier integration or by hand (below).
+
+A courier scan on a COD order staff had not confirmed or shipped takes those
+steps itself. A split order waits for every parcel, and only one parcel may
+carry the cash: with two, none is recorded.
 
 ## Refunds at the gateway
 
@@ -270,10 +273,15 @@ That records the cash as received, takes the units off stock and ends the hold,
 once; there is no undo, so do not mark it before the money is collected.
 A warning that stock was not taken means the count was already short: count the
 shelf and adjust stock. The parcel form refuses delivered until the order is
-shipped. An error on saving means nothing was recorded: try again.
-Once the cash is recorded the order cannot be cancelled; return any money to the
-customer directly. Orders marked delivered before this behaviour stay
-`cod_pending`, with stock untouched.
+shipped, and for a parcel that was returned undelivered. An error on saving
+means nothing was recorded: try again. Orders marked delivered before this
+behaviour stay `cod_pending`, with stock untouched.
+
+Once the cash is recorded the order cannot be cancelled. Pay the customer back
+directly. A customer with an account can also ask for a return within your
+return window: approve it and mark it received. When the goods are back, add
+them to stock under Products > Adjust stock (use the stock API for a product
+with several variants).
 
 A parcel refused after a courier exception leaves sellable stock
 (`cod-qc:<tracking>` movement); add back what passes inspection with a stock

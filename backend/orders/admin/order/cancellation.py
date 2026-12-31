@@ -16,6 +16,7 @@ from products.models import StockReservation
 from ...events import notify_transition
 from ...state import (
     CAPTURED_MONEY_PAYMENT_STATUSES,
+    COD_COLLECTED_ADVICE,
     TRIGGER_ADMIN_BULK_ACTION,
     fulfilment_for_status,
 )
@@ -128,7 +129,6 @@ class CancellationMixin(LockedOrdersMixin):
         )
         count = 0
         queued_skipped = 0
-        collected_skipped = 0
         cancelled_pks = []
         if unpaid_pks:
             with transaction.atomic():
@@ -151,7 +151,6 @@ class CancellationMixin(LockedOrdersMixin):
                         queued_skipped += 1
                         continue
                     if order.payment_status == "cod_collected":
-                        collected_skipped += 1
                         continue
                     _append_status_event(
                         order,
@@ -190,6 +189,12 @@ class CancellationMixin(LockedOrdersMixin):
                     count += 1
                     cancelled_pks.append(order.pk)
         skipped = queryset.count() - count
+        # Any status: a shipped or delivered row is not "refund it" either.
+        collected_skipped = (
+            queryset.filter(payment_status="cod_collected")
+            .exclude(status="cancelled")
+            .count()
+        )
         if count:
             # Only rows actually cancelled get a history entry; skipped rows
             # (held/queued captures, status flips) must not read as cancelled.
@@ -213,7 +218,7 @@ class CancellationMixin(LockedOrdersMixin):
             self.message_user(
                 request,
                 f"{collected_skipped} order(s) skipped — their cash on delivery "
-                f"is already recorded; return any money to the customer directly.",
+                f"is already recorded. {COD_COLLECTED_ADVICE}",
                 messages.WARNING,
             )
         refund_skipped = skipped - queued_skipped - collected_skipped

@@ -231,6 +231,14 @@ COD_STATUS_DIMENSIONS = {
     "cancelled": "cod_pending",
 }
 
+# Said by every door that refuses to cancel an order whose cash is recorded.
+COD_COLLECTED_ADVICE = (
+    "Pay the customer back directly. A customer with an account can also ask for "
+    "a return within your return window: approve it and mark it received. When "
+    "the goods are back, add them to stock under Products > Adjust stock (use the "
+    "stock API for a product with several variants)."
+)
+
 # Every COD money value, for guards that must refuse the gateway seams.
 COD_PAYMENT_STATUSES = frozenset({"cod_pending", "cod_collected", "cod_refused"})
 

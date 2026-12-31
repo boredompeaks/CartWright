@@ -10,9 +10,8 @@ from common.testing import ApiTestCase
 from orders.models import Order
 from orders.tests_cod_hand_delivery import CHANGELIST, _change_form, _grid
 from orders.tests_cod_holds import _Shop
-from shipping.lifecycle import append_carrier_scan
-from shipping.models import Shipment
-from shipping.provider import CarrierScan
+
+ADVICE = "Pay the customer back directly."
 
 
 def _said(response):
@@ -101,18 +100,13 @@ class CodCollectedCancelTests(_Shop, ApiTestCase):
         self.staff.save(update_fields=["is_superuser"])
         self.client.force_login(self.staff)
 
-    def _collected(self):
-        """A courier delivers an order nobody confirmed: cash in, order still pending."""
+    def _collected(self, status="pending"):
+        """Cash on file for an order an earlier release left short of delivered."""
         order = self._cod_order()
-        parcel = Shipment.objects.create(
-            order=order,
-            tracking_number=f"C-{order.pk}",
-            carrier="Own rider",
-            status=Shipment.Status.IN_TRANSIT,
-            cod_amount=order.total_amount,
+        models.QuerySet(Order).filter(pk=order.pk).update(
+            status=status, payment_status="cod_collected"
         )
-        append_carrier_scan(parcel, CarrierScan(status="delivered"))
-        self.assertEqual(self._state(order), ("pending", "cod_collected", None))
+        order.refresh_from_db()
         return order
 
     def _state(self, order):
@@ -132,8 +126,30 @@ class CodCollectedCancelTests(_Shop, ApiTestCase):
         client.force_authenticate(self.staff)
         response = client.post(f"/api/v1/admin/orders/{order.pk}/cancel/")
         self.assertEqual(response.status_code, 409, response.data)
-        self.assertIn("return any money to the customer", str(response.data))
+        self.assertIn(ADVICE, str(response.data))
         self.assertEqual(self._state(order), ("pending", "cod_collected", None))
+
+    def test_no_door_sends_a_collected_order_to_the_refund_route(self):
+        client = APIClient()
+        client.force_authenticate(self.staff)
+        for status in ("confirmed", "shipped", "delivered"):
+            order = self._collected(status)
+            said = {
+                "api": str(
+                    client.post(f"/api/v1/admin/orders/{order.pk}/cancel/").data
+                ),
+                "bulk": _said(self._bulk_cancel(order, confirm="yes")),
+                "change form": _said(
+                    _change_form(self.client, order, status="cancelled")
+                ),
+                "grid": _said(_grid(self.client, order, status="cancelled")),
+            }
+            for door, text in said.items():
+                with self.subTest(status=status, door=door):
+                    self.assertIn(ADVICE, text)
+                    self.assertNotIn("/refund/", text)
+                    self.assertNotIn("paid orders cannot be cancelled", text)
+            self.assertEqual(self._state(order), (status, "cod_collected", None))
 
     def test_the_bulk_action_skips_it_and_does_not_promise_otherwise(self):
         order = self._collected()

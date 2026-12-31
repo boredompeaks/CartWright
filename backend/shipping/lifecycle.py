@@ -19,6 +19,7 @@ from orders.events import notify_transition
 from orders.inventory import coupon_committed_uses, lock_product_rows
 from orders.models import Coupon, Order, OrderItem, OrderStatusEvent
 from orders.state import (
+    ADMIN_FULFILMENT_NEXT,
     PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_CHANGE_FORM,
     fulfilment_for_parcels,
@@ -104,8 +105,12 @@ def _write_fulfilment(order, fulfilment):
     order.save(update_fields=["fulfilment_status", "updated_at"])
 
 
-def sync_order_status(shipment, *, actor=None):
+def sync_order_status(shipment, *, actor=None, delivered_follows=False):
     """Mirror ``shipment``'s status onto its order where the machine allows it.
+
+    A carrier scan (no ``actor``) on a COD order also takes the steps staff had
+    not taken yet, which the shipped check allows only while cash is owed. ``delivered_follows`` says this scan is followed
+    by a delivered one in the same transaction.
 
     Refusals are non-fatal and name the rule that held; "delivered" is gated on
     every parcel having arrived, and the order is locked and compared to the
@@ -132,65 +137,106 @@ def sync_order_status(shipment, *, actor=None):
             # status change - no second OrderStatusEvent is written.
             _write_fulfilment(order, fulfilment)
             return OrderSyncResult()
-        if not transition_allowed(order.status, target):
+        catching_up = (
+            actor is None
+            and order.payment_method == PAYMENT_METHOD_COD
+            and order.status in ("pending", "confirmed")
+        )
+        steps = _steps_to(order.status, target) if catching_up else [target]
+        if not catching_up and not transition_allowed(order.status, target):
             return OrderSyncResult(
                 refusal=f"{order.status} -> {target} is not a legal transition"
             )
-        failures = precondition_failures(order, target)
+        failures = [
+            reason for step in steps for reason in precondition_failures(order, step)
+        ]
         if failures:
             return OrderSyncResult(refusal="; ".join(failures))
-        if target == ORDER_DELIVERED and not _every_parcel_delivered(parcel_statuses):
+        waiting = steps[-1] == ORDER_DELIVERED and not _every_parcel_delivered(
+            parcel_statuses
+        )
+        if waiting:
+            steps = steps[:-1]
+        # A catch-up that ends delivered mails only the delivery.
+        mail_shipped = not (
+            catching_up
+            and (target == ORDER_DELIVERED or delivered_follows)
+            and not _other_parcels_outstanding(shipment)
+        )
+        for step in steps:
+            _advance_order(
+                order,
+                step,
+                fulfilment,
+                shipment,
+                actor=actor,
+                notify=step != "shipped" or mail_shipped,
+            )
+        if waiting:
             # The parcel move is a fact even though the order cannot follow
-            # (a sibling has not arrived): record the aggregate it completed,
-            # without a status change or event.
+            # (a sibling has not arrived): record the aggregate it completed.
             _write_fulfilment(order, fulfilment)
             return OrderSyncResult(refusal="not every parcel has been delivered")
-
-        previous = order.status
-        order.status = target
-        order.fulfilment_status = fulfilment
-        # ``updated_at`` must be listed explicitly: ``auto_now`` is skipped on
-        # ``update_fields``, and a transition is a write.
-        order.save(update_fields=["status", "fulfilment_status", "updated_at"])
-        OrderStatusEvent.objects.create(
-            order=order,
-            from_status=previous,
-            to_status=target,
-            actor=actor,
-            trigger=TRIGGER_ADMIN_CHANGE_FORM,
-        )
-        # #186: the ops audit page reads AuditEvent only, so a shipment-
-        # driven order transition (including an unchanged-parcel resave
-        # retrying a previously refused sync) records its event here,
-        # inside the transition transaction, exactly once per move.
-        AuditEvent.record(
-            {
-                "shipped": AuditEvent.EventType.ORDER_SHIPPED,
-                "delivered": AuditEvent.EventType.ORDER_DELIVERED,
-            }[target],
-            actor=actor,
-            order=order,
-            detail={
-                "from_status": previous,
-                "to_status": target,
-                # Only the staff admin save passes an actor; carrier
-                # poll/webhook scans arrive actorless and must not be
-                # attributed to an admin form nobody submitted.
-                "trigger": (
-                    TRIGGER_ADMIN_CHANGE_FORM
-                    if getattr(actor, "is_authenticated", False)
-                    else "carrier_scan"
-                ),
-                "shipment_id": shipment.pk,
-            },
-            source=(
-                AuditEvent.Source.ADMIN
-                if getattr(actor, "is_authenticated", False)
-                else AuditEvent.Source.SYSTEM
-            ),
-        )
-        notify_transition(order, previous, target)
     return OrderSyncResult(moved_to=target)
+
+
+def _steps_to(status, target):
+    """The statuses after ``status`` up to and including ``target``."""
+    steps = []
+    while status != target:
+        status = ADMIN_FULFILMENT_NEXT[status]
+        steps.append(status)
+    return steps
+
+
+def _other_parcels_outstanding(shipment):
+    return (
+        Shipment.objects.filter(order_id=shipment.order_id)
+        .exclude(pk=shipment.pk)
+        .exclude(status=Shipment.Status.DELIVERED)
+        .exists()
+    )
+
+
+def _advance_order(order, target, fulfilment, shipment, *, actor, notify):
+    """One lifecycle step: the row, its status event, audit row and mail."""
+    previous = order.status
+    order.status = target
+    order.fulfilment_status = fulfilment
+    # ``updated_at`` must be listed explicitly: ``auto_now`` is skipped on
+    # ``update_fields``, and a transition is a write.
+    order.save(update_fields=["status", "fulfilment_status", "updated_at"])
+    OrderStatusEvent.objects.create(
+        order=order,
+        from_status=previous,
+        to_status=target,
+        actor=actor,
+        trigger=TRIGGER_ADMIN_CHANGE_FORM,
+    )
+    # #186: the ops audit page reads AuditEvent only, so a shipment-driven
+    # order transition records its event here, inside the transition
+    # transaction, exactly once per move.
+    staff = getattr(actor, "is_authenticated", False)
+    AuditEvent.record(
+        {
+            "confirmed": "order.fulfilled",
+            "shipped": AuditEvent.EventType.ORDER_SHIPPED,
+            "delivered": AuditEvent.EventType.ORDER_DELIVERED,
+        }[target],
+        actor=actor,
+        order=order,
+        detail={
+            "from_status": previous,
+            "to_status": target,
+            # Carrier poll/webhook scans arrive actorless and must not be
+            # attributed to an admin form nobody submitted.
+            "trigger": TRIGGER_ADMIN_CHANGE_FORM if staff else "carrier_scan",
+            "shipment_id": shipment.pk,
+        },
+        source=AuditEvent.Source.ADMIN if staff else AuditEvent.Source.SYSTEM,
+    )
+    if notify:
+        notify_transition(order, previous, target)
 
 
 # Core carrier vocabulary -> this app's shipment vocabulary (the one mapping,
@@ -587,6 +633,37 @@ def collect_cod_for_parcel(shipment, *, actor):
     return _apply_cod_scan_outcome(shipment, "delivered", actor=actor) or []
 
 
+def cod_parcel_was_parked(shipment):
+    """Whether this parcel's cash was left unrecorded as one of several."""
+    return Shipment.objects.filter(
+        pk=shipment.pk, internal_note__contains=COD_MULTI_PARCEL_MARKER
+    ).exists()
+
+
+def collect_cod_for_delivered_order(order_id, *, actor):
+    """Settle an order that staff's last parcel has just delivered.
+
+    Several cash parcels are left unrecorded, as a courier scan leaves them.
+    """
+    order = Order.objects.select_for_update().get(pk=order_id)
+    if len(_cod_collectable_shipments(order.pk)) > 1:
+        return []
+    return collect_cod_on_delivery(order, actor=actor)
+
+
+def returned_parcel_refusal(shipment):
+    """Why staff may not mark ``shipment`` delivered after a return, or None.
+
+    The caller holds the parcel lock, so a return scan cannot slip past.
+    """
+    if not _rto_terminal(shipment):
+        return None
+    return (
+        "This parcel was returned undelivered, so it cannot be marked delivered. "
+        "To send the goods again, place a new order."
+    )
+
+
 def cod_delivery_refusal(order):
     """Why staff may not yet mark a parcel of ``order`` delivered, or None.
 
@@ -653,7 +730,19 @@ def _apply_cod_scan_outcome(shipment, carrier_status, *, actor=None):
             _park_cod_multi_parcel(order, shipment, carrier_status, collectables)
             return
     if carrier_status == "delivered":
-        return collect_cod_on_delivery(order, actor=actor, shipment=shipment)
+        # The scan writers sync first: an order still unshipped failed the
+        # shipped checks, and cash recorded on it could never be closed.
+        if order.status not in ("shipped", "delivered"):
+            return
+        short = collect_cod_on_delivery(order, actor=actor, shipment=shipment)
+        if short and actor is None:
+            # No staff member is watching a scan to be warned.
+            AuditEvent.record(
+                "order.stock_not_taken",
+                order=order,
+                detail={"stock_not_taken": short, "shipment_id": shipment.pk},
+            )
+        return short
     if carrier_status == "exception":
         _flag_cod_qc_hold(shipment)
         return
@@ -762,6 +851,7 @@ def sync_shipment_tracking(shipment, adapter):
     Returns the events this sync appended.
     """
     scans = adapter.fetch_tracking(shipment.tracking_number)
+    delivering = any(scan.status == "delivered" for scan in scans)
     appended = []
     with transaction.atomic():
         locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
@@ -802,7 +892,11 @@ def sync_shipment_tracking(shipment, adapter):
                 and SHIPMENT_STATUS_RANK[locked.status]
                 < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
             ):
-                appended.append(_apply_scan_step(locked, Shipment.Status.IN_TRANSIT))
+                appended.append(
+                    _apply_scan_step(
+                        locked, Shipment.Status.IN_TRANSIT, delivered_follows=True
+                    )
+                )
                 shipment.status = locked.status
             previous = locked.status
             locked.status = target
@@ -819,7 +913,7 @@ def sync_shipment_tracking(shipment, adapter):
             # Stepwise, like the admin: the order machine walks
             # confirmed -> shipped -> delivered, so each appended scan
             # syncs before the next one lands.
-            sync_order_status(shipment)
+            sync_order_status(shipment, delivered_follows=delivering)
             _apply_cod_scan_outcome(locked, scan.status)
         shipment.status = locked.status
     return appended
@@ -869,14 +963,14 @@ def append_carrier_scan(shipment, scan):
             and SHIPMENT_STATUS_RANK[locked.status]
             < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
         ):
-            _apply_scan_step(locked, Shipment.Status.IN_TRANSIT)
+            _apply_scan_step(locked, Shipment.Status.IN_TRANSIT, delivered_follows=True)
         event = _apply_scan_step(locked, target)
         shipment.status = locked.status
         _apply_cod_scan_outcome(locked, scan.status)
         return event
 
 
-def _apply_scan_step(locked, target):
+def _apply_scan_step(locked, target, *, delivered_follows=False):
     """Move one locked shipment to ``target``: status, event, order sync."""
     previous = locked.status
     locked.status = target
@@ -887,7 +981,7 @@ def _apply_scan_step(locked, target):
         to_status=target,
         actor=None,
     )
-    sync_order_status(locked)
+    sync_order_status(locked, delivered_follows=delivered_follows)
     return event
 
 
