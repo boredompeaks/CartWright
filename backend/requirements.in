@@ -129,7 +129,7 @@ django-storages[s3]==1.14.6
 # the dependency gate; 13.0.0 is the first release that clears that set. This
 # app only exercises Pillow through ImageField validation (no direct Image
 # manipulation), and the suite's upload pins cover that path.
-Pillow==13.0.0
+Pillow==13.1.0
 # GST invoice PDFs (orders/invoice_pdf.py): page layout, tables and page breaks.
 reportlab==5.2.0
 # HarfBuzz shaping, so reportlab sets Indic scripts correctly.
